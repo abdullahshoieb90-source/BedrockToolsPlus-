@@ -13,6 +13,7 @@
 #include "hud/inventoryhud.hpp"
 #include "hud/armorhud.hpp"
 #include "hud/paperdoll.hpp"
+#include "hud/javachat.hpp"
 
 
 ModuleRegistry& ModuleRegistry::get() {
@@ -78,6 +79,7 @@ void registerAllModules() {
     registry.emplace<WingsModule>();
     registry.emplace<InventoryHudModule>();
     registry.emplace<ArmorModule>();
+    registry.emplace<JavaChatModule>();
     registry.emplace<PaperDollModule>();
     registry.emplace<JumpCircleModule>();
     registry.emplace<DamageCircleModule>();

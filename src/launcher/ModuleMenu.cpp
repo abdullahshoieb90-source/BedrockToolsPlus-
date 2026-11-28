@@ -212,6 +212,10 @@ void registerModulesWithLauncher() {
                     if (kLower.find("cps") != std::string::npos) {
                         minVal = 1;
                         maxVal = 30;
+                    } else if (kLower == "maxlines") {
+                        // Java Chat: how many lines stay stacked at once.
+                        minVal = 1;
+                        maxVal = 30;
                     } else if (kLower.find("time") != std::string::npos) {
                         maxVal = 24000;
                     } else if (kLower.find("red") != std::string::npos ||
@@ -259,6 +263,18 @@ void registerModulesWithLauncher() {
                 } else if (kLower.find("volume") != std::string::npos) {
                     // Hit Sound playback volume: 0.0 (mute) .. 1.0 (full).
                     maxVal = 1.0f;
+                } else if (kLower == "lifetime" || kLower == "fade") {
+                    // Java Chat: seconds a line stays at full opacity, then the
+                    // fade-out window. The module clamps to the same ranges.
+                    minVal = kLower == "lifetime" ? 1.0f : 0.0f;
+                    maxVal = kLower == "lifetime" ? 120.0f : 20.0f;
+                } else if (kLower == "linespacing") {
+                    // Gap between stacked Java Chat lines in pixels.
+                    maxVal = 12.0f;
+                } else if (kLower == "textsize") {
+                    // Base chat font height before the module's scale.
+                    minVal = 4.0f;
+                    maxVal = 64.0f;
                 } else if (kLower.find("iconscale") != std::string::npos) {
                     // Potion-icon size multiplier (Effect Display); the module
                     // clamps to the same range at render time.

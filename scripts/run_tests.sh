@@ -85,6 +85,12 @@ for source in "${root}"/tests/*_test.cpp; do
                 skip="preloader/nlohmann_json/entt headers (set PRE_LOADER_INCLUDE, JSON_INCLUDE and ENTT_INCLUDE)"
             fi
             ;;
+        javachat_test)
+            # Uses the recording pl::modmenu fake so the submitted draw commands
+            # and HUD editor element can be asserted on directly.
+            extra+=(-I "${root}/tests/fakepl" -I "${root}/tests/fakejson"
+                    -I "${root}/tests/fakejni")
+            ;;
         externalbuttonrefresh_test)
             extra+=(-I "${root}/tests/fakejni")
             ;;

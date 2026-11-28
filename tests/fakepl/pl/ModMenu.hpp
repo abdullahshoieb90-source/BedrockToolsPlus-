@@ -54,9 +54,27 @@ struct DrawCommand {
     std::string imageId;
 };
 
+// Snap flags accepted by HudEditorElement::snapFlags.
+enum HudSnapFlags : std::uint32_t {
+    HudSnapNone = 0,
+    HudSnapGrid = 1u << 0,
+    HudSnapElements = 1u << 1,
+    HudSnapScreenCenter = 1u << 2,
+};
+
 // Mirrors the real header (span-based) so the ModuleRegistry.hpp wrapper —
 // which is an exact-match overload for std::vector — stays unambiguous.
-inline void submitDrawCommands(std::string_view, std::span<const DrawCommand>) {}
+//
+// The submissions are recorded so host tests can assert on what a module
+// asked the launcher to draw without having to re-declare these functions.
+inline std::vector<DrawCommand>& lastDrawCommands() {
+    static std::vector<DrawCommand> commands;
+    return commands;
+}
+
+inline void submitDrawCommands(std::string_view, std::span<const DrawCommand> commands) {
+    lastDrawCommands().assign(commands.begin(), commands.end());
+}
 
 struct HudEditorElement {
     std::string elementId;
@@ -73,15 +91,30 @@ struct HudEditorElement {
     std::uint32_t snapFlags{0};
 };
 
-inline void submitHudEditorElements(std::string_view, std::span<const HudEditorElement>) {}
+inline std::vector<HudEditorElement>& lastHudEditorElements() {
+    static std::vector<HudEditorElement> elements;
+    return elements;
+}
+
+inline void submitHudEditorElements(std::string_view, std::span<const HudEditorElement> elements) {
+    lastHudEditorElements().assign(elements.begin(), elements.end());
+}
 
 inline bool registerImage(std::string_view, std::span<const unsigned char>,
                           int, int) {
     return true;
 }
 
-inline bool registerFont(std::string_view, std::span<const unsigned char>) {
-    return true;
+// Records the last registered font id so tests can assert that the bundled
+// pixel font was registered (and under which name).
+inline std::string& lastRegisteredFontId() {
+    static std::string id;
+    return id;
+}
+
+inline bool registerFont(std::string_view fontId, std::span<const unsigned char> bytes) {
+    lastRegisteredFontId().assign(fontId);
+    return !bytes.empty();
 }
 
 // Overlay button API, mirroring the builder calls the real header accepts

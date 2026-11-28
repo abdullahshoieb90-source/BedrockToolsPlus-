@@ -11,3 +11,6 @@ lightdocs
 # Python host-test artifacts
 __pycache__/
 *.py[cod]
+
+# Reverse-engineering workspace (game library dumps), never shipped
+google_drive/

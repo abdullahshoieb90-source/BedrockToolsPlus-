@@ -15,7 +15,7 @@ The source is public so people can study how a real LeviLauncher mod is structur
 ## Features
 
 - Native C++20 mod built for LeviLauncher and Preloader
-- 13 configurable modules
+- 14 configurable modules
 - Public headers for Minecraft wrappers, offsets, signatures, and utilities
 - Typed event system with runtime subscriptions for other native mods
 - LeviLauncher mod-menu integration and persistent configuration
@@ -25,7 +25,7 @@ The source is public so people can study how a real LeviLauncher mod is structur
 
 **Visual:** Hitbox, Block Outline, Wings, Jump Circle, Damage Circle, Hit Range
 
-**HUD:** Effect Display, Crosshair, Inventory HUD, Armor
+**HUD:** Effect Display, Crosshair, Inventory HUD, Armor, Java Chat
 
 **Misc:** Hit Sound, CommentKey, Command Hotkey
 
@@ -90,6 +90,19 @@ The module owns a single HUD Editor element, **Inventory Grid**. Armor and the o
 - **Horizontal Layout** lays the five slots out in a row instead of a column.
 
 Configs saved while armor was still an Inventory HUD option are migrated automatically: the new module inherits the position, size and style you had, and it starts enabled only if **Armor & Offhand** was on.
+
+## Java Chat
+
+**Java Chat** redraws chat the way Java Edition does it: every incoming line is drawn left-aligned on its own black strip, newest at the bottom, stacking upward, and fading out after a few seconds instead of vanishing — the same look as the *Java Chat* resource pack, but native and adjustable.
+
+- Incoming chat, whisper, system and announcement lines are captured from the game's own message entry point, with colour codes stripped, so the overlay always shows exactly what the game received. Multi-line server messages are split into one strip per line.
+- While the module is enabled the captured lines are **hidden from the vanilla chat list**, so the normal Bedrock message never appears next to the Java-style one. Only lines the module actually stored are hidden, and hiding stops while the chat screen is open, so typing, the message history and server commands keep working normally.
+- **Max Lines** sets how many strips stay stacked, **Lifetime** how many seconds a line stays at full opacity and **Fade** how long the fade-out takes (default 10 s + 2 s, matching Java Edition). **Scale**, **Text Size**, **Line Spacing** and **Wrap Width** control the layout; **Wrap** keeps long lines inside that width instead of running off screen.
+- **Background**, **Background Color** and **Background Opacity** style the strip behind each line, while **Text Color** colors the text. **Right Aligned** anchors the block to the right edge, like Java Edition's right-hand chat setting.
+- The whole block is a HUD Editor element (**Java Chat**), so it can be dragged, snapped and positioned like any other overlay. Non-Latin text (Arabic, CJK, emoji) automatically uses the launcher's system font because the bundled pixel font has no glyphs for it.
+- Chat text goes through the same font as the rest of the HUD, and the module adds nothing to gameplay: no packets are sent and nothing is stored beyond the last 128 captured lines in memory.
+
+The capture point is `GuiData::addMessage(GuiData&, GuiMessage&&, int)` — the single entry every visible chat, whisper, system and announcement line passes through on the target build (`1.26.60.X`), so one detour sees all of them. Its `GuiMessage` record is 0xD8 bytes with the type at `0x0`, the body at `0x8`, the decorated line at `0x70`, the profanity-filtered variant at `0x88` and that variant's presence flag at `0xA0`. The detour captures the line and then chooses whether to call the original: when the line was captured and hiding is active, calling it is skipped, which is what removes the vanilla copy — Bedrock's chat HUD draws from that very store, and its chat screen is cohtml, so it never draws chat lines itself through `drawText`. Both call sites of `addMessage` in the target library use the same argument order, and every line we fail to capture is forwarded, so a message can never disappear from both chats.
 
 ## Crosshair
 
