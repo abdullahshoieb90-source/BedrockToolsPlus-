@@ -418,6 +418,17 @@ void testLosInvisibleRemovedAndDescriptionFallback() {
     assert(near(self.rot.y, -45.0f, 1.0f));
 }
 
+void testAndroidTbiPointerValidation() {
+    // Regression test: Android 11+ ARM64 Scudo / MTE heap pointers carry a
+    // non-zero top byte (e.g. 0xB4 or 0xF0 in bits [63:56]).
+    assert(!isValidPtr(nullptr));
+    assert(!isValidPtr(reinterpret_cast<const void*>(0x1000ULL)));
+    assert(!isValidPtr(reinterpret_cast<const void*>(0xB400000000000000ULL)));
+    assert(isValidPtr(reinterpret_cast<const void*>(0xB400007A12345678ULL)));
+    assert(isValidPtr(reinterpret_cast<const void*>(0xFF00007A12345678ULL)));
+    assert(isValidPtr(reinterpret_cast<const void*>(0x0000007234567890ULL)));
+}
+
 void testSmoothClientUpdateAndStopOnReleaseOrScreenOpen() {
     resetWorld();
     AutoBowModule mod;
@@ -443,15 +454,21 @@ void testSmoothClientUpdateAndStopOnReleaseOrScreenOpen() {
     client.vtable = g_clientVtable.data();
     client.localPlayer = &self.actor;
 
-    // Prime ClientInstanceUpdate so smooth frame aiming takes ownership.
-    mod.onClientUpdate(&client);
+    // First draw tick applies an immediate smooth step (zero 1-tick delay).
     mod.onPlayerTick(&self.actor);
-    assert(g_world.appliedDeltas.empty()); // Deferred to ClientInstanceUpdate
-
-    // Drive smooth client updates — crosshair advances smoothly toward +45 deg without overshooting.
-    mod.onClientUpdate(&client);
     assert(g_world.appliedDeltas.size() == 1);
     assert(self.rot.y > 0.0f && self.rot.y < 45.0f);
+
+    // ClientInstanceUpdate matches livePlayer, claims smooth frame steering, and advances smoothly.
+    const float yawAfterTick = self.rot.y;
+    mod.onClientUpdate(&client);
+    assert(g_world.appliedDeltas.size() == 2);
+    assert(self.rot.y > yawAfterTick && self.rot.y < 45.0f);
+
+    // Subsequent tick defers stepping to active ClientInstanceUpdate while smoothAim is on.
+    const std::size_t callsBeforeTick2 = g_world.appliedDeltas.size();
+    mod.onPlayerTick(&self.actor);
+    assert(g_world.appliedDeltas.size() == callsBeforeTick2);
 
     // Releasing the bow (getItemUseDuration == 0) immediately stops camera turns on the next frame!
     self.actor.useDurationRemaining = 0;
@@ -459,15 +476,13 @@ void testSmoothClientUpdateAndStopOnReleaseOrScreenOpen() {
     mod.onClientUpdate(&client);
     assert(g_world.appliedDeltas.size() == callsBeforeRelease);
 
-    // Opening a container/chat screen also stops aiming immediately even if drawing.
+    // Opening a container/chat screen clears active lock immediately.
     self.actor.useDurationRemaining = 71980;
     mod.onPlayerTick(&self.actor);
     mod.onScreenStateChanged(true);
     const std::size_t callsBeforeScreen = g_world.appliedDeltas.size();
     mod.onClientUpdate(&client);
-    mod.onPlayerTick(&self.actor);
     assert(g_world.appliedDeltas.size() == callsBeforeScreen);
-    mod.onScreenStateChanged(false);
 }
 
 void testConfigRoundTrip() {
@@ -528,6 +543,7 @@ void testConfigRoundTrip() {
 
 int main() {
     initVtables();
+    testAndroidTbiPointerValidation();
     testIdleAndNonBowNeverTurnsCamera();
     testTargetModePlayersVsMobsVsBoth();
     testLosInvisibleRemovedAndDescriptionFallback();

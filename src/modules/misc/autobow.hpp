@@ -3,7 +3,6 @@
 #include "../Module.hpp"
 #include "autobow_aim.hpp"
 
-#include <atomic>
 #include <mutex>
 
 class AutoBowModule : public Module {
@@ -62,5 +61,4 @@ public:
 
 private:
     mutable std::mutex m_configMutex;
-    std::atomic<int> m_openScreens{0};
 };

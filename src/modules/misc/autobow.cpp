@@ -6,19 +6,15 @@
 #include <bedrocktools/events/ScreenStateEvent.hpp>
 #include <bedrocktools/memory/Signatures.hpp>
 #include <bedrocktools/sdk/Offsets.hpp>
+#include <pl/memory/Vtable.hpp>
 
 #include <algorithm>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <string>
 #include <vector>
-
-#if defined(__linux__)
-#include <sys/syscall.h>
-#include <sys/uio.h>
-#include <unistd.h>
-#endif
 
 namespace {
 
@@ -27,6 +23,9 @@ using bedrocktools::sdk::AABB;
 using bedrocktools::sdk::Vec2;
 using bedrocktools::sdk::Vec3;
 using Clock = std::chrono::steady_clock;
+
+constexpr const char* kMinecraftLibrary = "libminecraftpe.so";
+constexpr std::uintptr_t kTbiAddressMask = 0x00FFFFFFFFFFFFFFULL;
 
 struct DistanceSortedActor {
     void* mActor;
@@ -71,6 +70,8 @@ ActorIsPlayerFn s_actorIsPlayer = nullptr;
 ActorIsInvisibleFn s_actorIsInvisible = nullptr;
 IsSolidBlockingBlockFn s_isSolidBlockingBlock = nullptr;
 ItemStackBaseGetRawNameIdFn s_getRawNameId = nullptr;
+std::uintptr_t s_bowAnimFrameFn = 0;
+std::uintptr_t s_crossbowAnimFrameFn = 0;
 
 struct RuntimeAimState {
     bool active = false;
@@ -86,38 +87,35 @@ struct RuntimeAimState {
 std::mutex g_stateMutex;
 RuntimeAimState g_state{};
 
+std::uintptr_t untagAddress(const void* ptr) noexcept {
+    return reinterpret_cast<std::uintptr_t>(ptr) & kTbiAddressMask;
+}
+
 bool isValidPtr(const void* ptr) noexcept {
-    const auto addr = reinterpret_cast<std::uintptr_t>(ptr);
-    return addr >= 0x10000ULL && addr < 0x0001000000000000ULL;
+    // Strip ARM64 TBI / Android Scudo / MTE pointer tag bits [63:56].
+    // On Android 11+ ARM64, heap allocations routinely carry a 0xB4 (or MTE)
+    // top byte (e.g. 0xB400007xxxxxxxxx), so never apply a 48-bit upper cap.
+    return untagAddress(ptr) >= 0x10000ULL;
 }
 
 template <typename T>
-bool safeRead(const void* source, T& destination) noexcept {
+bool readValue(const void* source, T& destination) noexcept {
     if (!isValidPtr(source)) return false;
-    const auto addr = reinterpret_cast<std::uintptr_t>(source);
-    if (addr % alignof(T) != 0) return false;
-#if defined(__linux__)
-    iovec local{&destination, sizeof(T)};
-    iovec remote{const_cast<void*>(source), sizeof(T)};
-    const long bytesRead = ::syscall(__NR_process_vm_readv, ::getpid(),
-                                     &local, 1, &remote, 1, 0L);
-    return bytesRead == static_cast<long>(sizeof(T));
-#else
-    destination = *reinterpret_cast<const T*>(source);
+    std::memcpy(&destination, source, sizeof(T));
     return true;
-#endif
 }
 
 template <typename T>
-bool safeReadField(const void* object, std::size_t offset, T& destination) noexcept {
+bool readField(const void* object, std::size_t offset, T& destination) noexcept {
     if (!isValidPtr(object)) return false;
     const auto* base = static_cast<const std::byte*>(object);
-    return safeRead(base + offset, destination);
+    std::memcpy(&destination, base + offset, sizeof(T));
+    return true;
 }
 
 void** readVtable(const void* object) noexcept {
     void** vtable = nullptr;
-    if (!safeRead(object, vtable) || !isValidPtr(vtable)) return nullptr;
+    if (!readValue(object, vtable) || !isValidPtr(vtable)) return nullptr;
     return vtable;
 }
 
@@ -125,13 +123,13 @@ void* readVtableSlot(const void* object, std::size_t slot) noexcept {
     void** vtable = readVtable(object);
     if (!vtable) return nullptr;
     void* fn = nullptr;
-    if (!safeRead(vtable + slot, fn) || !isValidPtr(fn)) return nullptr;
+    if (!readValue(vtable + slot, fn) || !isValidPtr(fn)) return nullptr;
     return fn;
 }
 
 bool isActorRemoved(const void* actor) noexcept {
     std::uint8_t removed = 0;
-    if (!safeReadField(actor, off::Actor::mRemoved, removed)) return true;
+    if (!readField(actor, off::Actor::mRemoved, removed)) return true;
     return removed != 0;
 }
 
@@ -139,27 +137,27 @@ bool readActorBounds(const void* actor, AABB& outBox) noexcept {
     void* aabbComp = nullptr;
     constexpr std::size_t aabbCompOffset =
         off::Actor::mStateVectorComponent + off::BuiltInActorComponents::mAABBShapeComponent;
-    if (!safeReadField(actor, aabbCompOffset, aabbComp) || !isValidPtr(aabbComp)) return false;
-    return safeReadField(aabbComp, off::AABBShapeComponent::mAABB, outBox) && autobow::validBox(outBox);
+    if (!readField(actor, aabbCompOffset, aabbComp) || !isValidPtr(aabbComp)) return false;
+    return readField(aabbComp, off::AABBShapeComponent::mAABB, outBox) && autobow::validBox(outBox);
 }
 
 bool readActorRotation(const void* actor, Vec2& outRot) noexcept {
     void* rotComp = nullptr;
-    if (!safeReadField(actor, off::Actor::mActorRotationComponent, rotComp) || !isValidPtr(rotComp)) {
+    if (!readField(actor, off::Actor::mActorRotationComponent, rotComp) || !isValidPtr(rotComp)) {
         return false;
     }
-    return safeRead(rotComp, outRot) && autobow::finiteVec2(outRot);
+    return readValue(rotComp, outRot) && autobow::finiteVec2(outRot);
 }
 
 Vec3 readActorVelocity(const void* actor) noexcept {
     void* svComp = nullptr;
-    if (!safeReadField(actor, off::Actor::mStateVectorComponent, svComp) || !isValidPtr(svComp)) {
+    if (!readField(actor, off::Actor::mStateVectorComponent, svComp) || !isValidPtr(svComp)) {
         return {0.0f, 0.0f, 0.0f};
     }
     Vec3 cur{};
     Vec3 prev{};
-    if (!safeReadField(svComp, off::StateVectorComponent::mPosition, cur) ||
-        !safeReadField(svComp, off::StateVectorComponent::mPreviousPosition, prev)) {
+    if (!readField(svComp, off::StateVectorComponent::mPosition, cur) ||
+        !readField(svComp, off::StateVectorComponent::mPreviousPosition, prev)) {
         return {0.0f, 0.0f, 0.0f};
     }
     return {cur.x - prev.x, cur.y - prev.y, cur.z - prev.z};
@@ -167,11 +165,11 @@ Vec3 readActorVelocity(const void* actor) noexcept {
 
 void* readBlockSource(const void* actor) noexcept {
     void* dimension = nullptr;
-    if (!safeReadField(actor, off::Actor::mDimension, dimension) || !isValidPtr(dimension)) {
+    if (!readField(actor, off::Actor::mDimension, dimension) || !isValidPtr(dimension)) {
         return nullptr;
     }
     void* region = nullptr;
-    if (!safeReadField(dimension, off::Dimension::mBlockSource, region) || !isValidPtr(region)) {
+    if (!readField(dimension, off::Dimension::mBlockSource, region) || !isValidPtr(region)) {
         return nullptr;
     }
     return region;
@@ -183,18 +181,42 @@ bool querySolidBlock(const void* context, int x, int y, int z) {
     return s_isSolidBlockingBlock(const_cast<void*>(context), pos);
 }
 
+void* readStackItem(void* stack) noexcept {
+    if (!isValidPtr(stack)) return nullptr;
+    void* counter = nullptr;
+    if (!readField(stack, off::Inventory::ItemStackItemCounter, counter) || !isValidPtr(counter)) {
+        return nullptr;
+    }
+    void* item = nullptr;
+    if (!readValue(counter, item) || !isValidPtr(item)) return nullptr;
+    return item;
+}
+
 autobow::WeaponKind identifyHeldWeapon(void* stack, bool includeCrossbow) noexcept {
     if (!isValidPtr(stack)) return autobow::WeaponKind::None;
 
-    std::uint8_t valid = 0;
     std::uint8_t count = 0;
-    if (!safeReadField(stack, off::Inventory::ItemStackValid, valid) || valid == 0) {
-        return autobow::WeaponKind::None;
-    }
-    if (!safeReadField(stack, off::Inventory::ItemStackCount, count) || count == 0) {
+    if (!readField(stack, off::Inventory::ItemStackCount, count) || count == 0) {
         return autobow::WeaponKind::None;
     }
 
+    void* item = readStackItem(stack);
+
+    // Tier 1: Zero-allocation RTTI vtable comparison against 7BowItem / 12CrossbowItem.
+    if (item && (s_bowAnimFrameFn != 0 || s_crossbowAnimFrameFn != 0)) {
+        if (void* animFn = readVtableSlot(item, off::VTable::ItemGetAnimationFrameFor)) {
+            const std::uintptr_t animAddr = untagAddress(animFn);
+            if (s_bowAnimFrameFn != 0 && animAddr == (s_bowAnimFrameFn & kTbiAddressMask)) {
+                return autobow::WeaponKind::Bow;
+            }
+            if (includeCrossbow && s_crossbowAnimFrameFn != 0 &&
+                animAddr == (s_crossbowAnimFrameFn & kTbiAddressMask)) {
+                return autobow::WeaponKind::Crossbow;
+            }
+        }
+    }
+
+    // Tier 2: ItemStackBase::getRawNameId ("bow" / "crossbow").
     if (s_getRawNameId) {
         try {
             const std::string rawName = s_getRawNameId(stack);
@@ -202,16 +224,12 @@ autobow::WeaponKind identifyHeldWeapon(void* stack, bool includeCrossbow) noexce
             if (kind != autobow::WeaponKind::None) return kind;
             if (!rawName.empty()) return autobow::WeaponKind::None;
         } catch (...) {
-            // Fall through to Item::getDescriptionId if raw name lookup failed.
+            // Fall through to Item::getDescriptionId.
         }
     }
 
-    void* counter = nullptr;
-    if (!safeReadField(stack, off::Inventory::ItemStackItemCounter, counter) || !isValidPtr(counter)) {
-        return autobow::WeaponKind::None;
-    }
-    void* item = nullptr;
-    if (!safeRead(counter, item) || !isValidPtr(item)) return autobow::WeaponKind::None;
+    // Tier 3: Item::getDescriptionId (vtable slot 5: "item.bow" / "item.crossbow").
+    if (!item) return autobow::WeaponKind::None;
     void* descFn = readVtableSlot(item, off::Inventory::ItemGetDescriptionIdVtableIndex);
     if (!descFn) return autobow::WeaponKind::None;
 
@@ -261,6 +279,10 @@ void resolveNativeFunctions() {
         resolve(bedrocktools::memory::SignatureId::BlockSourceIsSolidBlockingBlock));
     s_getRawNameId = reinterpret_cast<ItemStackBaseGetRawNameIdFn>(
         resolve(bedrocktools::memory::SignatureId::ItemStackBaseGetRawNameId));
+    s_bowAnimFrameFn = pl::memory::resolveVtableFunction(
+        "7BowItem", off::VTable::ItemGetAnimationFrameFor, kMinecraftLibrary);
+    s_crossbowAnimFrameFn = pl::memory::resolveVtableFunction(
+        "12CrossbowItem", off::VTable::ItemGetAnimationFrameFor, kMinecraftLibrary);
 }
 
 void applyTurnDeltaStep(void* localPlayer,
@@ -335,13 +357,7 @@ void AutoBowModule::clearRuntimeState() {
 
 void AutoBowModule::onScreenStateChanged(bool opened) {
     if (opened) {
-        m_openScreens.fetch_add(1, std::memory_order_relaxed);
         clearRuntimeState();
-    } else {
-        int current = m_openScreens.load(std::memory_order_relaxed);
-        while (current > 0 &&
-               !m_openScreens.compare_exchange_weak(current, current - 1, std::memory_order_relaxed)) {
-        }
     }
 }
 
@@ -364,7 +380,7 @@ AutoBowModule::ConfigSnapshot AutoBowModule::snapshotConfig() const {
 }
 
 void AutoBowModule::onPlayerTick(void* localPlayer) {
-    if (!enabled || m_openScreens.load(std::memory_order_relaxed) > 0 || !isValidPtr(localPlayer)) {
+    if (!enabled || !isValidPtr(localPlayer)) {
         clearRuntimeState();
         return;
     }
@@ -403,7 +419,7 @@ void AutoBowModule::onPlayerTick(void* localPlayer) {
             if (isActorRemoved(actor)) continue;
 
             std::uint32_t categories = 0;
-            if (!safeReadField(actor, off::Actor::mCategories, categories)) continue;
+            if (!readField(actor, off::Actor::mCategories, categories)) continue;
 
             const bool isPlayer = s_actorIsPlayer
                 ? s_actorIsPlayer(actor)
@@ -501,15 +517,19 @@ void AutoBowModule::onPlayerTick(void* localPlayer) {
 }
 
 void AutoBowModule::onClientUpdate(void* clientInstance) {
-    if (!enabled || m_openScreens.load(std::memory_order_relaxed) > 0 || !isValidPtr(clientInstance)) {
+    if (!enabled || !isValidPtr(clientInstance)) {
         return;
     }
-
-    const auto now = Clock::now();
 
     void* getLpFn = readVtableSlot(clientInstance, off::VTable::ClientInstanceGetLocalPlayer);
     if (!getLpFn) return;
     void* livePlayer = reinterpret_cast<GetLocalPlayerFn>(getLpFn)(clientInstance);
+    if (!isValidPtr(livePlayer)) {
+        clearRuntimeState();
+        return;
+    }
+
+    const auto now = Clock::now();
 
     Vec2 desiredAngles{};
     float dtSeconds = 0.016f;
@@ -518,14 +538,10 @@ void AutoBowModule::onClientUpdate(void* clientInstance) {
 
     {
         std::lock_guard lock(g_stateMutex);
-        g_state.lastClientUpdate = now;
-        if (!g_state.active || !isValidPtr(livePlayer) || g_state.trackedPlayer != livePlayer) {
-            if (g_state.active && (!isValidPtr(livePlayer) || g_state.trackedPlayer != livePlayer)) {
-                g_state.active = false;
-                g_state.trackedPlayer = nullptr;
-                g_state.lockedActor = nullptr;
-                g_state.turnTracker.reset();
-            }
+        if (g_state.trackedPlayer == livePlayer) {
+            g_state.lastClientUpdate = now;
+        }
+        if (!g_state.active || g_state.trackedPlayer != livePlayer) {
             return;
         }
         if (g_state.lastTick == Clock::time_point{} || (now - g_state.lastTick) > activeAimTimeout) {
