@@ -8,6 +8,7 @@
 #include "visual/hitrange.hpp"
 #include "misc/commentkey.hpp"
 #include "misc/commandhotkey.hpp"
+#include "misc/autobow.hpp"
 #include "hud/crosshair.hpp"
 #include <bedrocktools/modules/visual/wings.hpp>
 #include "hud/inventoryhud.hpp"
@@ -82,4 +83,5 @@ void registerAllModules() {
     registry.emplace<JumpCircleModule>();
     registry.emplace<DamageCircleModule>();
     registry.emplace<HitRangeModule>();
+    registry.emplace<AutoBowModule>();
 }

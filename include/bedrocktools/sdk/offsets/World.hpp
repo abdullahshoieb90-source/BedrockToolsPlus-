@@ -33,6 +33,7 @@ inline constexpr std::size_t mLevel = 0x1F0;
 inline constexpr std::size_t mDimension = 0x1E0;
 inline constexpr std::size_t mHurtTime = 0x1B4;
 inline constexpr std::size_t mCategories = 0x220;
+inline constexpr std::size_t mRemoved = 0x269;
 inline constexpr std::size_t mNameTagHash = 0x1A0;
 inline constexpr std::size_t mFilteredNameTag = 0x2E0;
 }

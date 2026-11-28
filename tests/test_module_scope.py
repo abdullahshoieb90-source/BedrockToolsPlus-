@@ -18,8 +18,9 @@ class ModuleScopeTest(unittest.TestCase):
             "HitSoundModule", "EffectDisplayModule", "HitboxModule",
             "BlockOutlineModule", "CommentKey",
             "CommandHotkeyModule", "CrosshairModule", "WingsModule",
-            "InventoryHudModule", "ArmorModule",
+            "InventoryHudModule", "ArmorModule", "PaperDollModule",
             "JumpCircleModule", "DamageCircleModule", "HitRangeModule",
+            "AutoBowModule",
         ])
 
     def test_only_plus_module_implementations_are_built(self):
@@ -30,9 +31,10 @@ class ModuleScopeTest(unittest.TestCase):
         }
         self.assertEqual(actual, {
             "ModuleRegistry.cpp", "misc/hitsound.cpp", "misc/commentkey.cpp",
-            "misc/commandhotkey.cpp", "hud/effectdisplay.cpp",
+            "misc/commandhotkey.cpp", "misc/autobow.cpp", "hud/effectdisplay.cpp",
             "hud/crosshair.cpp", "hud/huditems.cpp",
-            "hud/inventoryhud.cpp", "hud/armorhud.cpp", "visual/hitbox.cpp",
+            "hud/inventoryhud.cpp", "hud/armorhud.cpp", "hud/paperdoll.cpp",
+            "visual/hitbox.cpp",
             "visual/blockoutline.cpp", "visual/wings.cpp", "visual/jumpcircle.cpp",
             "visual/damagecircle.cpp", "visual/hitrange.cpp",
         })

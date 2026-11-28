@@ -1,6 +1,7 @@
 #include "ModuleMenu.hpp"
 #include "ExternalButtonRefresh.hpp"
 #include "modules/ModuleRegistry.hpp"
+#include "modules/misc/autobow_aim.hpp"
 #include "modules/visual/hitrange_geometry.hpp"
 #include "config/ConfigManager.hpp"
 #include <pl/ModMenu.hpp>
@@ -284,6 +285,14 @@ void registerModulesWithLauncher() {
                            kLower.find("posx") != std::string::npos ||
                            kLower.find("posy") != std::string::npos) {
                     maxVal = 2000.0f;
+                } else if (kLower == "maxrange") {
+                    // AutoBow targeting range in blocks.
+                    minVal = autobow::minRange;
+                    maxVal = autobow::maxRange;
+                } else if (kLower == "fovangle") {
+                    // AutoBow cone half-angle in degrees (180 = full 360 surround).
+                    minVal = autobow::minFovAngle;
+                    maxVal = autobow::maxFovAngle;
                 } else if (kLower.find("fov") != std::string::npos) {
                     minVal = 1.0f;
                     maxVal = 179.0f;
