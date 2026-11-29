@@ -30,3 +30,9 @@ jobs:
           name: BedrockToolsPlus-levipack
           path: build/android/arm64-v8a/release/BedrockToolsPlus.levipack
           if-no-files-found: error
+
+      - uses: actions/upload-artifact@v5
+        with:
+          name: TrajectoryPreview-levipack
+          path: build/android/arm64-v8a/release/TrajectoryPreview.levipack
+          if-no-files-found: error

@@ -21,31 +21,57 @@ def parse_version(path: Path) -> dict[str, str]:
     return values
 
 
-def build_manifest(values: dict[str, str]) -> dict[str, object]:
+def build_manifest(
+    values: dict[str, str],
+    *,
+    entry: str = "libBedrockToolsPlus.so",
+    include_font: bool = True,
+) -> dict[str, object]:
+    overwrite_files = ["icon.png"]
+    if include_font:
+        overwrite_files.append("resources/minecraft.ttf")
     return {
         "type": "preload-native",
         "name": values["Name"],
         "author": values["Author"],
         "description": values["Description"],
         "version": values["Version"],
-        "entry": "libBedrockToolsPlus.so",
+        "entry": entry,
         "icon": "icon.png",
-        "overwrite_files": ["icon.png", "resources/minecraft.ttf"],
+        "overwrite_files": overwrite_files,
         "overwrite_folders": [],
     }
 
 
-def write_package(library: Path, icon: Path, font: Path, version_header: Path, output: Path) -> None:
+def write_package(
+    library: Path,
+    icon: Path,
+    font: Path | None,
+    version_header: Path,
+    output: Path,
+    *,
+    name: str | None = None,
+    description: str | None = None,
+    entry: str = "libBedrockToolsPlus.so",
+) -> None:
     if not library.is_file():
         raise FileNotFoundError(f"Library not found: {library}")
     if not icon.is_file():
         raise FileNotFoundError(f"Icon not found: {icon}")
-    if not font.is_file():
+    if font is not None and not font.is_file():
         raise FileNotFoundError(f"Font not found: {font}")
     if not version_header.is_file():
         raise FileNotFoundError(f"Version header not found: {version_header}")
+    if not entry or "/" in entry or "\\" in entry:
+        raise ValueError(f"Invalid library entry name: {entry!r}")
 
-    manifest = build_manifest(parse_version(version_header))
+    values = parse_version(version_header)
+    if name is not None:
+        values["Name"] = name
+    if description is not None:
+        values["Description"] = description
+
+    manifest = build_manifest(values, entry=entry, include_font=font is not None)
     output.parent.mkdir(parents=True, exist_ok=True)
     if output.exists():
         output.unlink()
@@ -53,23 +79,26 @@ def write_package(library: Path, icon: Path, font: Path, version_header: Path, o
     manifest_bytes = (json.dumps(manifest, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
     with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as archive:
         archive.writestr("manifest.json", manifest_bytes)
-        archive.write(library, "libBedrockToolsPlus.so")
+        archive.write(library, entry)
         archive.write(icon, "icon.png")
-        archive.write(font, "resources/minecraft.ttf")
+        if font is not None:
+            archive.write(font, "resources/minecraft.ttf")
 
     with zipfile.ZipFile(output, "r") as archive:
         names = set(archive.namelist())
-        expected = {"manifest.json", "libBedrockToolsPlus.so", "icon.png", "resources/minecraft.ttf"}
+        expected = {"manifest.json", entry, "icon.png"}
+        if font is not None:
+            expected.add("resources/minecraft.ttf")
         if names != expected:
             raise RuntimeError(f"Unexpected package entries: {sorted(names)}")
         parsed = json.loads(archive.read("manifest.json"))
         if parsed != manifest:
             raise RuntimeError("Manifest verification failed")
-        if archive.getinfo("libBedrockToolsPlus.so").file_size != library.stat().st_size:
+        if archive.getinfo(entry).file_size != library.stat().st_size:
             raise RuntimeError("Library verification failed")
         if archive.getinfo("icon.png").file_size != icon.stat().st_size:
             raise RuntimeError("Icon verification failed")
-        if archive.getinfo("resources/minecraft.ttf").file_size != font.stat().st_size:
+        if font is not None and archive.getinfo("resources/minecraft.ttf").file_size != font.stat().st_size:
             raise RuntimeError("Font verification failed")
 
 
@@ -77,12 +106,24 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--library", required=True, type=Path)
     parser.add_argument("--icon", required=True, type=Path)
-    parser.add_argument("--font", required=True, type=Path)
+    parser.add_argument("--font", required=False, default=None, type=Path)
     parser.add_argument("--version-header", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("--name", required=False, default=None, type=str)
+    parser.add_argument("--description", required=False, default=None, type=str)
+    parser.add_argument("--entry", required=False, default="libBedrockToolsPlus.so", type=str)
     args = parser.parse_args()
     try:
-        write_package(args.library.resolve(), args.icon.resolve(), args.font.resolve(), args.version_header.resolve(), args.output.resolve())
+        write_package(
+            args.library.resolve(),
+            args.icon.resolve(),
+            args.font.resolve() if args.font is not None else None,
+            args.version_header.resolve(),
+            args.output.resolve(),
+            name=args.name,
+            description=args.description,
+            entry=args.entry,
+        )
     except Exception as error:
         print(error, file=sys.stderr)
         return 1

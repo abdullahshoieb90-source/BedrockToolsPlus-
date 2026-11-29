@@ -1,4 +1,6 @@
 #include "ModuleRegistry.hpp"
+#include "visual/trajectory.hpp"
+#ifndef BEDROCKTOOLS_TRAJECTORY_ONLY
 #include "misc/hitsound.hpp"
 #include "hud/effectdisplay.hpp"
 #include "visual/hitbox.hpp"
@@ -6,7 +8,6 @@
 #include "visual/jumpcircle.hpp"
 #include "visual/damagecircle.hpp"
 #include "visual/hitrange.hpp"
-#include "visual/trajectory.hpp"
 #include "misc/commentkey.hpp"
 #include "misc/commandhotkey.hpp"
 #include "misc/autobow.hpp"
@@ -15,6 +16,7 @@
 #include "hud/inventoryhud.hpp"
 #include "hud/armorhud.hpp"
 #include "hud/paperdoll.hpp"
+#endif
 
 
 ModuleRegistry& ModuleRegistry::get() {
@@ -70,6 +72,7 @@ bool ModuleRegistry::keybindBlocked() const {
 void registerAllModules() {
     auto& registry = ModuleRegistry::get();
     if (!registry.modules().empty()) return;
+#ifndef BEDROCKTOOLS_TRAJECTORY_ONLY
     registry.emplace<HitSoundModule>();
     registry.emplace<EffectDisplayModule>();
     registry.emplace<HitboxModule>();
@@ -84,6 +87,9 @@ void registerAllModules() {
     registry.emplace<JumpCircleModule>();
     registry.emplace<DamageCircleModule>();
     registry.emplace<HitRangeModule>();
+#endif
     registry.emplace<ProjectileTrajectoryModule>();
+#ifndef BEDROCKTOOLS_TRAJECTORY_ONLY
     registry.emplace<AutoBowModule>();
+#endif
 }

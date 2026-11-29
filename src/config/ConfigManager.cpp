@@ -1,6 +1,8 @@
 #include "ConfigManager.hpp"
 #include "modules/ModuleRegistry.hpp"
+#ifndef BEDROCKTOOLS_TRAJECTORY_ONLY
 #include "modules/hud/armorhud.hpp"
+#endif
 #include <filesystem>
 #include <fstream>
 
@@ -21,7 +23,11 @@ std::string ConfigManager::getConfigPath() const {
         std::lock_guard<std::mutex> lock(m_mutex);
         if (!m_configPath.empty()) return m_configPath;
     }
+#ifdef BEDROCKTOOLS_TRAJECTORY_ONLY
+    return "/sdcard/games/TrajectoryPreview/config.json";
+#else
     return "/sdcard/games/BedrockToolsPlus/config.json";
+#endif
 }
 
 void ConfigManager::setConfigPath(const std::string& path) {
@@ -44,12 +50,14 @@ void ConfigManager::load() {
 
         if (j.contains("Modules")) {
             auto& modulesObj = j["Modules"];
+#ifndef BEDROCKTOOLS_TRAJECTORY_ONLY
             // Armor & offhand used to be an option of Inventory HUD. A config
             // written before the split has no "Armor" section yet, so it is
             // derived from the old one and the setup survives the upgrade.
             if (!modulesObj.contains("Armor") && modulesObj.contains("Inventory HUD")) {
                 modulesObj["Armor"] = ArmorModule::migratedFromInventoryHud(modulesObj["Inventory HUD"]);
             }
+#endif
             for (auto* mod : ModuleRegistry::get().modules()) {
                 if (modulesObj.contains(mod->name)) mod->loadConfig(modulesObj[mod->name]);
             }

@@ -155,6 +155,35 @@ const std::array<SignatureDefinition, SignatureCount> definitions{{
     SignatureDefinition{SignatureId::NameTagThirdPersonPatch, "? ? ? 54 ? ? ? F9 ? ? ? F9 E0 03 1A AA 00 01 3F D6 ? ? ? 37 ? ? ? F9 ? ? ? A9"},
     SignatureDefinition{SignatureId::ItemInHandFirstPersonTransformPatch, "? ? ? 2D ? ? ? 2D ? ? ? ? ? ? ? 71 ? ? ? 54 ? ? ? 91 ? ? ? ? 0C 00 22 1E"},
 }};
+
+#ifdef BEDROCKTOOLS_TRAJECTORY_ONLY
+bool shouldResolveSignature(SignatureId id) noexcept {
+    switch (id) {
+        case SignatureId::NormalTick:
+        case SignatureId::ContainerScreenControllerOpen:
+        case SignatureId::ContainerScreenControllerDtor:
+        case SignatureId::ChatScreenOpen:
+        case SignatureId::ChatScreenDtor:
+        case SignatureId::RenderLevel:
+        case SignatureId::TessellatorBegin:
+        case SignatureId::TessellatorColor:
+        case SignatureId::TessellatorVertex:
+        case SignatureId::MeshHelpersRenderMeshImmediately:
+        case SignatureId::MeshHelpersRenderMeshImmediately2:
+        case SignatureId::RenderMaterialGroupCommon:
+        case SignatureId::ActorFetchNearbyActorsSorted:
+        case SignatureId::ActorIsPlayer:
+        case SignatureId::ActorIsInvisible:
+        case SignatureId::ActorGetOffhandSlot:
+        case SignatureId::BlockSourceIsSolidBlockingBlock:
+        case SignatureId::ItemStackBaseGetRawNameId:
+        case SignatureId::NbtTreeFind:
+            return true;
+        default:
+            return false;
+    }
+}
+#endif
 }
 
 bool resolveAll(std::string_view libraryName) {
@@ -162,12 +191,18 @@ bool resolveAll(std::string_view libraryName) {
     std::vector<std::string> patterns;
     patterns.reserve(definitions.size());
     for (const auto& definition : definitions) {
+#ifdef BEDROCKTOOLS_TRAJECTORY_ONLY
+        if (!shouldResolveSignature(definition.id)) continue;
+#endif
         if (!definition.pattern.empty()) patterns.emplace_back(definition.pattern);
     }
     const auto resolved = pl::memory::resolveSignatures(patterns, library.c_str());
     addresses.fill(0);
     bool any = false;
     for (const auto& definition : definitions) {
+#ifdef BEDROCKTOOLS_TRAJECTORY_ONLY
+        if (!shouldResolveSignature(definition.id)) continue;
+#endif
         std::uintptr_t address = 0;
         if (!definition.rtti.empty()) {
             const std::string rtti(definition.rtti);

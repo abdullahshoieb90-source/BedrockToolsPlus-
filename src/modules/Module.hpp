@@ -17,7 +17,11 @@ public:
     bool hideInHudEditor = false;
     int keybind = 0;
 
+#ifdef BEDROCKTOOLS_TRAJECTORY_ONLY
+    Module(const char* n, const char* d) : name(n), description(d), moduleId(std::string("trajectorypreview.") + n) {}
+#else
     Module(const char* n, const char* d) : name(n), description(d), moduleId(std::string("bedrocktoolsplus.") + n) {}
+#endif
     virtual ~Module() = default;
 
     virtual void onInit()     {}
