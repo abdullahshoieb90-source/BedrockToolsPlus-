@@ -382,6 +382,83 @@ void testGeometryAndConfigHelpers() {
           "hex color parse/format roundtrip");
 }
 
+void testLocalWorldGate() {
+    trajectory::LocalWorldGate gate;
+    int levelA = 1;
+    int levelB = 2;
+    int levelC = 3;
+    int sp1 = 10;
+    int sp2 = 20;
+
+    // 1. Fail-closed before any world loads.
+    check(!gate.isAllowed(), "LocalWorldGate starts fail-closed");
+
+    // 2. Remote multiplayer server (only LocalPlayer ticks, zero ServerPlayer ticks).
+    bool anyAllowedOnServer = false;
+    for (int i = 0; i < 100; ++i) {
+        if (gate.onLocalPlayerTick(&levelA) || gate.isAllowed()) {
+            anyAllowedOnServer = true;
+        }
+    }
+    check(!anyAllowedOnServer, "remote server with zero ServerPlayer ticks is always blocked");
+
+    // 3. Joining a local world where ServerPlayer ticks before first LocalPlayer tick.
+    gate.onLevelDestroyed();
+    gate.onServerPlayerTick(&sp1);
+    check(!gate.isAllowed(), "gate waits for client level tick before confirming");
+    check(gate.onLocalPlayerTick(&levelA) && gate.isAllowed(),
+          "singleplayer confirms immediately when ServerPlayer ticked during world load");
+
+    // 4. Local world where LocalPlayer ticks first, then ServerPlayer ticks.
+    gate.reset();
+    check(!gate.onLocalPlayerTick(&levelA), "unconfirmed before first ServerPlayer tick");
+    gate.onServerPlayerTick(&sp1);
+    check(gate.isAllowed() && gate.onLocalPlayerTick(&levelA),
+          "confirms immediately once ServerPlayer ticks in local world");
+
+    // 5. Tolerates brief integrated server lag spikes (< kMaxLocalTicksWithoutServer)
+    //    and closes fail-closed if ServerPlayer stops ticking for too long.
+    for (int i = 0; i < trajectory::LocalWorldGate::kMaxLocalTicksWithoutServer - 5; ++i) {
+        gate.onLocalPlayerTick(&levelA);
+    }
+    check(gate.isAllowed(), "brief singleplayer lag spike keeps gate open");
+    for (int i = 0; i < 10; ++i) {
+        gate.onLocalPlayerTick(&levelA);
+    }
+    check(!gate.isAllowed(), "prolonged loss of ServerPlayer ticks closes gate fail-closed");
+
+    // 6. Multi-ServerPlayer (e.g. friend leaves local world) keeps gate open while host stays.
+    gate.onServerPlayerTick(&sp1);
+    gate.onServerPlayerTick(&sp2);
+    check(gate.onLocalPlayerTick(&levelA) && gate.isAllowed(),
+          "local host with 2 ServerPlayers stays allowed");
+    check(!gate.onServerPlayerDestroyed(&sp2) && gate.isAllowed(),
+          "removing one of two ServerPlayers keeps local host allowed");
+    check(gate.onServerPlayerDestroyed(&sp1) && !gate.isAllowed(),
+          "destroying last ServerPlayer immediately closes gate");
+
+    // 7. Singleplayer -> Leave -> Remote server -> Leave -> Singleplayer #2.
+    gate.onLevelDestroyed();
+    gate.onServerPlayerTick(&sp1);
+    check(gate.onLocalPlayerTick(&levelA) && gate.isAllowed(), "singleplayer #1 allowed");
+    gate.onServerPlayerDestroyed(&sp1);
+    gate.onLevelDestroyed();
+    check(!gate.isAllowed(), "leaving singleplayer closes gate");
+    check(!gate.onLocalPlayerTick(&levelB) && !gate.isAllowed(),
+          "joining remote server after singleplayer stays blocked");
+    gate.onLevelDestroyed();
+    gate.onServerPlayerTick(&sp2);
+    check(gate.onLocalPlayerTick(&levelC) && gate.isAllowed(),
+          "returning to singleplayer #2 re-enables gate");
+
+    // 8. Failsafe: direct ClientLevel* pointer change without dtor callbacks
+    //    (singleplayer -> remote server) must still immediately close gate.
+    check(!gate.onLocalPlayerTick(&levelB) && !gate.isAllowed(),
+          "switching ClientLevel* without dtors immediately blocks remote server");
+    check(!gate.onLocalPlayerTick(&levelB) && !gate.isAllowed(),
+          "remote server remains blocked on subsequent ticks after direct level switch");
+}
+
 } // namespace
 
 int main() {
@@ -393,6 +470,7 @@ int main() {
     testSixFaceBlockDda();
     testSimulationAndPriority();
     testGeometryAndConfigHelpers();
+    testLocalWorldGate();
 
     if (g_failures > 0) {
         std::printf("FAILED (%d failures)\n", g_failures);

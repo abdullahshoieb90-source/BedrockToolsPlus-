@@ -7,12 +7,14 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cctype>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <limits>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -1040,5 +1042,147 @@ inline std::vector<std::pair<Vec3, Vec3>> buildEntityImpactMarker(const Vec3& hi
         Vec3{hitPos.x + up.x * (radius * 0.45f), hitPos.y + up.y * (radius * 0.45f), hitPos.z + up.z * (radius * 0.45f)});
     return segs;
 }
+
+// Fail-closed local-world gate that allows Trajectory Preview ONLY while an
+// in-process integrated server (`ServerPlayer`) is actively ticking alongside
+// the client's `LocalPlayer`. Remote multiplayer servers (featured servers,
+// external/BDS/Geyser/PocketMine servers, Realms, friends' worlds, and remote
+// LAN servers) never instantiate a `ServerPlayer` inside the client process,
+// so the gate stays closed across every network transport (RakNet and
+// NetherNet/WebRTC) and even at 0 ms ping.
+class LocalWorldGate {
+public:
+    static constexpr int kMaxLocalTicksWithoutServer = 60;
+
+    void onServerPlayerTick(const void* serverPlayer) {
+        if (!serverPlayer) return;
+        std::lock_guard lock(m_mutex);
+        if (std::find(m_activeServerPlayers.begin(), m_activeServerPlayers.end(), serverPlayer) ==
+            m_activeServerPlayers.end()) {
+            m_activeServerPlayers.push_back(serverPlayer);
+        }
+        ++m_serverTickSeq;
+        if (m_lastLocalLevel != nullptr && m_hasObservedLocalTick) {
+            m_seenServerTickSeq = m_serverTickSeq;
+            m_localTicksWithoutServer = 0;
+            m_confirmed = true;
+            m_allowed.store(true, std::memory_order_release);
+        }
+    }
+
+    bool onServerPlayerDestroyed(const void* serverPlayer) {
+        std::lock_guard lock(m_mutex);
+        if (serverPlayer) {
+            m_activeServerPlayers.erase(
+                std::remove(m_activeServerPlayers.begin(), m_activeServerPlayers.end(), serverPlayer),
+                m_activeServerPlayers.end());
+        } else {
+            m_activeServerPlayers.clear();
+        }
+        if (m_activeServerPlayers.empty()) {
+            m_confirmed = false;
+            m_localTicksWithoutServer = kMaxLocalTicksWithoutServer;
+            m_allowed.store(false, std::memory_order_release);
+            return true;
+        }
+        return false;
+    }
+
+    void onLevelDestroyed() {
+        std::lock_guard lock(m_mutex);
+        m_activeServerPlayers.clear();
+        m_lastLocalLevel = nullptr;
+        m_hasObservedLocalTick = false;
+        m_seenServerTickSeq = m_serverTickSeq;
+        m_localTicksWithoutServer = kMaxLocalTicksWithoutServer;
+        m_confirmed = false;
+        m_allowed.store(false, std::memory_order_release);
+    }
+
+    bool onLocalPlayerTick(const void* clientLevel) {
+        std::lock_guard lock(m_mutex);
+        if (!clientLevel) {
+            m_confirmed = false;
+            m_allowed.store(false, std::memory_order_release);
+            return false;
+        }
+
+        if (m_lastLocalLevel != clientLevel) {
+            const bool switchedFromPreviousLevel = (m_lastLocalLevel != nullptr);
+            m_lastLocalLevel = clientLevel;
+            m_hasObservedLocalTick = true;
+
+            if (switchedFromPreviousLevel) {
+                // Switched directly to a different ClientLevel* without a
+                // prior LevelDtor callback: drop stale ServerPlayers and wait
+                // for a fresh ServerPlayer tick from the new world.
+                m_activeServerPlayers.clear();
+                m_seenServerTickSeq = m_serverTickSeq;
+                m_localTicksWithoutServer = kMaxLocalTicksWithoutServer;
+                m_confirmed = false;
+            } else if (!m_activeServerPlayers.empty() && m_serverTickSeq != m_seenServerTickSeq) {
+                m_seenServerTickSeq = m_serverTickSeq;
+                m_localTicksWithoutServer = 0;
+                m_confirmed = true;
+            } else {
+                m_seenServerTickSeq = m_serverTickSeq;
+                m_localTicksWithoutServer = kMaxLocalTicksWithoutServer;
+                m_confirmed = false;
+            }
+
+            const bool allowed = m_confirmed && !m_activeServerPlayers.empty();
+            m_allowed.store(allowed, std::memory_order_release);
+            return allowed;
+        }
+
+        m_hasObservedLocalTick = true;
+        if (m_serverTickSeq != m_seenServerTickSeq && !m_activeServerPlayers.empty()) {
+            m_seenServerTickSeq = m_serverTickSeq;
+            m_localTicksWithoutServer = 0;
+            m_confirmed = true;
+        } else if (m_activeServerPlayers.empty()) {
+            m_confirmed = false;
+            m_localTicksWithoutServer = kMaxLocalTicksWithoutServer;
+        } else {
+            if (m_localTicksWithoutServer < kMaxLocalTicksWithoutServer) {
+                ++m_localTicksWithoutServer;
+            }
+            if (m_localTicksWithoutServer >= kMaxLocalTicksWithoutServer) {
+                m_confirmed = false;
+            }
+        }
+
+        const bool allowed = m_confirmed && !m_activeServerPlayers.empty();
+        m_allowed.store(allowed, std::memory_order_release);
+        return allowed;
+    }
+
+    bool isAllowed() const noexcept {
+        return m_allowed.load(std::memory_order_acquire);
+    }
+
+    void reset() {
+        std::lock_guard lock(m_mutex);
+        m_activeServerPlayers.clear();
+        m_lastLocalLevel = nullptr;
+        m_hasObservedLocalTick = false;
+        m_serverTickSeq = 0;
+        m_seenServerTickSeq = 0;
+        m_localTicksWithoutServer = kMaxLocalTicksWithoutServer;
+        m_confirmed = false;
+        m_allowed.store(false, std::memory_order_release);
+    }
+
+private:
+    mutable std::mutex m_mutex;
+    std::vector<const void*> m_activeServerPlayers;
+    const void* m_lastLocalLevel = nullptr;
+    bool m_hasObservedLocalTick = false;
+    std::uint64_t m_serverTickSeq = 0;
+    std::uint64_t m_seenServerTickSeq = 0;
+    int m_localTicksWithoutServer = kMaxLocalTicksWithoutServer;
+    bool m_confirmed = false;
+    std::atomic<bool> m_allowed{false};
+};
 
 } // namespace trajectory

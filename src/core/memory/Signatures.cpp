@@ -1,4 +1,5 @@
 #include <bedrocktools/memory/Signatures.hpp>
+#include <bedrocktools/sdk/offsets/Core.hpp>
 
 #include <array>
 #include <string>
@@ -154,12 +155,17 @@ const std::array<SignatureDefinition, SignatureCount> definitions{{
     SignatureDefinition{SignatureId::ActorSetHeadRotation, "? ? ? F9 ? ? ? 52 ? ? ? 72 ? ? ? A9 08 01 0B CB ? ? ? D3 ? ? ? 51 0C 01 0A 8A ? ? ? B9 6B 0D 0C 8B ? ? ? F9 ? ? ? F9 ? ? ? B1 ? ? ? 54 8B 15 0B 8B ? ? ? B9 BF 01 0A 6B ? ? ? 54 ? ? ? F9 7F 01 09 EB ? ? ? 54 ? ? ? F9 ? ? ? B4 ? ? ? A9 ? ? ? D3 8C 01 0A CB 7F 0D 8C EB ? ? ? 54 ? ? ? F8 ? ? ? B4 ? ? ? 92 ? ? ? 12 ? ? ? 92 ? ? ? B8 ? ? ? 32 48 01 08 4A 1F 01 0B 6B ? ? ? 54 ? ? ? D3 ? ? ? F9 ? ? ? 92 ? ? ? F8 ? ? ? B4 ? ? ? 92 ? ? ? 92 08 0D 09 8B ? ? ? 2D C0 03 5F D6"},
     SignatureDefinition{SignatureId::NameTagThirdPersonPatch, "? ? ? 54 ? ? ? F9 ? ? ? F9 E0 03 1A AA 00 01 3F D6 ? ? ? 37 ? ? ? F9 ? ? ? A9"},
     SignatureDefinition{SignatureId::ItemInHandFirstPersonTransformPatch, "? ? ? 2D ? ? ? 2D ? ? ? ? ? ? ? 71 ? ? ? 54 ? ? ? 91 ? ? ? ? 0C 00 22 1E"},
+    SignatureDefinition{SignatureId::ServerPlayerNormalTick, "", "12ServerPlayer", bedrocktools::sdk::offsets::VTable::ActorNormalTick},
+    SignatureDefinition{SignatureId::ServerPlayerDtor, "", "12ServerPlayer", bedrocktools::sdk::offsets::VTable::ActorDtor},
 }};
 
 #ifdef BEDROCKTOOLS_TRAJECTORY_ONLY
 bool shouldResolveSignature(SignatureId id) noexcept {
     switch (id) {
         case SignatureId::NormalTick:
+        case SignatureId::LevelDtor:
+        case SignatureId::ServerPlayerNormalTick:
+        case SignatureId::ServerPlayerDtor:
         case SignatureId::ContainerScreenControllerOpen:
         case SignatureId::ContainerScreenControllerDtor:
         case SignatureId::ChatScreenOpen:

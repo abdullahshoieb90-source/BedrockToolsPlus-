@@ -48,6 +48,10 @@ Batch g_currentBatch;
 fake_render::GpuColor g_gpu;
 
 void fakeRenderLevel(void*, void*, void*) {}
+void fakeServerPlayerNormalTick(void*) {}
+void* fakeServerPlayerDtor(void* p) { return p; }
+void* fakeLevelDtor(void* p) { return p; }
+int g_fakeServerPlayerToken = 1;
 void fakeTessBegin(void*, void*, int mode, int vertexCount, int) {
     g_currentBatch = {};
     g_currentBatch.mode = mode;
@@ -164,6 +168,12 @@ std::uintptr_t resolve(SignatureId id) {
             return reinterpret_cast<std::uintptr_t>(&fakeGetRawNameId);
         case SignatureId::NbtTreeFind:
             return reinterpret_cast<std::uintptr_t>(&fakeNbtTreeFind);
+        case SignatureId::ServerPlayerNormalTick:
+            return reinterpret_cast<std::uintptr_t>(&fakeServerPlayerNormalTick);
+        case SignatureId::ServerPlayerDtor:
+            return reinterpret_cast<std::uintptr_t>(&fakeServerPlayerDtor);
+        case SignatureId::LevelDtor:
+            return reinterpret_cast<std::uintptr_t>(&fakeLevelDtor);
         default:
             return 0;
     }
@@ -280,6 +290,7 @@ struct FakeActor {
     alignas(std::max_align_t) std::array<std::byte, 0x40> rotComp{};
     alignas(std::max_align_t) std::array<std::byte, 0x100> dimension{};
     alignas(std::max_align_t) std::array<std::byte, 0x40> blockSource{};
+    alignas(std::max_align_t) std::array<std::byte, 0x40> clientLevel{};
     void* carriedStack = nullptr;
     int itemUseDuration = 0;
 
@@ -314,8 +325,14 @@ struct FakeActor {
 
         void* dimPtr = dimension.data();
         void* bsPtr = blockSource.data();
+        void* levelPtr = clientLevel.data();
         writeAt(body, off::Actor::mDimension, dimPtr);
+        writeAt(body, off::Actor::mLevel, levelPtr);
         writeAt(dimension, off::Dimension::mBlockSource, bsPtr);
+    }
+
+    void setLevel(void* levelPtr) {
+        writeAt(body, off::Actor::mLevel, levelPtr);
     }
 
     void* ptr() { return body.data(); }
@@ -348,7 +365,7 @@ struct FakeRenderEnv {
     }
 };
 
-void resetTestEnv() {
+void resetTestEnv(bool localWorld = true) {
     g_batches.clear();
     g_nearbyActors.clear();
     g_stackRawNames.clear();
@@ -358,6 +375,10 @@ void resetTestEnv() {
     g_offhandStack = nullptr;
     g_solidBlockPredicate = nullptr;
     clearSnapshot();
+    s_localWorldGate.reset();
+    if (localWorld) {
+        serverPlayerNormalTickHook(&g_fakeServerPlayerToken);
+    }
 }
 
 void testBowBlockHitAndStyles(ProjectileTrajectoryModule& mod, FakeRenderEnv& env) {
@@ -592,6 +613,106 @@ void testConfigRoundtrip(ProjectileTrajectoryModule& mod) {
           "saveConfig preserves boolean toggles");
 }
 
+void testServerBlocking(ProjectileTrajectoryModule& mod, FakeRenderEnv& env) {
+    // Reset module flags to defaults for clean draw assertions.
+    mod.lineStyle = trajectory::StyleSolid;
+    mod.lineOpacity = 0.85f;
+    mod.impactMarker = true;
+    mod.blockHighlight = true;
+    mod.entityHighlight = true;
+    mod.onlyWhenAiming = false;
+    mod.onlyOnEntityHit = false;
+    mod.throughWalls = false;
+    mod.enabled = true;
+
+    FakeItem bowItem("item.bow");
+    FakeStack bowStack;
+    bowStack.setup(&bowItem, 1, "bow");
+
+    FakeActor player;
+    player.init({{0.2f, 64.0f, 0.2f}, {0.8f, 65.8f, 0.8f}}, {0.0f, 0.0f}, off::ActorCategories::IsPlayer);
+    player.carriedStack = bowStack.ptr();
+
+    int remoteServerLevel = 1;
+    int singleplayerLevel1 = 2;
+    int singleplayerLevel2 = 3;
+    int serverPlayer1 = 101;
+    int serverPlayer2 = 102;
+
+    bedrocktools::events::LocalPlayerTickEvent tick{
+        reinterpret_cast<bedrocktools::sdk::Player*>(player.ptr())};
+
+    // 1. Fresh remote server join (no ServerPlayer ticks) -> completely suppressed.
+    resetTestEnv(/*localWorld=*/false);
+    g_solidBlockPredicate = [](int, int y, int) { return y < 64; };
+    player.setLevel(&remoteServerLevel);
+    player.itemUseDuration = 71980; // fully drawn bow
+    bedrocktools::events::bus().publish(tick);
+    g_batches.clear();
+    renderTrajectory(env.levelRenderer.data(), env.screenContext.data());
+    check(g_batches.empty(), "remote server join blocks trajectory rendering completely");
+
+    // 2. Singleplayer works -> leave (dtors) -> join remote server -> blocked immediately.
+    levelDtorHook(&remoteServerLevel);
+    serverPlayerNormalTickHook(&serverPlayer1);
+    player.setLevel(&singleplayerLevel1);
+    bedrocktools::events::bus().publish(tick);
+    g_batches.clear();
+    renderTrajectory(env.levelRenderer.data(), env.screenContext.data());
+    check(g_batches.size() == 4, "singleplayer world renders trajectory normally");
+
+    serverPlayerDtorHook(&serverPlayer1);
+    levelDtorHook(&singleplayerLevel1);
+    g_batches.clear();
+    renderTrajectory(env.levelRenderer.data(), env.screenContext.data());
+    check(g_batches.empty(), "leaving singleplayer clears snapshot before next tick");
+
+    player.setLevel(&remoteServerLevel);
+    bedrocktools::events::bus().publish(tick);
+    g_batches.clear();
+    renderTrajectory(env.levelRenderer.data(), env.screenContext.data());
+    check(g_batches.empty(), "joining server after singleplayer stays completely blocked");
+
+    // 3. Direct ClientLevel* change from singleplayer to server even without dtors.
+    levelDtorHook(&remoteServerLevel);
+    serverPlayerNormalTickHook(&serverPlayer1);
+    player.setLevel(&singleplayerLevel1);
+    bedrocktools::events::bus().publish(tick);
+    g_batches.clear();
+    renderTrajectory(env.levelRenderer.data(), env.screenContext.data());
+    check(g_batches.size() == 4, "singleplayer re-established before direct switch test");
+
+    player.setLevel(&remoteServerLevel);
+    bedrocktools::events::bus().publish(tick);
+    g_batches.clear();
+    renderTrajectory(env.levelRenderer.data(), env.screenContext.data());
+    check(g_batches.empty(), "direct switch to server ClientLevel* without dtors blocks immediately");
+
+    // 4. Module toggled off -> on while already in singleplayer vs on a server.
+    mod.enabled = false;
+    mod.onDisable();
+    bedrocktools::events::bus().publish(tick); // still on remoteServerLevel
+    mod.enabled = true;
+    mod.onEnable();
+    bedrocktools::events::bus().publish(tick);
+    g_batches.clear();
+    renderTrajectory(env.levelRenderer.data(), env.screenContext.data());
+    check(g_batches.empty(), "enabling module mid-session on server remains blocked");
+
+    mod.enabled = false;
+    mod.onDisable();
+    levelDtorHook(&remoteServerLevel);
+    serverPlayerNormalTickHook(&serverPlayer2);
+    player.setLevel(&singleplayerLevel2);
+    bedrocktools::events::bus().publish(tick); // tracked while disabled
+    mod.enabled = true;
+    mod.onEnable();
+    bedrocktools::events::bus().publish(tick);
+    g_batches.clear();
+    renderTrajectory(env.levelRenderer.data(), env.screenContext.data());
+    check(g_batches.size() == 4, "enabling module mid-session in singleplayer works immediately");
+}
+
 } // namespace
 
 int main() {
@@ -608,6 +729,7 @@ int main() {
     testEntityHitAndOnlyOnEntityHit(mod, env);
     testCrossbowMultishotFireworkAndRiptideNbt(mod, env);
     testConfigRoundtrip(mod);
+    testServerBlocking(mod, env);
 
     mod.onDisable();
 

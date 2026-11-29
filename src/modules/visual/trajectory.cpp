@@ -113,6 +113,9 @@ using TessellatorColorFn = void (*)(void*, float, float, float, float);
 using TessellatorVertexFn = void (*)(void*, float, float, float);
 using RenderMeshImmediatelyFn = void (*)(void*, void*, void*, char*);
 using RenderLevelFn = void (*)(void*, void*, void*);
+using ServerPlayerNormalTickFn = void (*)(void*);
+using ServerPlayerDtorFn = void* (*)(void*);
+using LevelDtorFn = void* (*)(void*);
 
 using FetchNearbyFn = ActorVec (*)(void* actor, Vec3* extent, int actorType);
 using ActorIsPlayerFn = bool (*)(void* actor);
@@ -160,6 +163,11 @@ TessellatorColorFn s_tessColor = nullptr;
 TessellatorVertexFn s_tessVertex = nullptr;
 RenderMeshImmediatelyFn s_renderMesh = nullptr;
 RenderLevelFn s_renderLevelOriginal = nullptr;
+ServerPlayerNormalTickFn s_serverPlayerNormalTickOriginal = nullptr;
+ServerPlayerDtorFn s_serverPlayerDtorOriginal = nullptr;
+LevelDtorFn s_levelDtorOriginal = nullptr;
+bool s_localWorldHooksInstalled = false;
+trajectory::LocalWorldGate s_localWorldGate{};
 
 FetchNearbyFn s_fetchNearby = nullptr;
 ActorIsPlayerFn s_actorIsPlayer = nullptr;
@@ -320,6 +328,14 @@ bool readActorRotation(const void* actor, Vec2& outRot) noexcept {
         return false;
     }
     return readValue(rotComp, outRot) && trajectory::finiteVec2(outRot);
+}
+
+void* readActorLevel(const void* actor) noexcept {
+    void* level = nullptr;
+    if (!readField(actor, off::Actor::mLevel, level) || !isValidPtr(level)) {
+        return nullptr;
+    }
+    return level;
 }
 
 void* readBlockSource(const void* actor) noexcept {
@@ -586,7 +602,16 @@ void clearSnapshot() {
 }
 
 void updateSnapshot(void* localPlayer) {
-    if (!g_module || !g_module->enabled || !isValidPtr(localPlayer) || isActorRemoved(localPlayer)) {
+    if (!g_module || !isValidPtr(localPlayer) || isActorRemoved(localPlayer)) {
+        clearSnapshot();
+        return;
+    }
+
+    // Track local-world status even when disabled so toggling the module on
+    // mid-session immediately reflects whether we are in singleplayer or on a
+    // remote multiplayer server.
+    const bool inLocalWorld = s_localWorldGate.onLocalPlayerTick(readActorLevel(localPlayer));
+    if (!inLocalWorld || !g_module->enabled) {
         clearSnapshot();
         return;
     }
@@ -806,6 +831,7 @@ void drawBoxHighlight(void* screenContext,
 
 void renderTrajectory(void* levelRenderer, void* screenContext) {
     if (!g_module || !g_module->enabled) return;
+    if (!s_localWorldGate.isAllowed()) return;
     if (!isValidPtr(levelRenderer) || !isValidPtr(screenContext)) return;
     if (!s_tessBegin || !s_tessColor || !s_tessVertex || !s_renderMesh) return;
 
@@ -1013,6 +1039,53 @@ void renderLevelHook(void* levelRenderer, void* screenContext, void* a3) {
     renderTrajectory(levelRenderer, screenContext);
 }
 
+void serverPlayerNormalTickHook(void* serverPlayer) {
+    s_localWorldGate.onServerPlayerTick(serverPlayer);
+    if (s_serverPlayerNormalTickOriginal) {
+        s_serverPlayerNormalTickOriginal(serverPlayer);
+    }
+}
+
+void* serverPlayerDtorHook(void* serverPlayer) {
+    if (s_localWorldGate.onServerPlayerDestroyed(serverPlayer)) {
+        clearSnapshot();
+    }
+    return s_serverPlayerDtorOriginal ? s_serverPlayerDtorOriginal(serverPlayer) : nullptr;
+}
+
+void* levelDtorHook(void* level) {
+    s_localWorldGate.onLevelDestroyed();
+    clearSnapshot();
+    return s_levelDtorOriginal ? s_levelDtorOriginal(level) : nullptr;
+}
+
+void installLocalWorldHooks() {
+    if (s_localWorldHooksInstalled) return;
+    s_localWorldHooksInstalled = true;
+
+    if (const std::uintptr_t fn =
+            bedrocktools::memory::resolve(bedrocktools::memory::SignatureId::ServerPlayerNormalTick)) {
+        bedrocktools::hooks::install(
+            reinterpret_cast<void*>(fn),
+            reinterpret_cast<void*>(&serverPlayerNormalTickHook),
+            reinterpret_cast<void**>(&s_serverPlayerNormalTickOriginal));
+    }
+    if (const std::uintptr_t fn =
+            bedrocktools::memory::resolve(bedrocktools::memory::SignatureId::ServerPlayerDtor)) {
+        bedrocktools::hooks::install(
+            reinterpret_cast<void*>(fn),
+            reinterpret_cast<void*>(&serverPlayerDtorHook),
+            reinterpret_cast<void**>(&s_serverPlayerDtorOriginal));
+    }
+    if (const std::uintptr_t fn =
+            bedrocktools::memory::resolve(bedrocktools::memory::SignatureId::LevelDtor)) {
+        bedrocktools::hooks::install(
+            reinterpret_cast<void*>(fn),
+            reinterpret_cast<void*>(&levelDtorHook),
+            reinterpret_cast<void**>(&s_levelDtorOriginal));
+    }
+}
+
 void resolveNativeFunctions() {
     auto resolve = [](bedrocktools::memory::SignatureId id) -> std::uintptr_t {
         return bedrocktools::memory::resolve(id);
@@ -1131,7 +1204,7 @@ void readLineStyle(const nlohmann::json& j, int& target) {
 
 ProjectileTrajectoryModule::ProjectileTrajectoryModule()
     : Module("Trajectory Preview",
-             "Previews 3D landing arcs and impact targets for bows, crossbows, tridents, ender pearls, and throwables.") {
+             "Previews 3D landing arcs and impact targets in singleplayer worlds (disabled on servers).") {
     showInMenu = true;
     hideInHudEditor = true;
     g_module = this;
@@ -1148,6 +1221,7 @@ void ProjectileTrajectoryModule::onInit() {
     if (renderLevel) m_patchTarget = reinterpret_cast<void*>(renderLevel);
 
     resolveNativeFunctions();
+    installLocalWorldHooks();
 
     bedrocktools::events::bus().subscribe<bedrocktools::events::LocalPlayerTickEvent>(
         [this](auto& event) {
