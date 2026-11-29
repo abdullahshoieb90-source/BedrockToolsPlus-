@@ -75,24 +75,44 @@ float simulateArrowMissDistance(const Vec3& launch,
 }
 
 void testRadioAndConfigHelpers() {
-    assert(autobow::targetModeRadioValue(autobow::TargetPlayers) == "Players,Players,Mobs,Both");
-    assert(autobow::targetModeRadioValue(autobow::TargetMobs) == "Mobs,Players,Mobs,Both");
-    assert(autobow::targetModeRadioValue(autobow::TargetBoth) == "Both,Players,Mobs,Both");
+    // Launcher radio format is "<selectedIndex>,<label0>,<label1>,..."
+    // matching Crosshair, HitRange, JumpCircle, Wings, and HitSound.
+    assert(autobow::targetModeRadioValue(autobow::TargetPlayers) == "0,Players,Mobs,Both");
+    assert(autobow::targetModeRadioValue(autobow::TargetMobs) == "1,Players,Mobs,Both");
+    assert(autobow::targetModeRadioValue(autobow::TargetBoth) == "2,Players,Mobs,Both");
+    // Plain numeric index strings (sent by launcher onModuleConfigChanged):
+    assert(autobow::targetModeIndex("0") == autobow::TargetPlayers);
+    assert(autobow::targetModeIndex("1") == autobow::TargetMobs);
+    assert(autobow::targetModeIndex("2") == autobow::TargetBoth);
+    // Full "<index>,<labels>" strings (persisted in config.json):
+    assert(autobow::targetModeIndex("0,Players,Mobs,Both") == autobow::TargetPlayers);
+    assert(autobow::targetModeIndex("1,Players,Mobs,Both") == autobow::TargetMobs);
+    assert(autobow::targetModeIndex("2,Players,Mobs,Both") == autobow::TargetBoth);
+    // Legacy/hand-edited label strings still parse cleanly:
     assert(autobow::targetModeIndex("Players") == autobow::TargetPlayers);
     assert(autobow::targetModeIndex("mobs,Players,Mobs,Both") == autobow::TargetMobs);
     assert(autobow::targetModeIndex("BOTH") == autobow::TargetBoth);
     assert(autobow::targetModeIndex("invalid") == autobow::TargetBoth);
+    assert(autobow::targetModeIndex("99", autobow::TargetPlayers) == autobow::TargetPlayers);
 
-    assert(autobow::priorityRadioValue(autobow::PriorityCrosshair) == "Crosshair,Crosshair,Distance");
-    assert(autobow::priorityRadioValue(autobow::PriorityDistance) == "Distance,Crosshair,Distance");
+    assert(autobow::priorityRadioValue(autobow::PriorityCrosshair) == "0,Crosshair,Distance");
+    assert(autobow::priorityRadioValue(autobow::PriorityDistance) == "1,Crosshair,Distance");
+    assert(autobow::priorityIndex("0") == autobow::PriorityCrosshair);
+    assert(autobow::priorityIndex("1") == autobow::PriorityDistance);
+    assert(autobow::priorityIndex("1,Crosshair,Distance") == autobow::PriorityDistance);
     assert(autobow::priorityIndex("distance") == autobow::PriorityDistance);
     assert(autobow::priorityIndex("Crosshair,Crosshair,Distance") == autobow::PriorityCrosshair);
 
-    assert(autobow::aimPointRadioValue(autobow::AimHead) == "Head,Head,Body,Feet");
-    assert(autobow::aimPointRadioValue(autobow::AimBody) == "Body,Head,Body,Feet");
-    assert(autobow::aimPointRadioValue(autobow::AimFeet) == "Feet,Head,Body,Feet");
+    assert(autobow::aimPointRadioValue(autobow::AimHead) == "0,Head,Body,Feet");
+    assert(autobow::aimPointRadioValue(autobow::AimBody) == "1,Head,Body,Feet");
+    assert(autobow::aimPointRadioValue(autobow::AimFeet) == "2,Head,Body,Feet");
+    assert(autobow::aimPointIndex("0") == autobow::AimHead);
+    assert(autobow::aimPointIndex("1") == autobow::AimBody);
+    assert(autobow::aimPointIndex("2") == autobow::AimFeet);
+    assert(autobow::aimPointIndex("2,Head,Body,Feet") == autobow::AimFeet);
     assert(autobow::aimPointIndex("head") == autobow::AimHead);
     assert(autobow::aimPointIndex("Feet,Head,Body,Feet") == autobow::AimFeet);
+    assert(autobow::aimPointIndex("invalid", autobow::AimHead) == autobow::AimHead);
 
     assert(near(autobow::safeRange(2.0f), autobow::minRange));
     assert(near(autobow::safeRange(500.0f), autobow::maxRange));

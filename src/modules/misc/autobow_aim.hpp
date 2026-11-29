@@ -139,7 +139,9 @@ inline std::string_view stripRadioTail(std::string_view value) {
 }
 
 inline std::string formatRadio(int index, const char* const* labels, int count) {
-    std::string result(labels[index]);
+    // Launcher radio format (matching Crosshair, HitRange, JumpCircle, Wings,
+    // and HitSound): "<selectedIndex>,<label0>,<label1>,...".
+    std::string result = std::to_string(index);
     for (int i = 0; i < count; ++i) {
         result.push_back(',');
         result.append(labels[i]);
@@ -148,7 +150,34 @@ inline std::string formatRadio(int index, const char* const* labels, int count) 
 }
 
 inline int parseRadio(std::string_view value, const char* const* labels, int count, int fallback) {
-    const std::string token = toLowerAscii(stripRadioTail(value));
+    std::string_view head = stripRadioTail(value);
+    while (!head.empty() && std::isspace(static_cast<unsigned char>(head.front()))) {
+        head.remove_prefix(1);
+    }
+    while (!head.empty() && std::isspace(static_cast<unsigned char>(head.back()))) {
+        head.remove_suffix(1);
+    }
+    if (head.empty()) return fallback;
+
+    // The launcher menu reports a plain 0-based numeric index ("0", "1", ...)
+    // on selection changes, and saved configs store "<index>,<label0>,...".
+    bool allDigits = true;
+    for (char c : head) {
+        if (!std::isdigit(static_cast<unsigned char>(c))) {
+            allDigits = false;
+            break;
+        }
+    }
+    if (allDigits) {
+        try {
+            const int idx = std::stoi(std::string(head));
+            if (idx >= 0 && idx < count) return idx;
+        } catch (...) {}
+        return fallback;
+    }
+
+    // Also accept label names ("Players", "Head", ...) for legacy or hand-edited configs.
+    const std::string token = toLowerAscii(head);
     for (int i = 0; i < count; ++i) {
         if (token == toLowerAscii(labels[i])) return i;
     }
@@ -161,24 +190,24 @@ inline std::string targetModeRadioValue(int mode) {
     return detail::formatRadio(safeTargetMode(mode), kTargetModeLabels, kTargetModeCount);
 }
 
-inline int targetModeIndex(std::string_view value) {
-    return detail::parseRadio(value, kTargetModeLabels, kTargetModeCount, TargetBoth);
+inline int targetModeIndex(std::string_view value, int fallback = TargetBoth) {
+    return detail::parseRadio(value, kTargetModeLabels, kTargetModeCount, safeTargetMode(fallback));
 }
 
 inline std::string priorityRadioValue(int mode) {
     return detail::formatRadio(safePriority(mode), kPriorityLabels, kPriorityCount);
 }
 
-inline int priorityIndex(std::string_view value) {
-    return detail::parseRadio(value, kPriorityLabels, kPriorityCount, PriorityCrosshair);
+inline int priorityIndex(std::string_view value, int fallback = PriorityCrosshair) {
+    return detail::parseRadio(value, kPriorityLabels, kPriorityCount, safePriority(fallback));
 }
 
 inline std::string aimPointRadioValue(int point) {
     return detail::formatRadio(safeAimPoint(point), kAimPointLabels, kAimPointCount);
 }
 
-inline int aimPointIndex(std::string_view value) {
-    return detail::parseRadio(value, kAimPointLabels, kAimPointCount, AimBody);
+inline int aimPointIndex(std::string_view value, int fallback = AimBody) {
+    return detail::parseRadio(value, kAimPointLabels, kAimPointCount, safeAimPoint(fallback));
 }
 
 // Classifies an item's raw name id (e.g. "bow", "minecraft:bow", "crossbow")
@@ -291,8 +320,8 @@ inline bedrocktools::sdk::Vec3 aimPointOnBox(const bedrocktools::sdk::AABB& box,
     const float height = box.max.y - box.min.y;
     float frac = 0.55f;
     switch (safeAimPoint(aimPoint)) {
-        case AimHead: frac = 0.85f; break;
-        case AimFeet: frac = 0.20f; break;
+        case AimHead: frac = 0.88f; break;
+        case AimFeet: frac = 0.12f; break;
         case AimBody:
         default: frac = 0.55f; break;
     }

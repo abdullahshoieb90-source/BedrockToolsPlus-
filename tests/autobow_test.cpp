@@ -567,14 +567,98 @@ void testVerticalAndHorizontalConvergence() {
     assert(near(self.rot.y, expectedLow.y, 0.5f));
 }
 
+void testLauncherRadioSelectionChangesTargetAndAimPoint() {
+    resetWorld();
+    AutoBowModule mod;
+    mod.onInit();
+    mod.setMasterEnabled(true);
+    mod.smoothAim = false;
+    mod.gravityCompensation = false;
+    mod.predictMovement = false;
+
+    // Helper reproducing ModuleMenu.cpp onModuleConfigChanged for Radio options:
+    // the launcher sends the 0-based index string ("0", "1", "2").
+    auto applyLauncherRadio = [&](const char* key, const char* indexValue) {
+        nlohmann::json j;
+        mod.saveConfig(j);
+        j[key] = std::string(indexValue);
+        mod.loadConfig(j);
+    };
+
+    ActorBundle self;
+    self.setup(0.0f, 64.0f, 0.0f, true, false);
+    WeaponBundle bow;
+    bow.setup("bow", "item.bow");
+    self.actor.carriedItem = &bow.stack;
+    self.actor.useDurationRemaining = 71980;
+
+    // Player to the RIGHT (-X, +Z -> yaw > 0), Mob to the LEFT (+X, +Z -> yaw < 0).
+    ActorBundle otherPlayer;
+    otherPlayer.setup(-5.0f, 64.0f, 10.0f, true, false);
+    ActorBundle mob;
+    mob.setup(5.0f, 64.0f, 10.0f, false, true);
+    g_world.nearby = {
+        {&mob.actor, 11.2f, 0.0f},
+        {&otherPlayer.actor, 11.2f, 0.0f},
+    };
+
+    // Launcher selects Target Mode = "0" (Players): MUST aim at player (+yaw), ignore mob.
+    applyLauncherRadio("targetMode", "0");
+    assert(mod.snapshotConfig().targetMode == autobow::TargetPlayers);
+    self.rot = {0.0f, 0.0f};
+    mod.clearRuntimeState();
+    mod.onPlayerTick(&self.actor);
+    assert(self.rot.y > 20.0f);
+
+    // Launcher selects Target Mode = "1" (Mobs): MUST aim at mob (-yaw), ignore player.
+    applyLauncherRadio("targetMode", "1");
+    assert(mod.snapshotConfig().targetMode == autobow::TargetMobs);
+    self.rot = {0.0f, 0.0f};
+    mod.clearRuntimeState();
+    mod.onPlayerTick(&self.actor);
+    assert(self.rot.y < -20.0f);
+
+    // Also verify when only a mob exists and Target Mode = "0" (Players): NEVER aims.
+    g_world.nearby = {{&mob.actor, 11.2f, 0.0f}};
+    applyLauncherRadio("targetMode", "0");
+    self.rot = {0.0f, 0.0f};
+    g_world.appliedDeltas.clear();
+    mod.clearRuntimeState();
+    mod.onPlayerTick(&self.actor);
+    assert(g_world.appliedDeltas.empty());
+
+    // Aim Point radio test on a target 10 blocks directly ahead:
+    // "0" = Head, "1" = Body, "2" = Feet -> pitchHead < pitchBody < pitchFeet.
+    ActorBundle dummy;
+    dummy.setup(0.0f, 64.0f, 10.0f, false, true);
+    g_world.nearby = {{&dummy.actor, 10.0f, 0.0f}};
+    applyLauncherRadio("targetMode", "1"); // Mobs
+
+    auto measurePitchForAimPoint = [&](const char* radioIdx) -> float {
+        applyLauncherRadio("aimPoint", radioIdx);
+        self.rot = {0.0f, 0.0f};
+        mod.clearRuntimeState();
+        mod.onPlayerTick(&self.actor);
+        return self.rot.x;
+    };
+
+    const float pitchHead = measurePitchForAimPoint("0");
+    const float pitchBody = measurePitchForAimPoint("1");
+    const float pitchFeet = measurePitchForAimPoint("2");
+    assert(mod.snapshotConfig().aimPoint == autobow::AimFeet);
+    // Negative pitch looks up, positive pitch looks down: Head < Body < Feet.
+    assert(pitchHead < pitchBody - 2.0f);
+    assert(pitchBody < pitchFeet - 2.0f);
+}
+
 void testConfigRoundTrip() {
     AutoBowModule mod;
     nlohmann::json saved;
     mod.saveConfig(saved);
 
-    assert(saved["targetMode"].get<std::string>() == "Both,Players,Mobs,Both");
-    assert(saved["priority"].get<std::string>() == "Crosshair,Crosshair,Distance");
-    assert(saved["aimPoint"].get<std::string>() == "Body,Head,Body,Feet");
+    assert(saved["targetMode"].get<std::string>() == "2,Players,Mobs,Both");
+    assert(saved["priority"].get<std::string>() == "0,Crosshair,Distance");
+    assert(saved["aimPoint"].get<std::string>() == "1,Head,Body,Feet");
     assert(near(saved["maxRange"].get<float>(), autobow::defaultRange));
     assert(near(saved["fovAngle"].get<float>(), autobow::defaultFovAngle));
     assert(saved["smoothAim"].get<bool>() == true);
@@ -585,8 +669,22 @@ void testConfigRoundTrip() {
     assert(saved["ignoreInvisible"].get<bool>() == true);
     assert(saved["includeCrossbow"].get<bool>() == false);
 
+    // Launcher sends plain numeric index strings on menu selection.
+    nlohmann::json launcherUpdate;
+    launcherUpdate["targetMode"] = std::string("0");
+    launcherUpdate["priority"] = std::string("1");
+    launcherUpdate["aimPoint"] = std::string("2");
+    mod.loadConfig(launcherUpdate);
+    {
+        const auto cfg = mod.snapshotConfig();
+        assert(cfg.targetMode == autobow::TargetPlayers);
+        assert(cfg.priority == autobow::PriorityDistance);
+        assert(cfg.aimPoint == autobow::AimFeet);
+    }
+
+    // Legacy label-prefixed configs also migrate cleanly.
     nlohmann::json custom;
-    custom["targetMode"] = std::string("Players");
+    custom["targetMode"] = std::string("Players,Players,Mobs,Both");
     custom["priority"] = std::string("Distance");
     custom["aimPoint"] = std::string("Head");
     custom["maxRange"] = 250.0f;      // Should clamp to maxRange (96.0)
@@ -616,9 +714,9 @@ void testConfigRoundTrip() {
 
     nlohmann::json resaved;
     mod.saveConfig(resaved);
-    assert(resaved["targetMode"].get<std::string>() == "Players,Players,Mobs,Both");
-    assert(resaved["priority"].get<std::string>() == "Distance,Crosshair,Distance");
-    assert(resaved["aimPoint"].get<std::string>() == "Head,Head,Body,Feet");
+    assert(resaved["targetMode"].get<std::string>() == "0,Players,Mobs,Both");
+    assert(resaved["priority"].get<std::string>() == "1,Crosshair,Distance");
+    assert(resaved["aimPoint"].get<std::string>() == "0,Head,Body,Feet");
 }
 
 } // namespace
@@ -631,6 +729,7 @@ int main() {
     testLosInvisibleRemovedAndDescriptionFallback();
     testSmoothClientUpdateAndStopOnReleaseOrScreenOpen();
     testVerticalAndHorizontalConvergence();
+    testLauncherRadioSelectionChangesTargetAndAimPoint();
     testConfigRoundTrip();
     std::cout << "autobow_test passed\n";
     return 0;

@@ -421,9 +421,8 @@ void AutoBowModule::onPlayerTick(void* localPlayer) {
             std::uint32_t categories = 0;
             if (!readField(actor, off::Actor::mCategories, categories)) continue;
 
-            const bool isPlayer = s_actorIsPlayer
-                ? s_actorIsPlayer(actor)
-                : ((categories & off::ActorCategories::IsPlayer) != 0);
+            const bool isPlayer = (s_actorIsPlayer && s_actorIsPlayer(actor)) ||
+                                  ((categories & off::ActorCategories::IsPlayer) != 0);
             const bool isMob = !isPlayer && ((categories & off::ActorCategories::IsMob) != 0);
             if (!isPlayer && !isMob) continue;
 
@@ -582,7 +581,7 @@ void AutoBowModule::loadConfig(const nlohmann::json& j) {
     if (j.contains("targetMode")) {
         try {
             if (j["targetMode"].is_string()) {
-                targetMode = autobow::targetModeIndex(j["targetMode"].get<std::string>());
+                targetMode = autobow::targetModeIndex(j["targetMode"].get<std::string>(), targetMode);
             } else if (j["targetMode"].is_number_integer()) {
                 targetMode = autobow::safeTargetMode(j["targetMode"].get<int>());
             }
@@ -591,7 +590,7 @@ void AutoBowModule::loadConfig(const nlohmann::json& j) {
     if (j.contains("priority")) {
         try {
             if (j["priority"].is_string()) {
-                priority = autobow::priorityIndex(j["priority"].get<std::string>());
+                priority = autobow::priorityIndex(j["priority"].get<std::string>(), priority);
             } else if (j["priority"].is_number_integer()) {
                 priority = autobow::safePriority(j["priority"].get<int>());
             }
@@ -600,7 +599,7 @@ void AutoBowModule::loadConfig(const nlohmann::json& j) {
     if (j.contains("aimPoint")) {
         try {
             if (j["aimPoint"].is_string()) {
-                aimPoint = autobow::aimPointIndex(j["aimPoint"].get<std::string>());
+                aimPoint = autobow::aimPointIndex(j["aimPoint"].get<std::string>(), aimPoint);
             } else if (j["aimPoint"].is_number_integer()) {
                 aimPoint = autobow::safeAimPoint(j["aimPoint"].get<int>());
             }
