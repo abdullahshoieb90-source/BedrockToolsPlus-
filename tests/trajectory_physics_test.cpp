@@ -1,0 +1,331 @@
+// Host unit tests for pure Trajectory Preview (PTP) physics, collision, item
+// classification, geometry builders, and launcher config formatting.
+//
+// Build: g++ -std=c++20 -Wall -Wextra -I include -I src
+//        tests/trajectory_physics_test.cpp -o /tmp/trajectory_physics_test
+// Run:   /tmp/trajectory_physics_test
+
+#include "modules/visual/trajectory_physics.hpp"
+
+#include <cmath>
+#include <cstdio>
+#include <vector>
+
+namespace {
+
+int g_failures = 0;
+
+void check(bool condition, const char* message) {
+    if (condition) {
+        std::printf("  ok   %s\n", message);
+    } else {
+        std::printf("  FAIL %s\n", message);
+        ++g_failures;
+    }
+}
+
+bool near(float a, float b, float eps = 1e-3f) {
+    return std::fabs(a - b) <= eps;
+}
+
+void testBowDrawCurve() {
+    check(near(trajectory::bowDrawPower(0.0f), 0.0f), "bow draw 0 ticks -> 0.0");
+    check(near(trajectory::bowDrawPower(10.0f), (0.25f + 1.0f) / 3.0f, 1e-4f),
+          "bow draw 10 ticks -> exact Bedrock quadratic curve");
+    check(near(trajectory::bowDrawPower(20.0f), 1.0f), "bow draw 20 ticks -> full power 1.0");
+    check(near(trajectory::bowDrawPower(50.0f), 1.0f), "bow draw >20 ticks clamps at 1.0");
+}
+
+void testItemClassification() {
+    using K = trajectory::ProjectileKind;
+    check(trajectory::classifyItemName("bow") == K::Bow, "raw bow");
+    check(trajectory::classifyItemName("minecraft:bow") == K::Bow, "namespaced bow");
+    check(trajectory::classifyItemName("crossbow") == K::CrossbowArrow, "raw crossbow");
+    check(trajectory::classifyItemName("trident") == K::Trident, "raw trident");
+    check(trajectory::classifyItemName("ender_pearl") == K::EnderPearl, "raw ender_pearl");
+    check(trajectory::classifyItemName("snowball") == K::Snowball, "raw snowball");
+    check(trajectory::classifyItemName("egg") == K::Egg, "raw egg");
+    check(trajectory::classifyItemName("blue_egg") == K::Egg, "raw blue_egg");
+    check(trajectory::classifyItemName("brown_egg") == K::Egg, "raw brown_egg");
+    check(trajectory::classifyItemName("splash_potion") == K::SplashPotion, "raw splash_potion");
+    check(trajectory::classifyItemName("lingering_potion") == K::LingeringPotion, "raw lingering_potion");
+    check(trajectory::classifyItemName("experience_bottle") == K::ExperienceBottle, "raw experience_bottle");
+    check(trajectory::classifyItemName("wind_charge") == K::WindCharge, "raw wind_charge");
+    check(trajectory::classifyItemName("fishing_rod") == K::FishingRod, "raw fishing_rod");
+    check(trajectory::classifyItemName("diamond_sword") == K::None, "non-projectile rejected");
+
+    check(trajectory::classifyDescriptionId("item.bow") == K::Bow, "desc item.bow");
+    check(trajectory::classifyDescriptionId("item.wind_charge.name") == K::WindCharge,
+          "desc item.wind_charge.name");
+    check(trajectory::classifyDescriptionId("item.ender_pearl") == K::EnderPearl,
+          "desc item.ender_pearl");
+}
+
+void testProjectileSpecs() {
+    using K = trajectory::ProjectileKind;
+    trajectory::ProjectileFilterConfig cfg{};
+
+    // Bow: idle vs drawing vs onlyWhenAiming
+    trajectory::HeldItemInfo bow{};
+    bow.baseKind = K::Bow;
+    auto spec = trajectory::buildProjectileSpec(bow, cfg);
+    check(spec.valid && near(spec.initialSpeed, 3.0f) && !spec.liveBowDraw,
+          "idle bow previews full-charge speed 3.0");
+
+    bow.isDrawing = true;
+    bow.drawTicks = 10;
+    spec = trajectory::buildProjectileSpec(bow, cfg);
+    check(spec.valid && spec.liveBowDraw &&
+              near(spec.initialSpeed, trajectory::bowDrawPower(10.0f) * 3.0f),
+          "actively drawn bow uses live charge power");
+    check(trajectory::effectiveInitialSpeed(spec, 0.05f) > spec.initialSpeed,
+          "sub-tick bow interpolation smoothly advances draw speed");
+
+    cfg.onlyWhenAiming = true;
+    bow.isDrawing = false;
+    check(!trajectory::buildProjectileSpec(bow, cfg).valid,
+          "onlyWhenAiming hides idle bow");
+
+    // Crossbow: charged arrow, charged firework, multishot
+    trajectory::HeldItemInfo xbow{};
+    xbow.baseKind = K::CrossbowArrow;
+    xbow.crossbowCharged = true;
+    xbow.hasMultishot = true;
+    spec = trajectory::buildProjectileSpec(xbow, cfg);
+    check(spec.valid && spec.kind == K::CrossbowArrow && spec.shotCount == 3 &&
+              near(spec.yawSpreadDeg[0], -10.0f) && near(spec.yawSpreadDeg[1], 0.0f) &&
+              near(spec.yawSpreadDeg[2], 10.0f) && near(spec.initialSpeed, 3.0f),
+          "multishot loaded crossbow produces 3 arrow arcs at -10/0/+10 deg");
+
+    xbow.crossbowLoadedFirework = true;
+    spec = trajectory::buildProjectileSpec(xbow, cfg);
+    check(spec.valid && spec.kind == K::CrossbowFirework && near(spec.gravity, 0.0f) &&
+              near(spec.airDrag, 1.0f) && near(spec.initialSpeed, 1.6f) && spec.shotCount == 3,
+          "multishot firework crossbow uses straight-line 1.6 b/tick physics");
+
+    // Uncharged crossbow hidden when onlyWhenAiming is on
+    xbow.crossbowCharged = false;
+    xbow.isDrawing = false;
+    check(!trajectory::buildProjectileSpec(xbow, cfg).valid,
+          "onlyWhenAiming hides uncharged idle crossbow");
+
+    // Trident: Riptide suppressed, normal throw works
+    cfg.onlyWhenAiming = false;
+    trajectory::HeldItemInfo trident{};
+    trident.baseKind = K::Trident;
+    trident.hasRiptide = true;
+    check(!trajectory::buildProjectileSpec(trident, cfg).valid,
+          "riptide trident suppresses throw preview");
+    trident.hasRiptide = false;
+    spec = trajectory::buildProjectileSpec(trident, cfg);
+    check(spec.valid && near(spec.initialSpeed, 2.5f) && near(spec.gravity, 0.05f),
+          "normal trident uses 2.5 speed and 0.05 gravity");
+
+    // Splash potion & XP bottle upward pitch offset
+    trajectory::HeldItemInfo splash{};
+    splash.baseKind = K::SplashPotion;
+    spec = trajectory::buildProjectileSpec(splash, cfg);
+    check(spec.valid && near(spec.initialSpeed, 0.5f) && near(spec.pitchOffsetDeg, -20.0f),
+          "splash potion applies -20 deg upward pitch offset");
+
+    trajectory::HeldItemInfo xp{};
+    xp.baseKind = K::ExperienceBottle;
+    spec = trajectory::buildProjectileSpec(xp, cfg);
+    check(spec.valid && near(spec.initialSpeed, 0.7f) && near(spec.gravity, 0.07f) &&
+              near(spec.pitchOffsetDeg, -20.0f),
+          "experience bottle uses 0.7 speed, 0.07 gravity, -20 deg pitch offset");
+
+    // Wind charge straight line
+    trajectory::HeldItemInfo wind{};
+    wind.baseKind = K::WindCharge;
+    spec = trajectory::buildProjectileSpec(wind, cfg);
+    check(spec.valid && near(spec.gravity, 0.0f) && near(spec.airDrag, 1.0f),
+          "wind charge has zero gravity and zero air drag");
+
+    // Fishing rod respects opt-in toggle
+    trajectory::HeldItemInfo rod{};
+    rod.baseKind = K::FishingRod;
+    check(!trajectory::buildProjectileSpec(rod, cfg).valid,
+          "fishing rod off by default");
+    cfg.showFishingRod = true;
+    spec = trajectory::buildProjectileSpec(rod, cfg);
+    check(spec.valid && near(spec.airDrag, 0.92f),
+          "fishing rod enabled uses 0.92 drag");
+}
+
+void testDirectionAndMultishotRotation() {
+    // Facing +Z (yaw 0, pitch 0)
+    const auto fwd = trajectory::directionFromRotation(0.0f, 0.0f, 0.0f);
+    check(near(fwd.x, 0.0f) && near(fwd.y, 0.0f) && near(fwd.z, 1.0f),
+          "yaw=0 pitch=0 faces +Z");
+
+    // Splash potion upward pitch offset (-20 deg -> +Y component)
+    const auto lob = trajectory::directionFromRotation(0.0f, 0.0f, -20.0f);
+    check(lob.y > 0.33f && lob.z > 0.93f, "negative pitchOffset pitches projectile upward");
+
+    // Multishot rotation +/-10 deg stays symmetric around center direction
+    const auto left = trajectory::rotateDirectionYaw(fwd, -10.0f);
+    const auto right = trajectory::rotateDirectionYaw(fwd, +10.0f);
+    check(near(left.x, -right.x) && near(left.z, right.z) && near(left.y, 0.0f) &&
+              std::fabs(left.x) > 0.17f,
+          "multishot +/-10 deg spread is symmetric in XZ");
+
+    // Right vector when facing +Z is -X in Minecraft coordinates
+    const auto r0 = trajectory::rightVectorFromYaw(0.0f);
+    check(near(r0.x, -1.0f) && near(r0.z, 0.0f), "right vector at yaw=0 is -X");
+}
+
+void testSixFaceBlockDda() {
+    auto singleBlockAtOrigin = [](const void*, int x, int y, int z) -> bool {
+        return x == 0 && y == 0 && z == 0;
+    };
+    const trajectory::SolidBlockQuery q{nullptr, singleBlockAtOrigin};
+
+    // Hit Up face (+Y -> downward)
+    auto h = trajectory::raycastSolidBlock({0.5f, 2.0f, 0.5f}, {0.5f, -0.5f, 0.5f}, q);
+    check(h.hit && h.block.x == 0 && h.block.y == 0 && h.block.z == 0 &&
+              h.face == blockoutline::Up && near(h.position.y, 1.0f),
+          "DDA hits Up face at y=1");
+
+    // Hit Down face (-Y -> upward)
+    h = trajectory::raycastSolidBlock({0.5f, -1.5f, 0.5f}, {0.5f, 0.5f, 0.5f}, q);
+    check(h.hit && h.face == blockoutline::Down && near(h.position.y, 0.0f),
+          "DDA hits Down face at y=0");
+
+    // Hit North face (-Z -> +Z)
+    h = trajectory::raycastSolidBlock({0.5f, 0.5f, -2.0f}, {0.5f, 0.5f, 0.5f}, q);
+    check(h.hit && h.face == blockoutline::North && near(h.position.z, 0.0f),
+          "DDA hits North face at z=0");
+
+    // Hit South face (+Z -> -Z)
+    h = trajectory::raycastSolidBlock({0.5f, 0.5f, 2.0f}, {0.5f, 0.5f, 0.5f}, q);
+    check(h.hit && h.face == blockoutline::South && near(h.position.z, 1.0f),
+          "DDA hits South face at z=1");
+
+    // Hit West face (-X -> +X)
+    h = trajectory::raycastSolidBlock({-2.0f, 0.5f, 0.5f}, {0.5f, 0.5f, 0.5f}, q);
+    check(h.hit && h.face == blockoutline::West && near(h.position.x, 0.0f),
+          "DDA hits West face at x=0");
+
+    // Hit East face (+X -> -X)
+    h = trajectory::raycastSolidBlock({2.0f, 0.5f, 0.5f}, {0.5f, 0.5f, 0.5f}, q);
+    check(h.hit && h.face == blockoutline::East && near(h.position.x, 1.0f),
+          "DDA hits East face at x=1");
+}
+
+void testSimulationAndPriority() {
+    // Flat floor at y < 64
+    auto flatFloor = [](const void*, int, int y, int) -> bool { return y < 64; };
+    const trajectory::SolidBlockQuery floorQuery{nullptr, flatFloor};
+
+    trajectory::HeldItemInfo bow{};
+    bow.baseKind = trajectory::ProjectileKind::Bow;
+    const auto bowSpec = trajectory::buildProjectileSpec(bow, {});
+
+    // Horizontal bow shot from y=65.52 along +Z should curve downward and hit floor y=64
+    const auto arc = trajectory::simulateTrajectory(
+        bowSpec, {0.5f, 65.52f, 0.5f}, {0.0f, 0.0f}, 0.0f, 0.0f, floorQuery, {});
+    check(arc.hitKind == trajectory::HitKind::Block && arc.hitFace == blockoutline::Up &&
+              arc.hitBlock.y == 63 && near(arc.hitPos.y, 64.0f, 0.02f) &&
+              arc.hitPos.z > 20.0f && arc.hitPos.z < 30.0f,
+          "horizontal full-power bow arrow arcs into y=64 floor ~24 blocks away");
+
+    // Wind charge at pitch=0 flies straight horizontally without dropping
+    trajectory::HeldItemInfo wind{};
+    wind.baseKind = trajectory::ProjectileKind::WindCharge;
+    const auto windSpec = trajectory::buildProjectileSpec(wind, {});
+    const auto windArc = trajectory::simulateTrajectory(
+        windSpec, {0.5f, 65.5f, 0.5f}, {0.0f, 0.0f}, 0.0f, 0.0f, floorQuery, {});
+    check(windArc.hitKind == trajectory::HitKind::None &&
+              near(windArc.points.back().y, 65.5f) && windArc.points.back().z > 100.0f,
+          "wind charge flies straight with zero drop");
+
+    // Entity standing in front of a wall wins over the wall behind it
+    auto wallAtZ10 = [](const void*, int, int, int z) -> bool { return z >= 10; };
+    const trajectory::SolidBlockQuery wallQuery{nullptr, wallAtZ10};
+    int fakeMobToken = 42;
+    std::vector<trajectory::TargetEntity> entities{{
+        &fakeMobToken,
+        {{0.2f, 64.0f, 6.0f}, {0.8f, 66.0f, 6.6f}},
+        false,
+    }};
+    const auto hitEntity = trajectory::simulateTrajectory(
+        bowSpec, {0.5f, 65.5f, 0.5f}, {0.0f, 0.0f}, 0.0f, 0.0f, wallQuery, entities);
+    check(hitEntity.hitKind == trajectory::HitKind::Entity && hitEntity.hitActor == &fakeMobToken &&
+              hitEntity.hitPos.z < 6.5f,
+          "entity in front of wall takes priority over wall behind it");
+
+    // Wall in front of entity wins over entity behind wall
+    auto wallAtZ4 = [](const void*, int, int, int z) -> bool { return z >= 4; };
+    const trajectory::SolidBlockQuery frontWallQuery{nullptr, wallAtZ4};
+    const auto hitWall = trajectory::simulateTrajectory(
+        bowSpec, {0.5f, 65.5f, 0.5f}, {0.0f, 0.0f}, 0.0f, 0.0f, frontWallQuery, entities);
+    check(hitWall.hitKind == trajectory::HitKind::Block && hitWall.hitBlock.z == 4,
+          "wall in front of entity blocks trajectory before reaching entity");
+}
+
+void testGeometryAndConfigHelpers() {
+    const std::vector<trajectory::Vec3> line{
+        {0.0f, 65.0f, 0.0f},
+        {0.0f, 65.0f, 5.0f},
+        {0.0f, 65.0f, 10.0f},
+    };
+
+    const auto blended = trajectory::applyHandStartBlend(line, {0.0f, 0.0f}, false);
+    check(blended.size() == line.size() &&
+              blended.front().x < -0.1f && // right-hand offset along -X at yaw=0
+              near(blended.back().x, line.back().x) &&
+              near(blended.back().y, line.back().y) &&
+              near(blended.back().z, line.back().z),
+          "hand start blend offsets origin toward right hand while pinning exact impact point");
+
+    const auto dashes = trajectory::buildDashedSegments(line, 0.5f, 0.5f);
+    check(dashes.size() >= 9 && dashes.size() <= 11,
+          "dashed builder splits 10-block path into ~10 dashes");
+
+    const auto dots = trajectory::buildDottedPoints(line, 0.5f);
+    check(dots.size() >= 19 && dots.size() <= 22 &&
+              near(dots.back().z, 10.0f, 0.2f),
+          "dotted builder produces evenly spaced dots reaching end point");
+
+    const auto ring = trajectory::buildBlockImpactMarker({3.5f, 64.0f, 7.5f}, blockoutline::Up);
+    check(ring.size() == 18 && near(ring.front().first.y, 64.015f, 1e-4f),
+          "block impact marker creates 16-seg ring + 2 cross lines lifted 0.015 off Up face");
+
+    // Radio index formatting and parsing
+    check(trajectory::formatLineStyleRadio(trajectory::StyleSolid) == "0,Solid,Dashed,Dotted",
+          "formatLineStyleRadio solid");
+    check(trajectory::formatLineStyleRadio(trajectory::StyleDashed) == "1,Solid,Dashed,Dotted",
+          "formatLineStyleRadio dashed");
+    check(trajectory::parseLineStyleRadio("2") == trajectory::StyleDotted,
+          "parseLineStyleRadio numeric launcher index");
+    check(trajectory::parseLineStyleRadio("1,Solid,Dashed,Dotted") == trajectory::StyleDashed,
+          "parseLineStyleRadio full serialized string");
+    check(trajectory::parseLineStyleRadio("Dotted") == trajectory::StyleDotted,
+          "parseLineStyleRadio legacy label string");
+
+    std::uint32_t parsedColor = 0;
+    check(trajectory::parseColorHex("#33DDFF", parsedColor) && parsedColor == 0xFF33DDFFu &&
+              trajectory::formatColorHex(parsedColor) == "#33DDFF",
+          "hex color parse/format roundtrip");
+}
+
+} // namespace
+
+int main() {
+    std::printf("trajectory_physics_test:\n");
+    testBowDrawCurve();
+    testItemClassification();
+    testProjectileSpecs();
+    testDirectionAndMultishotRotation();
+    testSixFaceBlockDda();
+    testSimulationAndPriority();
+    testGeometryAndConfigHelpers();
+
+    if (g_failures > 0) {
+        std::printf("FAILED (%d failures)\n", g_failures);
+        return 1;
+    }
+    std::printf("ALL PASSED\n");
+    return 0;
+}
