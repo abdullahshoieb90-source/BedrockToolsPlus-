@@ -135,6 +135,7 @@ enum class SignatureId : std::uint16_t {
     ActorGetOffhandSlot,
     LevelGetMapSavedDataByTag,
     LevelRequestMapInfo,
+    PlayerGetCarriedItem,
     BlockTessellatorPipelineUseNewTessellation,
     BlockTessellatorTessellateBlockInWorld,
     TessellatorColorObject,

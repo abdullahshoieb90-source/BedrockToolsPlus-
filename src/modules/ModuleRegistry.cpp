@@ -6,6 +6,7 @@
 #include "visual/jumpcircle.hpp"
 #include "visual/damagecircle.hpp"
 #include "visual/hitrange.hpp"
+#include "visual/projectiletrajectory.hpp"
 #include "misc/commentkey.hpp"
 #include "misc/commandhotkey.hpp"
 #include "hud/crosshair.hpp"
@@ -82,4 +83,5 @@ void registerAllModules() {
     registry.emplace<JumpCircleModule>();
     registry.emplace<DamageCircleModule>();
     registry.emplace<HitRangeModule>();
+    registry.emplace<ProjectileTrajectoryModule>();
 }

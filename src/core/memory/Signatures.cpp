@@ -136,6 +136,7 @@ const std::array<SignatureDefinition, SignatureCount> definitions{{
     SignatureDefinition{SignatureId::ActorGetOffhandSlot, "? ? ? A9 FD 03 00 91 ? ? ? 91 ? ? ? ? ? ? ? F9 ? ? ? F9 ? ? ? 52 ? ? ? A8 40 00 1F D6 ? ? ? 72"},
     SignatureDefinition{SignatureId::LevelGetMapSavedDataByTag, "? ? ? A9 ? ? ? F9 FD 03 00 91 F3 03 00 AA E0 03 01 AA ? ? ? ? ? ? ? F9 E1 03 00 AA ? ? ? F9 E0 03 13 AA ? ? ? F9 ? ? ? A8 40 00 1F D6 ? ? ? A9 ? ? ? A9"},
     SignatureDefinition{SignatureId::LevelRequestMapInfo, "? ? ? A9 ? ? ? A9 FD 03 00 91 ? ? ? F9 F3 03 02 2A F4 03 01 AA ? ? ? F9 00 01 3F D6"},
+    SignatureDefinition{SignatureId::PlayerGetCarriedItem, "", "Player", 78},
     SignatureDefinition{SignatureId::BlockTessellatorPipelineUseNewTessellation, "? ? ? A9 ? ? ? A9 FD 03 00 91 F4 03 01 2A F3 03 00 AA ? ? ? ? ? ? ? 36 ? ? ? 36"},
     SignatureDefinition{SignatureId::BlockTessellatorTessellateBlockInWorld, "? ? ? D1 ? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? 91 53 D0 3B D5 F9 03 05 AA"},
     SignatureDefinition{SignatureId::TessellatorColorObject, "? ? ? 52 ? ? ? 2D 02 01 27 1E ? ? ? 2D ? ? ? 39 00 08 22 1E 21 08 22 1E 63 08 22 1E"},
