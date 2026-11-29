@@ -38,6 +38,21 @@ public:
     bool onlyWhenCharging = true;                    // only show while drawing bow/charging crossbow
     bool seeThrough = false;
 
+public:
+    // Projectile state sampled each tick (public for access from anonymous namespace)
+    struct ProjectileState {
+        bool valid = false;
+        bool charging = false;
+        float charge = 0.0f;              // 0..1 for bow/crossbow
+        int itemType = 0;                 // 0=none, 1=bow, 2=crossbow, 3=trident, 4=snowball, 5=egg, 6=ender_pearl, 7=arrow (from dispenser), etc.
+        bedrocktools::sdk::Vec3 startPos; // muzzle position
+        bedrocktools::sdk::Vec3 velocity; // initial velocity
+        float gravity = 0.05f;            // blocks/tick^2
+        float drag = 0.99f;               // velocity multiplier per tick
+        int maxSteps = 300;
+        float stepTime = 0.05f;
+    };
+
 private:
     bool m_patched = false;
     void* m_patchTarget = nullptr;
@@ -69,20 +84,6 @@ private:
     std::uintptr_t m_materialGroup = 0;
     MaterialPtr m_depthMaterial;
     MaterialPtr m_throughMaterial;
-
-    // Projectile state sampled each tick (public for access from anonymous namespace)
-    struct ProjectileState {
-        bool valid = false;
-        bool charging = false;
-        float charge = 0.0f;              // 0..1 for bow/crossbow
-        int itemType = 0;                 // 0=none, 1=bow, 2=crossbow, 3=trident, 4=snowball, 5=egg, 6=ender_pearl, 7=arrow (from dispenser), etc.
-        bedrocktools::sdk::Vec3 startPos; // muzzle position
-        bedrocktools::sdk::Vec3 velocity; // initial velocity
-        float gravity = 0.05f;            // blocks/tick^2
-        float drag = 0.99f;               // velocity multiplier per tick
-        int maxSteps = 300;
-        float stepTime = 0.05f;
-    };
 
     std::mutex m_stateMutex;
     ProjectileState m_currentState;

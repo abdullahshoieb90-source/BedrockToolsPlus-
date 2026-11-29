@@ -7,9 +7,7 @@
 #include <bedrocktools/events/LocalPlayerTickEvent.hpp>
 #include <bedrocktools/memory/Signatures.hpp>
 #include <bedrocktools/sdk/Offsets.hpp>
-#include <bedrocktools/sdk/structs/Actor.hpp>
-#include <bedrocktools/sdk/structs/Player.hpp>
-#include <bedrocktools/sdk/structs/ItemStack.hpp>
+#include <bedrocktools/sdk/world/Actor.hpp>
 #include <bedrocktools/sdk/world/Level.hpp>
 
 #include <algorithm>
