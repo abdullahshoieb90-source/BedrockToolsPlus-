@@ -861,7 +861,7 @@ void renderTrajectory(void* levelRenderer, void* screenContext) {
         smoothEye.y += offset.y;
         smoothEye.z += offset.z;
     }
-    const Vec3 spawnOrigin = trajectory::projectileSpawnOrigin(smoothEye);
+    const Vec3 spawnOrigin = trajectory::projectileSpawnOrigin(smoothEye, snap.spec.spawnOffsetY);
 
     const float subTickSeconds = std::chrono::duration<float>(now - snap.lastTick).count();
     const float speedOverride = trajectory::effectiveInitialSpeed(snap.spec, subTickSeconds);

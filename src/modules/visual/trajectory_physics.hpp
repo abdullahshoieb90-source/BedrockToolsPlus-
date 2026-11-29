@@ -32,31 +32,35 @@ using bedrocktools::sdk::Vec3;
 inline constexpr float kPi = 3.14159265358979323846f;
 inline constexpr float kDegToRad = kPi / 180.0f;
 
-// Verified Bedrock 1.26.60 projectile constants (libminecraftpe.so + vanilla
-// behavior-pack entity definitions).
+// Verified Bedrock 1.26.60.X projectile constants (libminecraftpe.so ARM64
+// disassembly + Mojang/bedrock-samples 1.26.50 vanilla entity definitions).
 inline constexpr int kBowDefaultMaxUseTicks = 72000;
 inline constexpr float kBowFullDrawTicks = 20.0f;
 inline constexpr float kBowMinFirePower = 0.1f;
-inline constexpr float kBowMaxSpeed = 3.0f;
-inline constexpr float kCrossbowArrowSpeed = 3.0f;     // CrossbowItem::use calls arrow getPower() directly
-inline constexpr float kCrossbowFireworkSpeed = 1.6f;
+inline constexpr float kBowMaxSpeed = 3.0f;            // arrow.json minecraft:player_arrow
+inline constexpr float kCrossbowArrowSpeed = 3.15f;    // arrow.json minecraft:player_crossbow_arrow
+inline constexpr float kCrossbowFireworkSpeed = 1.6f;  // CrossbowItem firework velocity
 inline constexpr float kCrossbowMultishotSpreadDeg = 10.0f;
-inline constexpr float kTridentSpeed = 2.5f;
-inline constexpr float kThrowableSpeed = 1.5f;         // Ender pearl, snowball, egg, wind charge
-inline constexpr float kPotionSpeed = 0.5f;            // Splash & lingering potions
-inline constexpr float kExperienceBottleSpeed = 0.7f;
-inline constexpr float kFishingRodSpeed = 0.9f;
+inline constexpr float kTridentSpeed = 4.0f;           // thrown_trident.json power=4 (direct getPower())
+inline constexpr float kEnderPearlSpeed = 1.5f;        // ender_pearl.json power=1.5
+inline constexpr float kThrowableSpeed = 1.5f;         // snowball.json / egg.json / wind_charge_projectile.json
+inline constexpr float kPotionSpeed = 0.5f;            // splash_potion.json / lingering_potion.json
+inline constexpr float kExperienceBottleSpeed = 0.5f;  // xp_bottle.json power=0.5 (not Java's 0.7)
+inline constexpr float kFishingRodSpeed = 1.3f;        // fishing_hook.json default projectile power=1.3
 
-inline constexpr float kArrowGravity = 0.05f;
-inline constexpr float kThrowableGravity = 0.03f;
-inline constexpr float kPotionGravity = 0.05f;
-inline constexpr float kExperienceBottleGravity = 0.07f;
+inline constexpr float kArrowGravity = 0.05f;          // arrow.json gravity=0.05
+inline constexpr float kTridentGravity = 0.10f;        // thrown_trident.json gravity=0.1
+inline constexpr float kEnderPearlGravity = 0.025f;    // ender_pearl.json gravity=0.025
+inline constexpr float kThrowableGravity = 0.03f;      // snowball.json / egg.json gravity=0.03
+inline constexpr float kPotionGravity = 0.05f;         // splash_potion.json / lingering_potion.json
+inline constexpr float kExperienceBottleGravity = 0.05f; // xp_bottle.json gravity=0.05 (not Java's 0.07)
 inline constexpr float kFishingRodGravity = 0.03f;
 
-inline constexpr float kDefaultAirDrag = 0.99f;
+inline constexpr float kDefaultAirDrag = 0.99f;        // minecraft:projectile default inertia=0.99
+inline constexpr float kEnderPearlAirDrag = 1.0f;      // ender_pearl.json inertia=1 (zero air drag)
 inline constexpr float kFishingRodAirDrag = 0.92f;
-inline constexpr float kPotionPitchOffsetDeg = -20.0f; // Upward lob in Minecraft pitch convention
-inline constexpr float kSpawnEyeDrop = 0.1f;
+inline constexpr float kPotionPitchOffsetDeg = -20.0f; // angle_offset=-20.0 (scaled by cos(pitch))
+inline constexpr float kSpawnEyeDrop = 0.1f;           // offset [0, -0.1, 0] for eye_height projectiles
 inline constexpr float kEntityHitMargin = 0.3f;
 
 // Bedrock Enchant::Type IDs relevant to projectile behavior.
@@ -191,6 +195,7 @@ struct ProjectileSpec {
     float gravity = 0.0f;
     float airDrag = kDefaultAirDrag;
     float pitchOffsetDeg = 0.0f;
+    float spawnOffsetY = -kSpawnEyeDrop; // Vertical offset from eye pos (-0.1 or 0.0 per entity JSON)
     int maxTicks = 160;
     int shotCount = 1;            // 1 normally, 3 for Multishot crossbow
     std::array<float, 3> yawSpreadDeg{0.0f, 0.0f, 0.0f};
@@ -264,7 +269,8 @@ inline ProjectileSpec buildProjectileSpec(const HeldItemInfo& item,
             spec.valid = true;
             spec.gravity = kArrowGravity;
             spec.airDrag = kDefaultAirDrag;
-            spec.maxTicks = 200;
+            spec.spawnOffsetY = -kSpawnEyeDrop;
+            spec.maxTicks = 240;
             if (item.isDrawing) {
                 spec.liveBowDraw = true;
                 spec.baseDrawTicks = static_cast<float>(std::max(0, item.drawTicks));
@@ -281,6 +287,7 @@ inline ProjectileSpec buildProjectileSpec(const HeldItemInfo& item,
             if (!cfg.showBowsAndCrossbows) return spec;
             if (cfg.onlyWhenAiming && !item.crossbowCharged && !item.isDrawing) return spec;
             spec.valid = true;
+            spec.spawnOffsetY = -kSpawnEyeDrop;
             if (item.crossbowCharged && item.crossbowLoadedFirework) {
                 spec.kind = ProjectileKind::CrossbowFirework;
                 spec.initialSpeed = kCrossbowFireworkSpeed;
@@ -292,7 +299,7 @@ inline ProjectileSpec buildProjectileSpec(const HeldItemInfo& item,
                 spec.initialSpeed = kCrossbowArrowSpeed;
                 spec.gravity = kArrowGravity;
                 spec.airDrag = kDefaultAirDrag;
-                spec.maxTicks = 200;
+                spec.maxTicks = 240;
             }
             if (item.hasMultishot) {
                 spec.shotCount = 3;
@@ -308,22 +315,46 @@ inline ProjectileSpec buildProjectileSpec(const HeldItemInfo& item,
             spec.kind = ProjectileKind::Trident;
             spec.valid = true;
             spec.initialSpeed = kTridentSpeed;
-            spec.gravity = kArrowGravity;
+            spec.gravity = kTridentGravity;
             spec.airDrag = kDefaultAirDrag;
-            spec.maxTicks = 200;
+            spec.spawnOffsetY = -kSpawnEyeDrop;
+            spec.maxTicks = 240;
             return spec;
         }
 
-        case ProjectileKind::EnderPearl:
-        case ProjectileKind::Snowball:
-        case ProjectileKind::Egg: {
+        case ProjectileKind::EnderPearl: {
             if (!cfg.showThrowables) return spec;
-            spec.kind = item.baseKind;
+            spec.kind = ProjectileKind::EnderPearl;
+            spec.valid = true;
+            spec.initialSpeed = kEnderPearlSpeed;
+            spec.gravity = kEnderPearlGravity;
+            spec.airDrag = kEnderPearlAirDrag;
+            spec.spawnOffsetY = 0.0f; // ender_pearl.json has no anchor/offset; 0x101bd0c8 spawns at getHeadPos(1.0)
+            spec.maxTicks = 240;
+            return spec;
+        }
+
+        case ProjectileKind::Snowball: {
+            if (!cfg.showThrowables) return spec;
+            spec.kind = ProjectileKind::Snowball;
             spec.valid = true;
             spec.initialSpeed = kThrowableSpeed;
             spec.gravity = kThrowableGravity;
             spec.airDrag = kDefaultAirDrag;
-            spec.maxTicks = 160;
+            spec.spawnOffsetY = -kSpawnEyeDrop; // snowball.json anchor=eye_height, offset=[0, -0.1, 0]
+            spec.maxTicks = 180;
+            return spec;
+        }
+
+        case ProjectileKind::Egg: {
+            if (!cfg.showThrowables) return spec;
+            spec.kind = ProjectileKind::Egg;
+            spec.valid = true;
+            spec.initialSpeed = kThrowableSpeed;
+            spec.gravity = kThrowableGravity;
+            spec.airDrag = kDefaultAirDrag;
+            spec.spawnOffsetY = 0.0f; // egg.json has no anchor/offset; 0x101bd0c8 spawns at getHeadPos(1.0)
+            spec.maxTicks = 180;
             return spec;
         }
 
@@ -336,6 +367,7 @@ inline ProjectileSpec buildProjectileSpec(const HeldItemInfo& item,
             spec.gravity = kPotionGravity;
             spec.airDrag = kDefaultAirDrag;
             spec.pitchOffsetDeg = kPotionPitchOffsetDeg;
+            spec.spawnOffsetY = 0.0f; // splash_potion.json / lingering_potion.json have no offset
             spec.maxTicks = 140;
             return spec;
         }
@@ -348,6 +380,7 @@ inline ProjectileSpec buildProjectileSpec(const HeldItemInfo& item,
             spec.gravity = kExperienceBottleGravity;
             spec.airDrag = kDefaultAirDrag;
             spec.pitchOffsetDeg = kPotionPitchOffsetDeg;
+            spec.spawnOffsetY = 0.0f; // xp_bottle.json has no offset
             spec.maxTicks = 140;
             return spec;
         }
@@ -359,6 +392,7 @@ inline ProjectileSpec buildProjectileSpec(const HeldItemInfo& item,
             spec.initialSpeed = kThrowableSpeed;
             spec.gravity = 0.0f;
             spec.airDrag = 1.0f;
+            spec.spawnOffsetY = 0.0f; // wind_charge_projectile.json has no offset
             spec.maxTicks = 80;
             return spec;
         }
@@ -370,6 +404,7 @@ inline ProjectileSpec buildProjectileSpec(const HeldItemInfo& item,
             spec.initialSpeed = kFishingRodSpeed;
             spec.gravity = kFishingRodGravity;
             spec.airDrag = kFishingRodAirDrag;
+            spec.spawnOffsetY = -kSpawnEyeDrop;
             spec.maxTicks = 100;
             return spec;
         }
@@ -404,7 +439,14 @@ inline bool validBox(const AABB& box) {
 inline Vec3 eyePositionFromBox(const AABB& box) {
     if (!validBox(box)) return {0.0f, 0.0f, 0.0f};
     const float height = box.max.y - box.min.y;
-    const float eyeHeight = std::min(1.62f, height * 0.9f);
+    // Bedrock player eye heights: standing 1.62 (box 1.8), sneaking 1.27 (box 1.5),
+    // swimming/crawling 0.40 (box 0.6).
+    float eyeHeight = 1.62f;
+    if (height < 1.75f && height >= 1.35f) {
+        eyeHeight = 1.27f;
+    } else if (height < 1.35f) {
+        eyeHeight = std::max(0.2f, height - 0.2f);
+    }
     return {
         (box.min.x + box.max.x) * 0.5f,
         box.min.y + eyeHeight,
@@ -412,14 +454,21 @@ inline Vec3 eyePositionFromBox(const AABB& box) {
     };
 }
 
-inline Vec3 projectileSpawnOrigin(const Vec3& eyePos) {
-    return {eyePos.x, eyePos.y - kSpawnEyeDrop, eyePos.z};
+inline Vec3 projectileSpawnOrigin(const Vec3& eyePos, float spawnOffsetY = -kSpawnEyeDrop) {
+    return {eyePos.x, eyePos.y + spawnOffsetY, eyePos.z};
+}
+
+// Exact Bedrock 1.26.60 ProjectileComponent::adjustRotation (0xc3eed54):
+// adjustedPitch = pitch + cos(pitch * degToRad) * angleOffsetDeg.
+inline float adjustedProjectilePitch(float pitchDeg, float pitchOffsetDeg) {
+    if (std::fabs(pitchOffsetDeg) < 1e-6f) return pitchDeg;
+    return pitchDeg + std::cos(pitchDeg * kDegToRad) * pitchOffsetDeg;
 }
 
 // Unit forward direction in Minecraft Bedrock world space (+X East, +Y Up, +Z South).
 // pitchDeg < 0 looks up; yawDeg = 0 looks +Z, 90 looks -X, 180 looks -Z, -90 looks +X.
 inline Vec3 directionFromRotation(float pitchDeg, float yawDeg, float pitchOffsetDeg = 0.0f) {
-    const float pitchRad = (pitchDeg + pitchOffsetDeg) * kDegToRad;
+    const float pitchRad = adjustedProjectilePitch(pitchDeg, pitchOffsetDeg) * kDegToRad;
     const float yawRad = yawDeg * kDegToRad;
     const float cosPitch = std::cos(pitchRad);
     Vec3 dir{
@@ -568,7 +617,7 @@ inline BlockHit raycastSolidBlock(const Vec3& p0,
     if (stepZ > 0) tMaxZ = (static_cast<double>(bz + 1) - static_cast<double>(p0.z)) / dz;
     else if (stepZ < 0) tMaxZ = (static_cast<double>(p0.z) - static_cast<double>(bz)) / -dz;
 
-    // A single projectile tick moves at most ~3.2 blocks (< 10 voxels).
+    // A single projectile tick moves at most ~4.0 blocks (Trident < 12 voxels).
     constexpr int kMaxDdaSteps = 24;
     for (int step = 0; step < kMaxDdaSteps; ++step) {
         double tHit = 0.0;

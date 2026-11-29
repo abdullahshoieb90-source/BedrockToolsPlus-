@@ -94,8 +94,9 @@ void testProjectileSpecs() {
     spec = trajectory::buildProjectileSpec(xbow, cfg);
     check(spec.valid && spec.kind == K::CrossbowArrow && spec.shotCount == 3 &&
               near(spec.yawSpreadDeg[0], -10.0f) && near(spec.yawSpreadDeg[1], 0.0f) &&
-              near(spec.yawSpreadDeg[2], 10.0f) && near(spec.initialSpeed, 3.0f),
-          "multishot loaded crossbow produces 3 arrow arcs at -10/0/+10 deg");
+              near(spec.yawSpreadDeg[2], 10.0f) && near(spec.initialSpeed, 3.15f) &&
+              near(spec.spawnOffsetY, -0.1f),
+          "multishot loaded crossbow produces 3 arrow arcs at -10/0/+10 deg with 3.15 speed");
 
     xbow.crossbowLoadedFirework = true;
     spec = trajectory::buildProjectileSpec(xbow, cfg);
@@ -109,7 +110,7 @@ void testProjectileSpecs() {
     check(!trajectory::buildProjectileSpec(xbow, cfg).valid,
           "onlyWhenAiming hides uncharged idle crossbow");
 
-    // Trident: Riptide suppressed, normal throw works
+    // Trident: Riptide suppressed, normal throw matches thrown_trident.json (power=4, g=0.1)
     cfg.onlyWhenAiming = false;
     trajectory::HeldItemInfo trident{};
     trident.baseKind = K::Trident;
@@ -118,29 +119,55 @@ void testProjectileSpecs() {
           "riptide trident suppresses throw preview");
     trident.hasRiptide = false;
     spec = trajectory::buildProjectileSpec(trident, cfg);
-    check(spec.valid && near(spec.initialSpeed, 2.5f) && near(spec.gravity, 0.05f),
-          "normal trident uses 2.5 speed and 0.05 gravity");
+    check(spec.valid && near(spec.initialSpeed, 4.0f) && near(spec.gravity, 0.10f) &&
+              near(spec.airDrag, 0.99f) && near(spec.spawnOffsetY, -0.1f),
+          "normal trident uses Bedrock 4.0 speed and 0.10 gravity");
 
-    // Splash potion & XP bottle upward pitch offset
+    // Ender pearl: ender_pearl.json (power=1.5, g=0.025, inertia=1.0, offset=0)
+    trajectory::HeldItemInfo pearl{};
+    pearl.baseKind = K::EnderPearl;
+    spec = trajectory::buildProjectileSpec(pearl, cfg);
+    check(spec.valid && near(spec.initialSpeed, 1.5f) && near(spec.gravity, 0.025f) &&
+              near(spec.airDrag, 1.0f) && near(spec.spawnOffsetY, 0.0f),
+          "ender pearl uses Bedrock 0.025 gravity, 1.0 inertia, and zero eye drop");
+
+    // Snowball vs Egg spawn offset (snowball.json defines offset=[0,-0.1,0], egg.json does not)
+    trajectory::HeldItemInfo snowball{};
+    snowball.baseKind = K::Snowball;
+    spec = trajectory::buildProjectileSpec(snowball, cfg);
+    check(spec.valid && near(spec.initialSpeed, 1.5f) && near(spec.gravity, 0.03f) &&
+              near(spec.airDrag, 0.99f) && near(spec.spawnOffsetY, -0.1f),
+          "snowball uses 1.5 speed, 0.03 gravity, 0.99 drag, -0.1 spawn offset");
+
+    trajectory::HeldItemInfo egg{};
+    egg.baseKind = K::Egg;
+    spec = trajectory::buildProjectileSpec(egg, cfg);
+    check(spec.valid && near(spec.initialSpeed, 1.5f) && near(spec.gravity, 0.03f) &&
+              near(spec.airDrag, 0.99f) && near(spec.spawnOffsetY, 0.0f),
+          "egg uses 1.5 speed, 0.03 gravity, 0.99 drag, zero spawn offset");
+
+    // Splash potion & XP bottle (Bedrock xp_bottle.json matches splash_potion.json: 0.5 / 0.05 / -20)
     trajectory::HeldItemInfo splash{};
     splash.baseKind = K::SplashPotion;
     spec = trajectory::buildProjectileSpec(splash, cfg);
-    check(spec.valid && near(spec.initialSpeed, 0.5f) && near(spec.pitchOffsetDeg, -20.0f),
-          "splash potion applies -20 deg upward pitch offset");
+    check(spec.valid && near(spec.initialSpeed, 0.5f) && near(spec.gravity, 0.05f) &&
+              near(spec.pitchOffsetDeg, -20.0f) && near(spec.spawnOffsetY, 0.0f),
+          "splash potion applies 0.5 speed, 0.05 gravity, -20 deg pitch offset, zero eye drop");
 
     trajectory::HeldItemInfo xp{};
     xp.baseKind = K::ExperienceBottle;
     spec = trajectory::buildProjectileSpec(xp, cfg);
-    check(spec.valid && near(spec.initialSpeed, 0.7f) && near(spec.gravity, 0.07f) &&
-              near(spec.pitchOffsetDeg, -20.0f),
-          "experience bottle uses 0.7 speed, 0.07 gravity, -20 deg pitch offset");
+    check(spec.valid && near(spec.initialSpeed, 0.5f) && near(spec.gravity, 0.05f) &&
+              near(spec.pitchOffsetDeg, -20.0f) && near(spec.spawnOffsetY, 0.0f),
+          "experience bottle uses Bedrock 0.5 speed, 0.05 gravity, -20 deg pitch offset");
 
     // Wind charge straight line
     trajectory::HeldItemInfo wind{};
     wind.baseKind = K::WindCharge;
     spec = trajectory::buildProjectileSpec(wind, cfg);
-    check(spec.valid && near(spec.gravity, 0.0f) && near(spec.airDrag, 1.0f),
-          "wind charge has zero gravity and zero air drag");
+    check(spec.valid && near(spec.gravity, 0.0f) && near(spec.airDrag, 1.0f) &&
+              near(spec.spawnOffsetY, 0.0f),
+          "wind charge has zero gravity, zero air drag, and zero eye drop");
 
     // Fishing rod respects opt-in toggle
     trajectory::HeldItemInfo rod{};
@@ -149,8 +176,8 @@ void testProjectileSpecs() {
           "fishing rod off by default");
     cfg.showFishingRod = true;
     spec = trajectory::buildProjectileSpec(rod, cfg);
-    check(spec.valid && near(spec.airDrag, 0.92f),
-          "fishing rod enabled uses 0.92 drag");
+    check(spec.valid && near(spec.initialSpeed, 1.3f) && near(spec.airDrag, 0.92f),
+          "fishing rod enabled uses 1.3 default projectile power and 0.92 drag");
 }
 
 void testDirectionAndMultishotRotation() {
@@ -159,9 +186,28 @@ void testDirectionAndMultishotRotation() {
     check(near(fwd.x, 0.0f) && near(fwd.y, 0.0f) && near(fwd.z, 1.0f),
           "yaw=0 pitch=0 faces +Z");
 
-    // Splash potion upward pitch offset (-20 deg -> +Y component)
+    // Bedrock ProjectileComponent::adjustRotation (0xc3eed54):
+    // adjustedPitch = pitch + cos(pitch * degToRad) * angleOffsetDeg
+    check(near(trajectory::adjustedProjectilePitch(0.0f, -20.0f), -20.0f, 1e-4f),
+          "pitchOffset at horizon (0 deg) applies full -20 deg");
+    check(near(trajectory::adjustedProjectilePitch(60.0f, -20.0f), 50.0f, 1e-3f),
+          "pitchOffset at 60 deg scales by cos(60 deg)=0.5 -> 50 deg");
+    check(near(trajectory::adjustedProjectilePitch(90.0f, -20.0f), 90.0f, 1e-3f),
+          "pitchOffset looking straight down (90 deg) does not deflect off feet");
+    check(near(trajectory::adjustedProjectilePitch(-90.0f, -20.0f), -90.0f, 1e-3f),
+          "pitchOffset looking straight up (-90 deg) does not deflect behind head");
+
+    // Splash potion upward pitch offset (-20 deg at horizon -> +Y component)
     const auto lob = trajectory::directionFromRotation(0.0f, 0.0f, -20.0f);
     check(lob.y > 0.33f && lob.z > 0.93f, "negative pitchOffset pitches projectile upward");
+
+    // Eye height matches Bedrock standing / sneaking / crawling poses
+    const auto eyeStand = trajectory::eyePositionFromBox({{0.0f, 64.0f, 0.0f}, {0.6f, 65.8f, 0.6f}});
+    const auto eyeSneak = trajectory::eyePositionFromBox({{0.0f, 64.0f, 0.0f}, {0.6f, 65.5f, 0.6f}});
+    const auto eyeCrawl = trajectory::eyePositionFromBox({{0.0f, 64.0f, 0.0f}, {0.6f, 64.6f, 0.6f}});
+    check(near(eyeStand.y, 65.62f, 1e-3f) && near(eyeSneak.y, 65.27f, 1e-3f) &&
+              near(eyeCrawl.y, 64.40f, 1e-3f),
+          "eyePositionFromBox matches standing (1.62), sneaking (1.27), and crawling (0.40)");
 
     // Multishot rotation +/-10 deg stays symmetric around center direction
     const auto left = trajectory::rotateDirectionYaw(fwd, -10.0f);
@@ -239,6 +285,32 @@ void testSimulationAndPriority() {
     check(windArc.hitKind == trajectory::HitKind::None &&
               near(windArc.points.back().y, 65.5f) && windArc.points.back().z > 100.0f,
           "wind charge flies straight with zero drop");
+
+    // Bedrock Ender Pearl thrown straight up reaches ~45.75 blocks above spawn (g=0.025, drag=1.0)
+    trajectory::HeldItemInfo pearl{};
+    pearl.baseKind = trajectory::ProjectileKind::EnderPearl;
+    const auto pearlSpec = trajectory::buildProjectileSpec(pearl, {});
+    const auto pearlUp = trajectory::simulateTrajectory(
+        pearlSpec, {0.5f, 65.62f, 0.5f}, {-90.0f, 0.0f}, 0.0f, 0.0f, floorQuery, {});
+    float pearlPeak = 65.62f;
+    for (const auto& pt : pearlUp.points) {
+        if (pt.y > pearlPeak) pearlPeak = pt.y;
+    }
+    const float pearlRise = pearlPeak - 65.62f;
+    check(pearlRise > 44.5f && pearlRise < 46.5f,
+          "Bedrock ender pearl thrown straight up reaches ~45.7 blocks");
+
+    // Bedrock Splash Potion thrown straight down (pitch=+90) lands at player's feet
+    trajectory::HeldItemInfo splash{};
+    splash.baseKind = trajectory::ProjectileKind::SplashPotion;
+    const auto splashSpec = trajectory::buildProjectileSpec(splash, {});
+    const auto splashDown = trajectory::simulateTrajectory(
+        splashSpec, {0.5f, 65.62f, 0.5f}, {90.0f, 0.0f}, 0.0f, 0.0f, floorQuery, {});
+    check(splashDown.hitKind == trajectory::HitKind::Block &&
+              near(splashDown.hitPos.x, 0.5f, 0.02f) &&
+              near(splashDown.hitPos.z, 0.5f, 0.02f) &&
+              near(splashDown.hitPos.y, 64.0f, 0.02f),
+          "splash potion aimed straight down lands directly at feet (cos(90)=0)");
 
     // Entity standing in front of a wall wins over the wall behind it
     auto wallAtZ10 = [](const void*, int, int, int z) -> bool { return z >= 10; };
