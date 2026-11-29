@@ -70,7 +70,7 @@ private:
     MaterialPtr m_depthMaterial;
     MaterialPtr m_throughMaterial;
 
-    // Projectile state sampled each tick
+    // Projectile state sampled each tick (public for access from anonymous namespace)
     struct ProjectileState {
         bool valid = false;
         bool charging = false;

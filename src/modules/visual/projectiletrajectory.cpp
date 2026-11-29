@@ -545,11 +545,11 @@ ProjectileTrajectoryModule::ProjectileState ProjectileTrajectoryModule::computeP
     if (!itemStack) return state;
     
     // Get item pointer from stack
-    void* item = getItemFromStack(itemStack);
-    if (!item) return state;
+    void* itemPtr = getItemFromStack(itemStack);
+    if (!itemPtr) return state;
     
     // Get item description ID
-    int descriptionId = getItemDescriptionId(item);
+    int descriptionId = getItemDescriptionId(itemPtr);
     if (descriptionId == 0) return state;
     
     // TODO: Resolve description ID to string name
@@ -571,8 +571,8 @@ ProjectileTrajectoryModule::ProjectileState ProjectileTrajectoryModule::computeP
     if (!state.valid) return state;
     
     // Compute physics
-    ProjectileItem item = static_cast<ProjectileItem>(state.itemType);
-    ProjectilePhysics phys = getProjectilePhysics(item, state.charge);
+    ProjectileItem projItem = static_cast<ProjectileItem>(state.itemType);
+    ProjectilePhysics phys = getProjectilePhysics(projItem, state.charge);
     
     state.gravity = phys.gravity;
     state.drag = phys.drag;
