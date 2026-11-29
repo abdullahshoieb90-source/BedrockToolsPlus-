@@ -300,7 +300,7 @@ void applyTurnDeltaStep(void* localPlayer,
     if (!step.shouldApply) return;
 
     s_applyTurnDelta(localPlayer, &step.turnDelta);
-    tracker.recordApplied(step.turnDelta);
+    tracker.recordApplied(step.rotationDelta);
 }
 
 } // namespace

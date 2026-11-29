@@ -144,7 +144,10 @@ void fakeApplyTurnDelta(void* localPlayer, const Vec2* delta) {
     if (g_world.applyRotatesPlayer) {
         auto* actor = static_cast<FakeActor*>(localPlayer);
         auto* rot = static_cast<Vec2*>(actor->rotationComp);
-        rot->x = autobow::clampPitch(rot->x + delta->x);
+        // Matches 1.26.60.X CameraOrbitComponent (0x11E9D96C -> 0x11E9AA08 -> 0x135228FC):
+        // positive turnDelta.x increases polar angle -> looks UP (actor pitch decreases);
+        // positive turnDelta.y increases azimuth -> turns RIGHT (actor yaw increases).
+        rot->x = autobow::clampPitch(rot->x - delta->x);
         rot->y = autobow::wrapDegrees(rot->y + delta->y);
     }
 }
@@ -226,6 +229,8 @@ struct WeaponBundle {
 
 void resetWorld() {
     g_world = TestWorld{};
+    std::lock_guard lock(g_stateMutex);
+    g_state = RuntimeAimState{};
 }
 
 } // namespace
@@ -485,6 +490,83 @@ void testSmoothClientUpdateAndStopOnReleaseOrScreenOpen() {
     assert(g_world.appliedDeltas.size() == callsBeforeScreen);
 }
 
+void testVerticalAndHorizontalConvergence() {
+    resetWorld();
+    AutoBowModule mod;
+    mod.onInit();
+    mod.setMasterEnabled(true);
+    mod.smoothAim = true;
+    mod.smoothAimSpeed = 0.5f;
+    mod.gravityCompensation = false;
+    mod.predictMovement = false;
+
+    ActorBundle self;
+    self.setup(0.0f, 64.0f, 0.0f, true, false);
+    WeaponBundle bow;
+    bow.setup("bow", "item.bow");
+    self.actor.carriedItem = &bow.stack;
+    self.actor.useDurationRemaining = 71980;
+
+    // 1. Target perched ABOVE & to the RIGHT (-X, +Y, +Z -> pitch < 0, yaw > 0).
+    ActorBundle highMob;
+    highMob.setup(-10.0f, 72.0f, 10.0f, false, true);
+    g_world.nearby = {{&highMob.actor, 16.0f, 0.0f}};
+
+    const Vec3 eye = autobow::eyePosition(self.aabb.box);
+    const Vec3 highAim = autobow::aimPointOnBox(highMob.aabb.box, autobow::AimBody);
+    const Vec2 expectedHigh = autobow::directionToAngles(
+        {highAim.x - eye.x, highAim.y - eye.y, highAim.z - eye.z});
+    assert(expectedHigh.x < -15.0f && expectedHigh.y > 40.0f);
+
+    self.rot = {0.0f, 0.0f};
+    g_world.appliedDeltas.clear();
+    for (int tick = 0; tick < 20; ++tick) {
+        {
+            std::lock_guard lock(g_stateMutex);
+            if (g_state.lastApply != Clock::time_point{}) {
+                g_state.lastApply -= std::chrono::milliseconds(50);
+            }
+        }
+        mod.onPlayerTick(&self.actor);
+        assert(std::fabs(self.rot.x) < 80.0f);
+    }
+    assert(!g_world.appliedDeltas.empty());
+    // Looking UP requires positive turnDelta.x; turning RIGHT requires positive turnDelta.y.
+    assert(g_world.appliedDeltas.front().x > 0.0f);
+    assert(g_world.appliedDeltas.front().y > 0.0f);
+    assert(near(self.rot.x, expectedHigh.x, 0.5f));
+    assert(near(self.rot.y, expectedHigh.y, 0.5f));
+
+    // 2. Target BELOW & to the LEFT (+X, -Y, +Z -> pitch > 0, yaw < 0).
+    ActorBundle lowMob;
+    lowMob.setup(10.0f, 56.0f, 10.0f, false, true);
+    g_world.nearby = {{&lowMob.actor, 16.0f, 0.0f}};
+    const Vec3 lowAim = autobow::aimPointOnBox(lowMob.aabb.box, autobow::AimBody);
+    const Vec2 expectedLow = autobow::directionToAngles(
+        {lowAim.x - eye.x, lowAim.y - eye.y, lowAim.z - eye.z});
+    assert(expectedLow.x > 15.0f && expectedLow.y < -40.0f);
+
+    self.rot = {0.0f, 0.0f};
+    g_world.appliedDeltas.clear();
+    mod.clearRuntimeState();
+    for (int tick = 0; tick < 20; ++tick) {
+        {
+            std::lock_guard lock(g_stateMutex);
+            if (g_state.lastApply != Clock::time_point{}) {
+                g_state.lastApply -= std::chrono::milliseconds(50);
+            }
+        }
+        mod.onPlayerTick(&self.actor);
+        assert(std::fabs(self.rot.x) < 80.0f);
+    }
+    assert(!g_world.appliedDeltas.empty());
+    // Looking DOWN requires negative turnDelta.x; turning LEFT requires negative turnDelta.y.
+    assert(g_world.appliedDeltas.front().x < 0.0f);
+    assert(g_world.appliedDeltas.front().y < 0.0f);
+    assert(near(self.rot.x, expectedLow.x, 0.5f));
+    assert(near(self.rot.y, expectedLow.y, 0.5f));
+}
+
 void testConfigRoundTrip() {
     AutoBowModule mod;
     nlohmann::json saved;
@@ -548,6 +630,7 @@ int main() {
     testTargetModePlayersVsMobsVsBoth();
     testLosInvisibleRemovedAndDescriptionFallback();
     testSmoothClientUpdateAndStopOnReleaseOrScreenOpen();
+    testVerticalAndHorizontalConvergence();
     testConfigRoundTrip();
     std::cout << "autobow_test passed\n";
     return 0;

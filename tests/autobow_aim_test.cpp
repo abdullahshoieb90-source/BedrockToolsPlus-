@@ -153,8 +153,20 @@ void testAngleAndCoordinateConventions() {
     const autobow::TurnStep seamStep = autobow::computeTurnStep(
         {0.0f, 170.0f}, {0.0f, -170.0f}, false, 1.0f, 0.05f);
     assert(seamStep.shouldApply);
+    assert(near(seamStep.rotationDelta.x, 0.0f, 1e-3f));
+    assert(near(seamStep.rotationDelta.y, 20.0f, 1e-3f));
     assert(near(seamStep.turnDelta.x, 0.0f, 1e-3f));
     assert(near(seamStep.turnDelta.y, 20.0f, 1e-3f));
+
+    // Pitch-up request (desired pitch -20 from 0 -> rotationDelta.x = -20) must emit
+    // positive turnDelta.x = +20 so CameraOrbitComponent polar angle increases and looks UP.
+    const autobow::TurnStep pitchUpStep = autobow::computeTurnStep(
+        {0.0f, 0.0f}, {-20.0f, 15.0f}, false, 1.0f, 0.05f);
+    assert(pitchUpStep.shouldApply);
+    assert(near(pitchUpStep.rotationDelta.x, -20.0f, 1e-3f));
+    assert(near(pitchUpStep.rotationDelta.y, 15.0f, 1e-3f));
+    assert(near(pitchUpStep.turnDelta.x, 20.0f, 1e-3f));
+    assert(near(pitchUpStep.turnDelta.y, 15.0f, 1e-3f));
 }
 
 void testExactBallisticsAgainstDiscreteArrowSim() {
@@ -340,31 +352,125 @@ void testFramerateIndependentSmoothingAndPendingTracker() {
     for (int f = 0; f < 3; ++f) {
         const auto step = autobow::computeTurnStep(cur, target, true, speed, 0.05f / 3.0f);
         assert(step.shouldApply);
-        cur.x += step.turnDelta.x;
+        cur.x = autobow::clampPitch(cur.x - step.turnDelta.x);
         cur.y = autobow::wrapDegrees(cur.y + step.turnDelta.y);
     }
-    assert(near(cur.x, start.x + oneTick.turnDelta.x, 1e-3f));
-    assert(near(cur.y, start.y + oneTick.turnDelta.y, 1e-3f));
+    assert(near(cur.x, start.x + oneTick.rotationDelta.x, 1e-3f));
+    assert(near(cur.y, start.y + oneTick.rotationDelta.y, 1e-3f));
 
     // PendingTurnTracker prevents overshoot when Actor::rotation() lags for multiple frames.
     autobow::PendingTurnTracker tracker;
     const Vec2 staleObserved{0.0f, 0.0f};
+    float totalQueuedPitch = 0.0f;
     float totalQueuedYaw = 0.0f;
     for (int f = 0; f < 4; ++f) {
         const Vec2 eff = tracker.effectiveRotation(staleObserved, 0.016f);
-        const auto step = autobow::computeTurnStep(eff, {0.0f, 30.0f}, false, 1.0f, 0.016f);
+        const auto step = autobow::computeTurnStep(eff, {-18.0f, 30.0f}, false, 1.0f, 0.016f);
         if (step.shouldApply) {
+            totalQueuedPitch += -step.turnDelta.x;
             totalQueuedYaw += step.turnDelta.y;
-            tracker.recordApplied(step.turnDelta);
+            tracker.recordApplied(step.rotationDelta);
         }
     }
-    // Instant snap queued 30 deg on frame 0 and 0 deg on frames 1..3 -> zero overshoot!
+    // Instant snap queued {-18, +30} on frame 0 and 0 on frames 1..3 -> zero overshoot!
+    assert(near(totalQueuedPitch, -18.0f, 1e-3f));
     assert(near(totalQueuedYaw, 30.0f, 1e-3f));
 
-    // Once the game updates observed rotation, pending delta resets cleanly.
-    const Vec2 afterSync = tracker.effectiveRotation({0.0f, 30.0f}, 0.016f);
+    // Partial flush (1-frame pipeline delay): applying half the pending delta preserves
+    // the remaining in-flight portion instead of double-queuing it.
+    const Vec2 partialSync = tracker.effectiveRotation({-10.0f, 20.0f}, 0.016f);
+    assert(near(partialSync.x, -18.0f, 1e-3f));
+    assert(near(partialSync.y, 30.0f, 1e-3f));
+
+    // Once the game flushes the rest, pending delta drains cleanly to zero.
+    const Vec2 afterSync = tracker.effectiveRotation({-18.0f, 30.0f}, 0.016f);
+    assert(near(afterSync.x, -18.0f, 1e-4f));
     assert(near(afterSync.y, 30.0f, 1e-4f));
+    assert(near(tracker.pendingDelta.x, 0.0f, 1e-4f));
     assert(near(tracker.pendingDelta.y, 0.0f, 1e-4f));
+}
+
+// Reproduces the exact 1.26.60.X libminecraftpe.so camera pipeline:
+//   0x8A42D24 (offset = -forward) -> 0x11E9B648 (cartesianToSpherical) ->
+//   0x11E9D96C (applyTurnDelta updates [+0x34] azimuth & [+0x38] polar) ->
+//   0x11E9AA08 (sphericalToCartesian) -> 0x135228FC (Vec3 -> ActorRotation).
+void testBedrockCameraOrbitClosedLoopConvergence() {
+    auto wrapRadians = [](float r) {
+        r = std::fmod(r + autobow::pi, 2.0f * autobow::pi);
+        if (r < 0.0f) r += 2.0f * autobow::pi;
+        return r - autobow::pi;
+    };
+
+    auto vec3ToActorRot = [](const Vec3& v) -> Vec2 {
+        const float horiz = std::hypot(v.x, v.z);
+        const float yaw = autobow::wrapDegrees(std::atan2(v.z, v.x) * autobow::radToDeg - 90.0f);
+        const float pitch = -std::atan2(v.y, horiz) * autobow::radToDeg;
+        return {pitch, yaw};
+    };
+
+    struct OrbitCase {
+        Vec2 start;
+        Vec2 desired;
+        bool smooth;
+        bool oneFrameLag;
+    };
+    const OrbitCase cases[] = {
+        {{0.0f, 0.0f}, {-25.0f, 35.0f}, true, false},    // Target above & right
+        {{0.0f, 0.0f}, {+22.0f, -40.0f}, true, false},   // Target below & left
+        {{-10.0f, 170.0f}, {+18.0f, -165.0f}, true, true}, // Across +/-180 yaw seam with 1-frame lag
+        {{+15.0f, -175.0f}, {-32.0f, 160.0f}, false, true}, // Instant snap across seam with 1-frame lag
+    };
+
+    for (const auto& c : cases) {
+        // Initialize CameraOrbitComponent (mAzimuth, mPolar) from start ActorRotation.
+        const Vec3 fwd0 = autobow::anglesToDirection(c.start);
+        const Vec3 off0{-fwd0.x, -fwd0.y, -fwd0.z};
+        float azimuth = std::atan2(off0.z, off0.x);
+        float polar = std::acos(std::clamp(off0.y, -1.0f, 1.0f));
+
+        autobow::PendingTurnTracker tracker;
+        Vec2 observedRot = c.start;
+        Vec2 queuedDelta{0.0f, 0.0f};
+        bool hasQueued = false;
+
+        auto applyOrbitDelta = [&](const Vec2& td) {
+            azimuth = wrapRadians(azimuth + td.y * autobow::degToRad);
+            polar = std::clamp(polar + td.x * autobow::degToRad, 0.01f, autobow::pi - 0.01f);
+            // 0x11E9AA08: Ry(-azimuth) * Rz(pi/2 - polar) * (1, 0, 0)
+            const float a2 = 0.5f * autobow::pi - polar;
+            const float x1 = std::cos(a2);
+            const float y1 = std::sin(a2);
+            const Vec3 off{x1 * std::cos(-azimuth), y1, -x1 * std::sin(-azimuth)};
+            const Vec3 fwd{-off.x, -off.y, -off.z};
+            observedRot = vec3ToActorRot(fwd);
+        };
+
+        for (int frame = 0; frame < 45; ++frame) {
+            if (c.oneFrameLag && hasQueued) {
+                applyOrbitDelta(queuedDelta);
+                hasQueued = false;
+            }
+            const Vec2 eff = tracker.effectiveRotation(observedRot, 0.016f);
+            const auto step = autobow::computeTurnStep(eff, c.desired, c.smooth, 0.45f, 0.016f);
+            if (step.shouldApply) {
+                if (c.oneFrameLag) {
+                    queuedDelta = step.turnDelta;
+                    hasQueued = true;
+                } else {
+                    applyOrbitDelta(step.turnDelta);
+                }
+                tracker.recordApplied(step.rotationDelta);
+            }
+            // Pitch must NEVER diverge toward +/-90 deg.
+            assert(std::fabs(observedRot.x) < 85.0f);
+        }
+        if (c.oneFrameLag && hasQueued) {
+            applyOrbitDelta(queuedDelta);
+        }
+
+        assert(near(observedRot.x, c.desired.x, 0.15f));
+        assert(near(autobow::wrapDegrees(observedRot.y - c.desired.y), 0.0f, 0.15f));
+    }
 }
 
 } // namespace
@@ -378,6 +484,7 @@ int main() {
     testLineOfSightAndCoverPeeking();
     testTargetSelectionModesAndPriorities();
     testFramerateIndependentSmoothingAndPendingTracker();
+    testBedrockCameraOrbitClosedLoopConvergence();
     std::cout << "autobow_aim_test passed\n";
     return 0;
 }

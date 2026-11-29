@@ -760,10 +760,20 @@ inline float smoothFactorForDeltaTime(float smoothSpeedPerTick, float dtSeconds)
 
 struct TurnStep {
     bool shouldApply = false;
-    bedrocktools::sdk::Vec2 turnDelta{0.0f, 0.0f}; // {deltaPitchDeg, deltaYawDeg} for applyTurnDelta
+    // Expected change in Actor::mActorRotationComponent {deltaPitchDeg, deltaYawDeg}
+    // (negative pitch looks up, positive yaw turns right).
+    bedrocktools::sdk::Vec2 rotationDelta{0.0f, 0.0f};
+    // Raw Vec2 passed to LocalPlayer::applyTurnDelta(const Vec2&).
+    // Verified in 1.26.60.X libminecraftpe.so (0xAF60400 -> 0x11E9D96C ->
+    // 0x11E9AA08 -> 0x135228FC): CameraOrbitComponent adds turnDelta.x * DEG2RAD
+    // to spherical polar angle [+0x38] (where actor_pitch = +90° - polar) and
+    // turnDelta.y * DEG2RAD to azimuth [+0x34] (where actor_yaw = azimuth + 90°).
+    // Thus applyTurnDelta produces dPitch = -turnDelta.x and dYaw = +turnDelta.y,
+    // so turnDelta = {-deltaPitchDeg, +deltaYawDeg}.
+    bedrocktools::sdk::Vec2 turnDelta{0.0f, 0.0f};
 };
 
-// Computes the exact Vec2{deltaPitchDeg, deltaYawDeg} to pass to
+// Computes both the expected ActorRotation step and the exact Vec2 to pass to
 // LocalPlayer::applyTurnDelta so the crosshair moves from `currentRot` toward
 // `desiredRot` with optional smoothing and safe pitch clamping.
 inline TurnStep computeTurnStep(const bedrocktools::sdk::Vec2& currentRot,
@@ -792,17 +802,18 @@ inline TurnStep computeTurnStep(const bedrocktools::sdk::Vec2& currentRot,
     if (std::fabs(stepPitch) < 1e-4f && std::fabs(stepYaw) < 1e-4f) return out;
 
     out.shouldApply = true;
-    out.turnDelta = {stepPitch, stepYaw};
+    out.rotationDelta = {stepPitch, stepYaw};
+    out.turnDelta = {-stepPitch, stepYaw};
     return out;
 }
 
-// Tracks queued applyTurnDelta increments between frames so that if Bedrock's
-// Actor::mActorRotationComponent has not flushed a previously queued delta yet,
-// we never double-queue and overshoot the target.
+// Tracks queued ActorRotation increments between frames so that if Bedrock's
+// Actor::mActorRotationComponent has not flushed previously queued deltas yet
+// (including 1-frame ECS pipeline delay), we never double-queue and overshoot.
 struct PendingTurnTracker {
     bool hasObserved = false;
     bedrocktools::sdk::Vec2 lastObservedRot{0.0f, 0.0f};
-    bedrocktools::sdk::Vec2 pendingDelta{0.0f, 0.0f};
+    bedrocktools::sdk::Vec2 pendingDelta{0.0f, 0.0f}; // in ActorRotation space {+dPitch, +dYaw}
     float staleSeconds = 0.0f;
 
     void reset() {
@@ -812,15 +823,22 @@ struct PendingTurnTracker {
         staleSeconds = 0.0f;
     }
 
+    static float remainingPending(float pending, float observedChange) {
+        if (pending > 0.0f && observedChange > 0.0f) {
+            return std::max(0.0f, pending - observedChange);
+        }
+        if (pending < 0.0f && observedChange < 0.0f) {
+            return std::min(0.0f, pending - observedChange);
+        }
+        return 0.0f;
+    }
+
     bedrocktools::sdk::Vec2 effectiveRotation(const bedrocktools::sdk::Vec2& observedRot,
                                               float dtSeconds) {
         if (!finiteVec2(observedRot)) return {0.0f, 0.0f};
         const float dt = std::isfinite(dtSeconds) ? std::max(0.0f, dtSeconds) : 0.0f;
-        const bool changed = !hasObserved ||
-            std::fabs(observedRot.x - lastObservedRot.x) > 1e-4f ||
-            std::fabs(wrapDegrees(observedRot.y - lastObservedRot.y)) > 1e-4f;
 
-        if (changed || staleSeconds >= pendingRotationTimeoutSeconds) {
+        if (!hasObserved) {
             hasObserved = true;
             lastObservedRot = observedRot;
             pendingDelta = {0.0f, 0.0f};
@@ -828,17 +846,33 @@ struct PendingTurnTracker {
             return observedRot;
         }
 
-        staleSeconds += dt;
+        const float obsDeltaPitch = observedRot.x - lastObservedRot.x;
+        const float obsDeltaYaw = wrapDegrees(observedRot.y - lastObservedRot.y);
+        const bool changed = std::fabs(obsDeltaPitch) > 1e-4f || std::fabs(obsDeltaYaw) > 1e-4f;
+
+        if (changed) {
+            lastObservedRot = observedRot;
+            pendingDelta.x = remainingPending(pendingDelta.x, obsDeltaPitch);
+            pendingDelta.y = remainingPending(pendingDelta.y, obsDeltaYaw);
+            staleSeconds = 0.0f;
+        } else {
+            staleSeconds += dt;
+            if (staleSeconds >= pendingRotationTimeoutSeconds) {
+                pendingDelta = {0.0f, 0.0f};
+                staleSeconds = 0.0f;
+            }
+        }
+
         return {
             clampPitch(lastObservedRot.x + pendingDelta.x),
             wrapDegrees(lastObservedRot.y + pendingDelta.y),
         };
     }
 
-    void recordApplied(const bedrocktools::sdk::Vec2& delta) {
-        if (!finiteVec2(delta)) return;
-        pendingDelta.x = std::clamp(pendingDelta.x + delta.x, -180.0f, 180.0f);
-        pendingDelta.y = wrapDegrees(pendingDelta.y + delta.y);
+    void recordApplied(const bedrocktools::sdk::Vec2& actorRotationDelta) {
+        if (!finiteVec2(actorRotationDelta)) return;
+        pendingDelta.x = std::clamp(pendingDelta.x + actorRotationDelta.x, -180.0f, 180.0f);
+        pendingDelta.y = wrapDegrees(pendingDelta.y + actorRotationDelta.y);
     }
 };
 
