@@ -8,6 +8,7 @@
 #include "visual/jumpcircle.hpp"
 #include "visual/damagecircle.hpp"
 #include "visual/hitrange.hpp"
+#include "visual/itemhighlighter.hpp"
 #include "misc/commentkey.hpp"
 #include "misc/commandhotkey.hpp"
 #include "misc/autobow.hpp"
@@ -91,5 +92,6 @@ void registerAllModules() {
     registry.emplace<ProjectileTrajectoryModule>();
 #ifndef BEDROCKTOOLS_TRAJECTORY_ONLY
     registry.emplace<AutoBowModule>();
+    registry.emplace<ItemHighlighterModule>();
 #endif
 }

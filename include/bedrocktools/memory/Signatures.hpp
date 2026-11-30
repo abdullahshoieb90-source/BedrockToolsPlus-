@@ -155,6 +155,9 @@ enum class SignatureId : std::uint16_t {
     ItemInHandFirstPersonTransformPatch,
     ServerPlayerNormalTick,
     ServerPlayerDtor,
+    ContainerScreenControllerHandleSelectSlot,
+    ContainerScreenControllerGetSelectedSlotInfo,
+    InventoryItemRendererRenderInternal,
     Count
 };
 

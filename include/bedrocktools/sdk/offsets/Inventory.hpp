@@ -5,6 +5,8 @@
 namespace bedrocktools::sdk::offsets::Inventory {
 
 inline constexpr std::size_t PlayerInventory = 0x590;
+// Verified from Player::getCarriedItem (0x10202DE0: ldr w1, [x8, #0x10]).
+inline constexpr std::size_t PlayerInventorySelectedSlot = 0x10;
 inline constexpr std::size_t PlayerInventoryContainer = 0xB8;
 inline constexpr std::size_t ItemStackItemCounter = 0x8;
 inline constexpr std::size_t ItemStackCount = 0x22;

@@ -20,7 +20,7 @@ class ModuleScopeTest(unittest.TestCase):
             "CommandHotkeyModule", "CrosshairModule", "WingsModule",
             "InventoryHudModule", "ArmorModule", "PaperDollModule",
             "JumpCircleModule", "DamageCircleModule", "HitRangeModule",
-            "ProjectileTrajectoryModule", "AutoBowModule",
+            "ProjectileTrajectoryModule", "AutoBowModule", "ItemHighlighterModule",
         ])
 
     def test_only_plus_module_implementations_are_built(self):
@@ -37,6 +37,7 @@ class ModuleScopeTest(unittest.TestCase):
             "visual/hitbox.cpp",
             "visual/blockoutline.cpp", "visual/wings.cpp", "visual/jumpcircle.cpp",
             "visual/damagecircle.cpp", "visual/hitrange.cpp", "visual/trajectory.cpp",
+            "visual/itemhighlighter.cpp",
         })
         self.assertFalse((ROOT / "src/launcher/OverlayBridge.cpp").exists())
         runtime = (ROOT / "src/core/Runtime.cpp").read_text()

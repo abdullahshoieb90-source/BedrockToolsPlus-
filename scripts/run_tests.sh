@@ -41,7 +41,7 @@ for source in "${root}"/tests/*_test.cpp; do
         jumpcircle_test|damagecircle_test|hitrange_test)
             extra+=(-I "${root}/tests/fakepl" -I "${root}/tests/fakejson")
             ;;
-        paperdoll_test|autobow_test|trajectory_test)
+        paperdoll_test|autobow_test|trajectory_test|itemhighlighter_test)
             extra+=(-I "${root}/tests/fakepl" -I "${root}/tests/fakejson")
             extra_srcs+=("${root}/src/core/events/Events.cpp")
             ;;
