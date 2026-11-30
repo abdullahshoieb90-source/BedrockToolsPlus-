@@ -19,6 +19,8 @@ public:
 
 #ifdef BEDROCKTOOLS_TRAJECTORY_ONLY
     Module(const char* n, const char* d) : name(n), description(d), moduleId(std::string("trajectorypreview.") + n) {}
+#elif defined(BEDROCKTOOLS_ITEMHIGHLIGHTER_ONLY)
+    Module(const char* n, const char* d) : name(n), description(d), moduleId(std::string("itemhighlighter.") + n) {}
 #else
     Module(const char* n, const char* d) : name(n), description(d), moduleId(std::string("bedrocktoolsplus.") + n) {}
 #endif

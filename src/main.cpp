@@ -16,6 +16,21 @@ public:
 };
 
 PL_REGISTER_MOD(TrajectoryPreviewMod, TrajectoryPreviewMod::instance())
+#elif defined(BEDROCKTOOLS_ITEMHIGHLIGHTER_ONLY)
+class ItemHighlighterMod {
+public:
+    static ItemHighlighterMod& instance() {
+        static ItemHighlighterMod mod;
+        return mod;
+    }
+
+    bool load(pl::mod::ModContext& context) { return bedrocktools::core::Runtime::get().load(context); }
+    bool enable(pl::mod::ModContext& context) { return bedrocktools::core::Runtime::get().enable(context); }
+    bool disable(pl::mod::ModContext& context) { return bedrocktools::core::Runtime::get().disable(context); }
+    bool unload(pl::mod::ModContext& context) { return bedrocktools::core::Runtime::get().unload(context); }
+};
+
+PL_REGISTER_MOD(ItemHighlighterMod, ItemHighlighterMod::instance())
 #else
 class BedrockToolsPlusMod {
 public:

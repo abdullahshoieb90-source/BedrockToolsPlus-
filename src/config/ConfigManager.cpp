@@ -1,6 +1,6 @@
 #include "ConfigManager.hpp"
 #include "modules/ModuleRegistry.hpp"
-#ifndef BEDROCKTOOLS_TRAJECTORY_ONLY
+#if !defined(BEDROCKTOOLS_TRAJECTORY_ONLY) && !defined(BEDROCKTOOLS_ITEMHIGHLIGHTER_ONLY)
 #include "modules/hud/armorhud.hpp"
 #endif
 #include <filesystem>
@@ -25,6 +25,8 @@ std::string ConfigManager::getConfigPath() const {
     }
 #ifdef BEDROCKTOOLS_TRAJECTORY_ONLY
     return "/sdcard/games/TrajectoryPreview/config.json";
+#elif defined(BEDROCKTOOLS_ITEMHIGHLIGHTER_ONLY)
+    return "/sdcard/games/ItemHighlighter/config.json";
 #else
     return "/sdcard/games/BedrockToolsPlus/config.json";
 #endif
@@ -50,7 +52,7 @@ void ConfigManager::load() {
 
         if (j.contains("Modules")) {
             auto& modulesObj = j["Modules"];
-#ifndef BEDROCKTOOLS_TRAJECTORY_ONLY
+#if !defined(BEDROCKTOOLS_TRAJECTORY_ONLY) && !defined(BEDROCKTOOLS_ITEMHIGHLIGHTER_ONLY)
             // Armor & offhand used to be an option of Inventory HUD. A config
             // written before the split has no "Armor" section yet, so it is
             // derived from the old one and the setup survives the upgrade.

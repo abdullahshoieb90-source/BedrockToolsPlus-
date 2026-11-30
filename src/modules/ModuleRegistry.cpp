@@ -1,6 +1,11 @@
 #include "ModuleRegistry.hpp"
+#ifndef BEDROCKTOOLS_ITEMHIGHLIGHTER_ONLY
 #include "visual/trajectory.hpp"
+#endif
 #ifndef BEDROCKTOOLS_TRAJECTORY_ONLY
+#include "visual/itemhighlighter.hpp"
+#endif
+#if !defined(BEDROCKTOOLS_TRAJECTORY_ONLY) && !defined(BEDROCKTOOLS_ITEMHIGHLIGHTER_ONLY)
 #include "misc/hitsound.hpp"
 #include "hud/effectdisplay.hpp"
 #include "visual/hitbox.hpp"
@@ -8,7 +13,6 @@
 #include "visual/jumpcircle.hpp"
 #include "visual/damagecircle.hpp"
 #include "visual/hitrange.hpp"
-#include "visual/itemhighlighter.hpp"
 #include "misc/commentkey.hpp"
 #include "misc/commandhotkey.hpp"
 #include "misc/autobow.hpp"
@@ -73,7 +77,7 @@ bool ModuleRegistry::keybindBlocked() const {
 void registerAllModules() {
     auto& registry = ModuleRegistry::get();
     if (!registry.modules().empty()) return;
-#ifndef BEDROCKTOOLS_TRAJECTORY_ONLY
+#if !defined(BEDROCKTOOLS_TRAJECTORY_ONLY) && !defined(BEDROCKTOOLS_ITEMHIGHLIGHTER_ONLY)
     registry.emplace<HitSoundModule>();
     registry.emplace<EffectDisplayModule>();
     registry.emplace<HitboxModule>();
@@ -89,9 +93,13 @@ void registerAllModules() {
     registry.emplace<DamageCircleModule>();
     registry.emplace<HitRangeModule>();
 #endif
+#ifndef BEDROCKTOOLS_ITEMHIGHLIGHTER_ONLY
     registry.emplace<ProjectileTrajectoryModule>();
-#ifndef BEDROCKTOOLS_TRAJECTORY_ONLY
+#endif
+#if !defined(BEDROCKTOOLS_TRAJECTORY_ONLY) && !defined(BEDROCKTOOLS_ITEMHIGHLIGHTER_ONLY)
     registry.emplace<AutoBowModule>();
+#endif
+#ifndef BEDROCKTOOLS_TRAJECTORY_ONLY
     registry.emplace<ItemHighlighterModule>();
 #endif
 }

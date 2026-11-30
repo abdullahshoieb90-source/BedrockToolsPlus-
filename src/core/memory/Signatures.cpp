@@ -192,6 +192,27 @@ bool shouldResolveSignature(SignatureId id) noexcept {
             return false;
     }
 }
+#elif defined(BEDROCKTOOLS_ITEMHIGHLIGHTER_ONLY)
+bool shouldResolveSignature(SignatureId id) noexcept {
+    switch (id) {
+        case SignatureId::NormalTick:
+        case SignatureId::ClientInstanceUpdate:
+        case SignatureId::ContainerScreenControllerOpen:
+        case SignatureId::ContainerScreenControllerDtor:
+        case SignatureId::ContainerScreenControllerOnContainerSlotSelected:
+        case SignatureId::ContainerScreenControllerHandleSelectSlot:
+        case SignatureId::ContainerScreenControllerGetSelectedSlotInfo:
+        case SignatureId::ContainerScreenControllerHandleAutoPlace:
+        case SignatureId::InventoryItemRendererRenderInternal:
+        case SignatureId::ChatScreenOpen:
+        case SignatureId::ChatScreenDtor:
+        case SignatureId::ItemStackBaseGetRawNameId:
+        case SignatureId::NbtTreeFind:
+            return true;
+        default:
+            return false;
+    }
+}
 #endif
 }
 
@@ -200,7 +221,7 @@ bool resolveAll(std::string_view libraryName) {
     std::vector<std::string> patterns;
     patterns.reserve(definitions.size());
     for (const auto& definition : definitions) {
-#ifdef BEDROCKTOOLS_TRAJECTORY_ONLY
+#if defined(BEDROCKTOOLS_TRAJECTORY_ONLY) || defined(BEDROCKTOOLS_ITEMHIGHLIGHTER_ONLY)
         if (!shouldResolveSignature(definition.id)) continue;
 #endif
         if (!definition.pattern.empty()) patterns.emplace_back(definition.pattern);
@@ -209,7 +230,7 @@ bool resolveAll(std::string_view libraryName) {
     addresses.fill(0);
     bool any = false;
     for (const auto& definition : definitions) {
-#ifdef BEDROCKTOOLS_TRAJECTORY_ONLY
+#if defined(BEDROCKTOOLS_TRAJECTORY_ONLY) || defined(BEDROCKTOOLS_ITEMHIGHLIGHTER_ONLY)
         if (!shouldResolveSignature(definition.id)) continue;
 #endif
         std::uintptr_t address = 0;
