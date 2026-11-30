@@ -26,6 +26,13 @@
 #include <utility>
 #include <vector>
 
+#ifdef __ANDROID__
+#include <android/log.h>
+#define IP_LOGI(...) __android_log_print(ANDROID_LOG_INFO, "ImmersivePortals", __VA_ARGS__)
+#else
+#define IP_LOGI(...) ((void)0)
+#endif
+
 namespace {
 
 namespace ip = immersiveportals;
@@ -37,9 +44,9 @@ constexpr std::uintptr_t kTbiAddressMask = 0x00FFFFFFFFFFFFFFULL;
 constexpr std::uintptr_t kMinValidPtr = 0x10000ULL;
 constexpr auto kSnapshotMaxAge = std::chrono::seconds(4);
 constexpr auto kPortalScanInterval = std::chrono::milliseconds(220);
-constexpr auto kVolumeCaptureInterval = std::chrono::milliseconds(1800);
+constexpr auto kVolumeCaptureInterval = std::chrono::milliseconds(2000);
 constexpr auto kDimChangeCooldown = std::chrono::milliseconds(3000);
-constexpr int kMaxQuadsPerBatch = 512;
+constexpr int kMaxQuadsPerBatch = 128;
 constexpr std::size_t kMaxCapturedVolumes = 8;
 constexpr std::size_t kMaxLearnedLinks = 16;
 
@@ -106,7 +113,6 @@ using CameraPortalDistortionTickFn = void (*)(void*, void*, void*, void*);
 using DimensionTransitionTickPortalFn = void (*)(void*, void*);
 
 using BlockSourceGetBlockFn = const void* (*)(void* blockSource, const BlockPosI& pos);
-using LevelGetDimensionFn = std::weak_ptr<void> (*)(void* level, int dimId);
 
 struct CachedPortal {
     ip::PortalFrame srcFrame{};
@@ -197,6 +203,10 @@ bool s_hasLastNearPortal = false;
 int s_lastNearPortalDim = -1;
 ip::PortalFrame s_lastNearPortalFrame{};
 Clock::time_point s_lastNearPortalAt{};
+bool s_hasPendingCapture = false;
+int s_pendingCaptureDim = -1;
+ip::PortalFrame s_pendingCaptureFrame{};
+bool s_loggedFirstPortal = false;
 
 std::uintptr_t untagAddress(const void* ptr) noexcept {
     return reinterpret_cast<std::uintptr_t>(ptr) & kTbiAddressMask;
@@ -317,6 +327,8 @@ void clearWorldState() {
     s_learnedLinks.clear();
     s_hasPendingDeparture = false;
     s_hasLastNearPortal = false;
+    s_hasPendingCapture = false;
+    s_loggedFirstPortal = false;
 }
 
 bool framesMatchNearby(const ip::PortalFrame& a,
@@ -402,11 +414,12 @@ bool upsertCapturedVolume(int dimId,
                           Clock::time_point now,
                           bool forceCapture,
                           SampleFn&& sampleFn) {
-    // 21 x 15 x 21 (6,615 blocks) with zero engine lighting calls captures a
-    // full room & horizon around the portal in < 0.6 ms on mobile ARM64.
-    constexpr int kCaptureRadiusXZ = 10;
-    constexpr int kCaptureDownY = 5;
-    constexpr int kCaptureUpY = 9;
+    // 17 x 13 x 17 (3,757 blocks) strictly inside the player's own loaded
+    // dimension captures a full room & horizon around the portal quickly and
+    // safely on mobile ARM64.
+    constexpr int kCaptureRadiusXZ = 8;
+    constexpr int kCaptureDownY = 4;
+    constexpr int kCaptureUpY = 8;
 
     for (auto& entry : s_capturedVolumes) {
         if (entry.volume.dimension == dimId && framesMatchNearby(entry.volume.frame, frame, 9.0f)) {
@@ -475,13 +488,6 @@ std::string_view readBlockFullName(const void* blockPtr) noexcept {
 #endif
 }
 
-std::uint8_t readBlockLightEmission(const void* blockPtr) noexcept {
-    if (!isValidPtr(blockPtr)) return 0;
-    std::uint8_t emission = 0;
-    if (!readField(blockPtr, off::Block::mLightEmission, emission)) return 0;
-    return emission > 15 ? 0 : emission;
-}
-
 bool readActorPosition(const void* actor, ip::Vec3f& outPos) noexcept {
     if (!isValidPtr(actor)) return false;
     void* stateVec = nullptr;
@@ -495,154 +501,18 @@ bool readActorPosition(const void* actor, ip::Vec3f& outPos) noexcept {
     return true;
 }
 
-// Safely reads PortalRecord entries for `targetDim` from ServerLevel::mPortalForcer.
-std::vector<ip::PortalForcerRecord> readPortalForcerRecords(void* serverLevel,
-                                                            void* srcDimBackLevel,
-                                                            int targetDim) noexcept {
-    std::vector<ip::PortalForcerRecord> records;
-    if (!isAlignedPtr(serverLevel)) return records;
-
-    void* portalForcer = nullptr;
-    if (!readField(serverLevel, off::Level::mPortalForcer, portalForcer) ||
-        !isAlignedPtr(portalForcer)) {
-        return records;
-    }
-
-    // Structural validation: PortalForcer+0x28 must point back to this Level*.
-    void* backLevel = nullptr;
-    if (!readField(portalForcer, off::PortalForcer::mLevel, backLevel)) {
-        return records;
-    }
-    const std::uintptr_t backAddr = untagAddress(backLevel);
-    const bool levelMatches =
-        backAddr == untagAddress(serverLevel) ||
-        (isValidPtr(srcDimBackLevel) && backAddr == untagAddress(srcDimBackLevel));
-    if (!levelMatches) {
-        return records;
-    }
-
-    std::size_t dimCount = 0;
-    if (!readField(portalForcer, off::PortalForcer::mDimCount, dimCount) ||
-        dimCount == 0 || dimCount > 16) {
-        return records;
-    }
-
-    void* dimNode = nullptr;
-    if (!readField(portalForcer, off::PortalForcer::mDimListHead, dimNode)) return records;
-
-    const std::size_t maxOuter = std::min<std::size_t>(dimCount, 16);
-    for (std::size_t outerGuard = 0; outerGuard < maxOuter && isAlignedPtr(dimNode); ++outerGuard) {
-        int dimId = -1;
-        void* nextDim = nullptr;
-        if (!readField(dimNode, off::PortalForcer::DimNodeNext, nextDim) ||
-            !readField(dimNode, off::PortalForcer::DimNodeDimId, dimId)) {
-            break;
-        }
-        if (dimId == targetDim) {
-            std::size_t recCount = 0;
-            void* recNode = nullptr;
-            if (readField(dimNode, off::PortalForcer::DimNodeRecordCount, recCount) &&
-                recCount > 0 && recCount <= 256 &&
-                readField(dimNode, off::PortalForcer::DimNodeRecordHead, recNode)) {
-                const std::size_t maxInner = std::min<std::size_t>(recCount, 128);
-                for (std::size_t innerGuard = 0;
-                     innerGuard < maxInner && isAlignedPtr(recNode);
-                     ++innerGuard) {
-                    void* nextRec = nullptr;
-                    ip::PortalForcerRecord rec{};
-                    std::int8_t b0 = 0;
-                    std::int8_t b1 = 0;
-                    std::int8_t b2 = 0;
-                    if (!readField(recNode, off::PortalForcer::RecordNext, nextRec) ||
-                        !readField(recNode, off::PortalForcer::RecordTpX, rec.tpX) ||
-                        !readField(recNode, off::PortalForcer::RecordTpY, rec.tpY) ||
-                        !readField(recNode, off::PortalForcer::RecordTpZ, rec.tpZ) ||
-                        !readField(recNode, off::PortalForcer::RecordByte0, b0) ||
-                        !readField(recNode, off::PortalForcer::RecordByte1, b1) ||
-                        !readField(recNode, off::PortalForcer::RecordByte2, b2)) {
-                        break;
-                    }
-                    ip::decodePortalRecordBytes(b0, b1, b2, rec);
-                    if (rec.tpY >= -128 && rec.tpY <= 384 &&
-                        std::abs(rec.tpX) <= 30000000 && std::abs(rec.tpZ) <= 30000000) {
-                        records.push_back(rec);
-                    }
-                    recNode = nextRec;
-                }
-            }
-            break;
-        }
-        dimNode = nextDim;
-    }
-    return records;
-}
-
-// Acquires a read-only shared_ptr to an already-instantiated opposite Dimension
-// via Level VTable slot [7] (Level::getDimension).
-// Never calls Level::getOrCreateDimension (slot 6) re-entrantly mid-tick, since
-// constructing NetherDimension/WorldGenerator/LevelDB inside ServerPlayer::normalTick
-// crashes Bedrock on Android!
-std::shared_ptr<void> acquireDestinationDimension(void* serverLevel, int destDim) {
-    if (!isAlignedPtr(serverLevel) || destDim < 0 || destDim > 2) return {};
-
-    if (void* getDimSlot = readVtableSlot(serverLevel, off::VTable::Level_getDimension)) {
-        auto getDimFn = reinterpret_cast<LevelGetDimensionFn>(getDimSlot);
-        std::weak_ptr<void> weakDim = getDimFn(serverLevel, destDim);
-        if (auto locked = weakDim.lock()) return locked;
-    }
-    return {};
-}
-
-// Scans a local box around `center` in `destRegion` for actual minecraft:portal
-// blocks so our virtual frame snaps block-for-block onto the real destination
-// obsidian frame (handling any exact position offset or 90-degree rotation).
-bool trySnapDestinationPortalFrame(void* destRegion,
-                                   const ip::PortalFrame& estimate,
-                                   ip::PortalFrame& outSnapped) noexcept {
-    if (!isValidPtr(destRegion) || !s_getBlock) return false;
-    const ip::Vec3f c = estimate.center();
-    const int cx = static_cast<int>(std::floor(c.x));
-    const int cy = static_cast<int>(std::floor(c.y));
-    const int cz = static_cast<int>(std::floor(c.z));
-
-    std::vector<ip::BlockCoord> found;
-    found.reserve(32);
-
-    constexpr int kSearchXZ = 5;
-    constexpr int kSearchY = 5;
-    for (int dy = -kSearchY; dy <= kSearchY; ++dy) {
-        const int y = cy + dy;
-        if (y < -64 || y > 319) continue;
-        for (int dz = -kSearchXZ; dz <= kSearchXZ; ++dz) {
-            for (int dx = -kSearchXZ; dx <= kSearchXZ; ++dx) {
-                const BlockPosI bp{cx + dx, y, cz + dz};
-                const void* blk = s_getBlock(destRegion, bp);
-                if (!isValidPtr(blk)) continue;
-                const std::string_view name = readBlockFullName(blk);
-                if (name == "minecraft:portal") {
-                    found.push_back({bp.x, bp.y, bp.z});
-                }
-            }
-        }
-    }
-    if (found.size() < 2) return false;
-
-    const auto frames = ip::detectPortalFrames(found, c, 1);
-    if (frames.empty()) return false;
-    outSnapped = frames.front();
-    return true;
-}
-
 void scanAndRebuildPortalsOnServerTick(void* serverPlayer) {
     if (!g_module || !g_module->enabled || !isValidPtr(serverPlayer) || !s_getBlock) {
         return;
     }
     std::lock_guard<std::mutex> cacheLock(s_cacheMutex);
 
-    // Read ServerPlayer -> Level*, Dimension*, BlockSource*, Position.
-    void* serverLevel = nullptr;
+    // Read ServerPlayer -> Dimension*, BlockSource*, Position.
+    // Strictly stays inside the player's own active loaded Dimension/BlockSource
+    // (never calls Level::getDimension/getOrCreateDimension, never queries an
+    // inactive opposite Dimension's BlockSource, and never chases raw
+    // PortalForcer hash-table pointers).
     void* srcDimPtr = nullptr;
-    if (!readField(serverPlayer, off::Actor::mLevel, serverLevel) || !isAlignedPtr(serverLevel)) return;
     if (!readField(serverPlayer, off::Actor::mDimension, srcDimPtr) || !isAlignedPtr(srcDimPtr)) return;
 
     void* srcRegion = nullptr;
@@ -689,15 +559,70 @@ void scanAndRebuildPortalsOnServerTick(void* serverPlayer) {
     // portal for exact pair linking, and start crossing cooldown.
     const auto now = Clock::now();
     if (s_lastScanDim != -999 && s_lastScanDim != srcDimId) {
+        IP_LOGI("Dimension changed %d -> %d", s_lastScanDim, srcDimId);
         s_lastDimChangeNs.store(now.time_since_epoch().count(), std::memory_order_release);
         s_portalBoostAccum.store(0, std::memory_order_release);
         s_lastServerScan = Clock::time_point{};
+        s_hasPendingCapture = false;
         if (s_hasLastNearPortal && s_lastNearPortalDim == s_lastScanDim &&
             (now - s_lastNearPortalAt) <= std::chrono::seconds(20)) {
             s_hasPendingDeparture = true;
             s_pendingDepartureDim = s_lastNearPortalDim;
             s_pendingDepartureFrame = s_lastNearPortalFrame;
             s_pendingDepartureAt = now;
+        }
+    }
+
+    const int minYWorld = (srcDimId == ip::kDimensionNether) ? 1 : -63;
+    const int maxYWorld = (srcDimId == ip::kDimensionNether) ? 126 : 318;
+
+    // Sample a single block strictly inside the player's OWN active BlockSource
+    // (proven safe across Bedrock 1.26.60.X) using pure-C++ auto-lighting.
+    auto sampleSrcCell = [&](int wx, int wy, int wz) noexcept -> ip::VoxelCell {
+        if (wy < minYWorld || wy > maxYWorld) {
+            ip::VoxelCell empty{};
+            empty.light = -1.0f;
+            return empty;
+        }
+        const BlockPosI bp{wx, wy, wz};
+        const void* blk = s_getBlock(srcRegion, bp);
+        if (!isValidPtr(blk)) {
+            ip::VoxelCell empty{};
+            empty.light = -1.0f;
+            return empty;
+        }
+        const std::string_view name = readBlockFullName(blk);
+        const ip::BlockVisual vis = ip::classifyBlock(name, 0);
+
+        ip::VoxelCell cell{};
+        cell.kind = vis.kind;
+        cell.rgb = vis.rgb;
+        cell.topRgb = vis.topRgb;
+        cell.alpha = vis.alpha;
+
+        if (vis.kind == ip::BlockRenderKind::Emissive) {
+            cell.light = 1.0f;
+        } else if (vis.kind == ip::BlockRenderKind::Air ||
+                   vis.kind == ip::BlockRenderKind::Portal ||
+                   vis.kind == ip::BlockRenderKind::Translucent) {
+            cell.light = -1.0f;
+        } else {
+            cell.light = 0.0f;
+        }
+        return cell;
+    };
+
+    // Execute deferred 3D surroundings capture on its own tick (separate from
+    // the coarse portal scan) so no single tick ever spikes.
+    if (s_hasPendingCapture) {
+        s_hasPendingCapture = false;
+        if (s_pendingCaptureDim == srcDimId &&
+            ip::lengthSq(s_pendingCaptureFrame.center() - playerPos) <= 24.0f * 24.0f) {
+            if (upsertCapturedVolume(srcDimId, s_pendingCaptureFrame, now, false, sampleSrcCell)) {
+                IP_LOGI("Captured 3D portal volume in dim=%d (cached=%zu)",
+                        srcDimId, s_capturedVolumes.size());
+            }
+            return;
         }
     }
 
@@ -728,9 +653,7 @@ void scanAndRebuildPortalsOnServerTick(void* serverPlayer) {
 
     // 1. Scan nearby source-world blocks for minecraft:portal apertures.
     const int scanRadius = std::clamp(g_module->portalRange, 8, 28);
-    const int scanYRadius = std::min(scanRadius, 12);
-    const int minYWorld = (srcDimId == ip::kDimensionNether) ? 1 : -63;
-    const int maxYWorld = (srcDimId == ip::kDimensionNether) ? 126 : 318;
+    const int scanYRadius = std::min(scanRadius, 10);
 
     std::vector<ip::BlockCoord> portalBlocks;
     portalBlocks.reserve(64);
@@ -811,6 +734,13 @@ void scanAndRebuildPortalsOnServerTick(void* serverPlayer) {
         return;
     }
 
+    if (!s_loggedFirstPortal) {
+        s_loggedFirstPortal = true;
+        [[maybe_unused]] const auto c = detectedFrames.front().center();
+        IP_LOGI("Detected %zu portal(s) in dim=%d near (%.1f, %.1f, %.1f)",
+                detectedFrames.size(), srcDimId, c.x, c.y, c.z);
+    }
+
     // Track the closest portal for exact bidirectional link learning across
     // dimension transitions.
     const ip::PortalFrame& closestSrcFrame = detectedFrames.front();
@@ -819,6 +749,8 @@ void scanAndRebuildPortalsOnServerTick(void* serverPlayer) {
         if ((now - s_pendingDepartureAt) <= std::chrono::seconds(15) &&
             s_pendingDepartureDim == destDimId && closestDistSq <= 10.0f * 10.0f) {
             recordLearnedLink(s_pendingDepartureDim, s_pendingDepartureFrame, srcDimId, closestSrcFrame);
+            IP_LOGI("Learned bidirectional portal link dim %d <-> dim %d",
+                    s_pendingDepartureDim, srcDimId);
             s_hasPendingDeparture = false;
         } else if ((now - s_pendingDepartureAt) > std::chrono::seconds(15)) {
             s_hasPendingDeparture = false;
@@ -831,100 +763,27 @@ void scanAndRebuildPortalsOnServerTick(void* serverPlayer) {
         s_lastNearPortalAt = now;
     }
 
-    // Reusable cell sampler for any live BlockSource*.
-    // Uses pure-C++ auto-lighting (`light = -1.0f` for open/translucent cells,
-    // computed from sky exposure + emissive glow inside the mesher/capture pass)
-    // so we NEVER invoke client-thread `BlockSource::getBrightness` on the
-    // server thread.
-    auto sampleRegionCell = [](void* region, int minY, int maxY,
-                               int wx, int wy, int wz) noexcept -> ip::VoxelCell {
-        if (!region || wy < minY || wy > maxY) {
-            ip::VoxelCell empty{};
-            empty.light = -1.0f;
-            return empty;
-        }
-        const BlockPosI bp{wx, wy, wz};
-        const void* blk = s_getBlock(region, bp);
-        if (!isValidPtr(blk)) {
-            ip::VoxelCell empty{};
-            empty.light = -1.0f;
-            return empty;
-        }
-        const std::string_view name = readBlockFullName(blk);
-        const std::uint8_t emission = readBlockLightEmission(blk);
-        const ip::BlockVisual vis = ip::classifyBlock(name, emission);
-
-        ip::VoxelCell cell{};
-        cell.kind = vis.kind;
-        cell.rgb = vis.rgb;
-        cell.topRgb = vis.topRgb;
-        cell.alpha = vis.alpha;
-
-        if (vis.kind == ip::BlockRenderKind::Emissive) {
-            cell.light = 1.0f;
-        } else if (vis.kind == ip::BlockRenderKind::Air ||
-                   vis.kind == ip::BlockRenderKind::Portal ||
-                   vis.kind == ip::BlockRenderKind::Translucent) {
-            cell.light = -1.0f;
-        } else {
-            cell.light = 0.0f;
-        }
-        return cell;
-    };
-
-    // Capture real 3D surroundings of at most 1 portal per tick in the player's
-    // CURRENT loaded dimension so the opposite side always sees real 3D blocks
-    // even after Bedrock unloads this dimension's chunks on departure.
-    const int srcMinY = (srcDimId == ip::kDimensionNether) ? 0 : -64;
-    const int srcMaxY = (srcDimId == ip::kDimensionNether) ? 127 : 319;
-    auto sampleSrcCell = [&](int wx, int wy, int wz) noexcept -> ip::VoxelCell {
-        return sampleRegionCell(srcRegion, srcMinY, srcMaxY, wx, wy, wz);
-    };
-    bool capturedThisTick = false;
-    for (const auto& srcFrame : detectedFrames) {
-        if (capturedThisTick) break;
-        if (ip::lengthSq(srcFrame.center() - playerPos) <= 20.0f * 20.0f) {
-            capturedThisTick = upsertCapturedVolume(srcDimId, srcFrame, now, false, sampleSrcCell);
-        }
-    }
-
-    // 2. Acquire already-loaded destination Dimension* & BlockSource* via
-    //    read-only Level::getDimension (VTable slot 7).
-    void* srcDimBackLevel = nullptr;
-    readField(srcDimPtr, off::Dimension::mLevel, srcDimBackLevel);
-
-    std::shared_ptr<void> destDimOwner = acquireDestinationDimension(serverLevel, destDimId);
-    void* destRegion = nullptr;
-    if (destDimOwner && isAlignedPtr(destDimOwner.get())) {
-        // Structural verification: Dimension::mLevel (+0xA0) must match the
-        // level back-pointer of srcDimPtr (or serverLevel), and
-        // Dimension::mBlockSource (+0xD0) must have a valid vtable and report
-        // destDimId.
-        void* destBackLevel = nullptr;
-        if (readField(destDimOwner.get(), off::Dimension::mLevel, destBackLevel)) {
-            const std::uintptr_t destLvlAddr = untagAddress(destBackLevel);
-            const bool levelOk =
-                destLvlAddr == untagAddress(serverLevel) ||
-                (isValidPtr(srcDimBackLevel) && destLvlAddr == untagAddress(srcDimBackLevel));
-            if (levelOk) {
-                void* candidateRegion = nullptr;
-                if (readField(destDimOwner.get(), off::Dimension::mBlockSource, candidateRegion) &&
-                    isAlignedPtr(candidateRegion) &&
-                    readVtableSlot(candidateRegion, off::VTable::BlockSource_getDimensionId)) {
-                    auto* candidateBs =
-                        reinterpret_cast<bedrocktools::sdk::BlockSource*>(candidateRegion);
-                    if (candidateBs->dimensionId() == destDimId) {
-                        destRegion = candidateRegion;
-                    }
-                }
+    // Schedule next-tick 3D capture of the nearest portal's loaded surroundings
+    // if no fresh capture exists yet.
+    if (closestDistSq <= 20.0f * 20.0f) {
+        bool needsCapture = true;
+        for (const auto& entry : s_capturedVolumes) {
+            if (entry.volume.dimension == srcDimId &&
+                framesMatchNearby(entry.volume.frame, closestSrcFrame, 9.0f) &&
+                (now - entry.capturedAt) < kVolumeCaptureInterval) {
+                needsCapture = false;
+                break;
             }
         }
+        if (needsCapture) {
+            s_hasPendingCapture = true;
+            s_pendingCaptureDim = srcDimId;
+            s_pendingCaptureFrame = closestSrcFrame;
+        }
     }
 
-    // 3. Read known destination portals from ServerLevel::mPortalForcer.
-    const auto destRecords = readPortalForcerRecords(serverLevel, srcDimBackLevel, destDimId);
-
-    // 4. Mesh each detected portal's destination world for BOTH viewing sides.
+    // 2. Mesh each detected portal's destination view from captured 3D terrain
+    //    volumes (with smooth 16-band perspective-parallax vista behind it).
     auto nextSnap = std::make_shared<RenderWorldSnapshot>();
     nextSnap->playerDimension = srcDimId;
     nextSnap->updated = now;
@@ -932,19 +791,13 @@ void scanAndRebuildPortalsOnServerTick(void* serverPlayer) {
 
     ip::MeshSettings meshCfg{};
     meshCfg.renderDepth = depthSetting;
-    meshCfg.halfWidth = std::clamp(depthSetting / 2 + 2, 6, 12);
-    meshCfg.halfHeight = std::clamp(depthSetting / 2, 5, 10);
+    meshCfg.halfWidth = std::clamp(depthSetting / 2 + 2, 6, 10);
+    meshCfg.halfHeight = std::clamp(depthSetting / 2, 5, 8);
     meshCfg.fogBlending = g_module->fogBlending;
     meshCfg.ambientOcclusion = g_module->ambientOcclusion;
-    meshCfg.maxQuads = (detectedFrames.size() <= 1) ? 2200u : 1200u;
+    meshCfg.maxQuads = (detectedFrames.size() <= 1) ? 1600u : 900u;
 
-    const int destMinY = (destDimId == ip::kDimensionNether) ? 0 : -64;
-    const int destMaxY = (destDimId == ip::kDimensionNether) ? 127 : 319;
     const float defaultDestAirLight = (destDimId == ip::kDimensionNether) ? 0.68f : 0.88f;
-
-    auto sampleDestCell = [&](int wx, int wy, int wz) noexcept -> ip::VoxelCell {
-        return sampleRegionCell(destRegion, destMinY, destMaxY, wx, wy, wz);
-    };
 
     for (const auto& srcFrame : detectedFrames) {
         ip::DestinationLink link{};
@@ -955,25 +808,15 @@ void scanAndRebuildPortalsOnServerTick(void* serverPlayer) {
             link.linkedFromRecord = true;
             link.alignedToWorldBlocks = true;
         } else {
-            link = ip::resolveDestinationLink(srcFrame, srcDimId, destRecords);
-        }
-
-        if (destRegion) {
-            ip::PortalFrame snapped{};
-            if (trySnapDestinationPortalFrame(destRegion, link.destFrame, snapped)) {
-                link.destFrame = snapped;
-                link.alignedToWorldBlocks = true;
-            }
+            link = ip::resolveDestinationLink(srcFrame, srcDimId, {});
         }
 
         // Look up a previously captured real 3D terrain volume on the
-        // destination side (for seamless rendering even when Bedrock unloads
-        // chunks in the inactive dimension).
+        // destination side (exact match first, then vanilla's broad link
+        // search radius: 128 blocks in Overworld, 24 blocks in Nether).
         const ip::CapturedPortalVolume* cachedVol =
             findCapturedVolume(destDimId, link.destFrame, 24.0f);
         if (!cachedVol && !link.linkedFromRecord) {
-            // If PortalForcer had no entry yet, also match within vanilla's
-            // broader 128-block Overworld / 16-block Nether search radius.
             const float broadRadius = (destDimId == ip::kDimensionNether) ? 24.0f : 128.0f;
             cachedVol = findCapturedVolume(destDimId, link.destFrame, broadRadius);
         }
@@ -988,25 +831,7 @@ void scanAndRebuildPortalsOnServerTick(void* serverPlayer) {
         cached.srcDimension = srcDimId;
         cached.destDimension = destDimId;
 
-        bool meshedLive = false;
-        if (destRegion) {
-            auto frontMesh = ip::meshDestinationSide(
-                srcFrame, link.destFrame, destDimId, +1, meshCfg, sampleDestCell);
-            auto backMesh = ip::meshDestinationSide(
-                srcFrame, link.destFrame, destDimId, -1, meshCfg, sampleDestCell);
-            if (frontMesh.nonAirBlocks > 0 || backMesh.nonAirBlocks > 0) {
-                cached.hasRealDestinationBlocks = true;
-                cached.frontQuads = std::move(frontMesh.quads);
-                cached.backQuads = std::move(backMesh.quads);
-                meshedLive = true;
-                // Keep the captured cache fresh whenever live destination chunks are loaded!
-                upsertCapturedVolume(destDimId, link.destFrame, now, false, sampleDestCell);
-            }
-        }
-
-        // Seamless real-voxel fallback when Bedrock unloads the opposite
-        // dimension's chunks after the player leaves.
-        if (!meshedLive && cachedVol && cachedVol->valid()) {
+        if (cachedVol && cachedVol->valid()) {
             auto sampleCachedCell = [&](int wx, int wy, int wz) noexcept -> ip::VoxelCell {
                 return cachedVol->sampleWorld(wx, wy, wz, defaultDestAirLight);
             };
@@ -1318,7 +1143,8 @@ void* levelDtorHook(void* level) {
 }
 
 void cameraPortalDistortionTickHook(void* system, void* registry, void* a2, void* a3) {
-    if (g_module && g_module->enabled && g_module->disablePortalWobble) {
+    if (g_module && g_module->enabled && g_module->disablePortalWobble &&
+        s_localWorldActive.load(std::memory_order_acquire)) {
         return;
     }
     if (s_cameraDistortionOriginal) s_cameraDistortionOriginal(system, registry, a2, a3);
@@ -1420,6 +1246,9 @@ void ImmersivePortalsModule::onInit() {
     // while already inside a world NEVER hot-patches running ARM64 code!
     installCoreHooks();
     installRenderHook();
+    IP_LOGI("onInit complete (tess=%d mesh=%d getBlock=%d matGrp=%d)",
+            s_tessBegin != nullptr, s_renderMesh != nullptr,
+            s_getBlock != nullptr, s_renderMaterialGroup != 0);
 }
 
 void ImmersivePortalsModule::installCoreHooks() {
@@ -1478,9 +1307,11 @@ void ImmersivePortalsModule::onEnable() {
     installCoreHooks();
     installRenderHook();
     s_forceRescan.store(true, std::memory_order_release);
+    IP_LOGI("onEnable (localWorld=%d)", s_localWorldActive.load(std::memory_order_acquire) ? 1 : 0);
 }
 
 void ImmersivePortalsModule::onDisable() {
+    IP_LOGI("onDisable");
     clearRenderState();
 }
 

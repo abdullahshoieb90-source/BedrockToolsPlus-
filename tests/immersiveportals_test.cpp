@@ -97,12 +97,15 @@ float fakeGetBrightness(void* region, const BlockPosI&) {
 std::shared_ptr<void> g_fakeNetherDimShared;
 void* g_fakeLevelVtable[16]{};
 
+int g_getDimCalls = 0;
+
 std::weak_ptr<void> fakeLevelGetOrCreateDimTrap(void*, int) {
     ++g_getOrCreateDimCalls;
     return {};
 }
 
 std::weak_ptr<void> fakeLevelGetDim(void*, int dimId) {
+    ++g_getDimCalls;
     if (dimId == ip::kDimensionNether) return g_fakeNetherDimShared;
     return {};
 }
@@ -488,11 +491,15 @@ static void testEndToEndProductionModule() {
     g_matGroupVtable[off::VTable::RenderMaterialGroup_getMaterial] =
         reinterpret_cast<void*>(&fakeGetMaterial);
 
-    // Populate Overworld with a 2x3 lit portal at x=[16..17], y=[64..66], z=8.
+    // Populate Overworld with a 2x3 lit portal at x=[16..17], y=[64..66], z=8
+    // plus real Overworld grass floor so deferred volume capture captures real blocks.
     std::map<Key3, const FakeBlockObj*> owBlocks;
     for (int x = 16; x <= 17; ++x)
         for (int y = 64; y <= 66; ++y)
             owBlocks[{x, y, 8}] = &g_blkPortal;
+    for (int x = 10; x <= 24; ++x)
+        for (int z = 2; z <= 14; ++z)
+            owBlocks[{x, 63, z}] = &g_blkGrass;
 
     // Populate Nether with a linked portal at x=[2..3], y=[64..66], z=1 + netherrack floor + lava + wall.
     std::map<Key3, const FakeBlockObj*> netherBlocks;
@@ -573,6 +580,7 @@ static void testEndToEndProductionModule() {
     // Initialize module while disabled.
     g_brightnessCalls = 0;
     g_getOrCreateDimCalls = 0;
+    g_getDimCalls = 0;
     ImmersivePortalsModule mod;
     mod.onInit();
     // Regression test: BOTH core hooks AND RenderLevel MUST be installed during
@@ -591,8 +599,8 @@ static void testEndToEndProductionModule() {
     s_portalTransitionOriginal = &origPortalTransition;
     s_renderMaterialGroup = reinterpret_cast<std::uintptr_t>(&g_fakeMatGroup);
 
-    // Regression test: while disabled, CameraPortalDistortionTick MUST preserve
-    // all argument registers (especially x1 = EntityRegistry&) when forwarding!
+    // Regression test: while disabled OR before a world is active,
+    // CameraPortalDistortionTick MUST forward all 4 argument registers cleanly!
     {
         int tok0 = 1, tok1 = 2, tok2 = 3, tok3 = 4;
         g_origDistortionCalls = 0;
@@ -602,45 +610,25 @@ static void testEndToEndProductionModule() {
         assert(g_lastDistortionArgs[1] == &tok1);
         assert(g_lastDistortionArgs[2] == &tok2);
         assert(g_lastDistortionArgs[3] == &tok3);
-    }
 
-    // Regression test: enabling in-world BEFORE Nether dimension exists MUST NOT
-    // call Level::getOrCreateDimension (SL[6]) or BlockSource::getBrightness!
-    {
-        auto savedNether = g_fakeNetherDimShared;
-        g_fakeNetherDimShared.reset();
+        // Even if enabled before world entry (s_localWorldActive == false),
+        // one-time ECS init still runs cleanly without getting skipped.
         mod.setMasterEnabled(true);
         assert(mod.enabled);
-        serverPlayerNormalTickHook(serverPlayerBuf);
-        assert(g_getOrCreateDimCalls == 0);
-        assert(g_brightnessCalls == 0);
-        {
-            std::lock_guard<std::mutex> lock(s_snapshotMutex);
-            assert(s_snapshot != nullptr);
-            assert(s_snapshot->portals.size() == 1);
-            assert(!s_snapshot->portals[0].hasRealDestinationBlocks);
-        }
-        g_fakeNetherDimShared = savedNether;
-        s_forceRescan.store(true, std::memory_order_release);
+        g_origDistortionCalls = 0;
+        cameraPortalDistortionTickHook(&tok0, &tok1, &tok2, &tok3);
+        assert(g_origDistortionCalls == 1);
     }
 
-    // Regression test: corrupt PortalForcer dimCount / unaligned head must be
-    // rejected cleanly without dereferencing invalid pointers.
+    // 1. Overworld Tick 1: scans portal, NEVER invokes Level::getDimension
+    //    (SL[7]), Level::getOrCreateDimension (SL[6]), PortalForcer, or
+    //    BlockSource::getBrightness (even if Actor::mLevel is null!).
     {
-        std::size_t badCount = 9999;
-        std::memcpy(portalForcerBuf + off::PortalForcer::mDimCount, &badCount, sizeof(badCount));
-        assert(readPortalForcerRecords(levelPtr, levelPtr, ip::kDimensionNether).empty());
-        std::memcpy(portalForcerBuf + off::PortalForcer::mDimCount, &dimCount, sizeof(dimCount));
-
-        void* unaligned = reinterpret_cast<void*>(reinterpret_cast<std::uintptr_t>(dimNode) + 1);
-        std::memcpy(portalForcerBuf + off::PortalForcer::mDimListHead, &unaligned, sizeof(unaligned));
-        assert(readPortalForcerRecords(levelPtr, levelPtr, ip::kDimensionNether).empty());
-        std::memcpy(portalForcerBuf + off::PortalForcer::mDimListHead, &dimHead, sizeof(dimHead));
+        void* nullLevel = nullptr;
+        std::memcpy(serverPlayerBuf + off::Actor::mLevel, &nullLevel, sizeof(nullLevel));
     }
-
-    // 1. Tick ServerPlayer -> scans portal, reads PortalForcer, acquires Nether
-    //    Dimension via read-only vtable slot [7], and meshes real Nether terrain!
     serverPlayerNormalTickHook(serverPlayerBuf);
+    assert(g_getDimCalls == 0);
     assert(g_getOrCreateDimCalls == 0);
     assert(g_brightnessCalls == 0);
     assert(s_localWorldActive.load());
@@ -649,9 +637,19 @@ static void testEndToEndProductionModule() {
         std::lock_guard<std::mutex> lock(s_snapshotMutex);
         assert(s_snapshot != nullptr);
         assert(s_snapshot->portals.size() == 1);
-        assert(s_snapshot->portals[0].hasRealDestinationBlocks);
-        assert(!s_snapshot->portals[0].frontQuads.empty());
-        assert(!s_snapshot->portals[0].backQuads.empty());
+        assert(!s_snapshot->portals[0].hasRealDestinationBlocks); // Not visited Nether yet -> smooth 16-band vista
+    }
+
+    // Overworld Tick 2: deferred capture runs on its own tick and caches the
+    // real 3D Overworld terrain around the portal!
+    serverPlayerNormalTickHook(serverPlayerBuf);
+    assert(g_getDimCalls == 0);
+    assert(g_getOrCreateDimCalls == 0);
+    {
+        std::lock_guard<std::mutex> lock(s_cacheMutex);
+        assert(s_capturedVolumes.size() == 1);
+        assert(s_capturedVolumes[0].volume.dimension == ip::kDimensionOverworld);
+        assert(s_capturedVolumes[0].volume.valid());
     }
 
     // 2. Render frame through RenderLevel hook -> verify vertices emitted on
@@ -691,7 +689,7 @@ static void testEndToEndProductionModule() {
         assert(v.y >= 63.99f && v.y <= 67.01f);
     }
 
-    // 3. Purple wobble suppression hook: blocked when enabled, forwards all args when toggled off.
+    // 3. Purple wobble suppression hook: blocked when enabled in-world, forwards all args when toggled off.
     {
         int tok0 = 10, tok1 = 20, tok2 = 30, tok3 = 40;
         g_origDistortionCalls = 0;
@@ -721,9 +719,11 @@ static void testEndToEndProductionModule() {
     // 4 boosted ticks reach 78, ticks 5 & 6 run 1 vanilla call each -> total 80 calls!
     assert(g_origPortalTransitionCalls == 80);
 
-    // After arriving in the Nether (detected cleanly on ServerPlayerNormalTick),
-    // the 3-second cooldown suppresses boost so arriving inside the destination
-    // portal never bounces the player straight back.
+    // After arriving in the Nether (detected cleanly on ServerPlayerNormalTick):
+    // - 3-second cooldown suppresses boost so arriving inside destination portal
+    //   never bounces the player straight back;
+    // - bidirectional link is learned automatically AND real captured Overworld
+    //   blocks render immediately in the Nether portal!
     void* netherDimPtr = netherDimStorage->data();
     bedrocktools::sdk::Vec3 inNetherPortalPos{2.5f, 64.5f, 1.5f};
     std::memcpy(serverPlayerBuf + off::Actor::mDimension, &netherDimPtr, sizeof(netherDimPtr));
@@ -731,22 +731,6 @@ static void testEndToEndProductionModule() {
                 &inNetherPortalPos, sizeof(inNetherPortalPos));
     serverPlayerNormalTickHook(serverPlayerBuf);
     assert(s_playerInsidePortal.load());
-    g_origPortalTransitionCalls = 0;
-    dimensionTransitionTickPortalHook(nullptr, nullptr);
-    assert(g_origPortalTransitionCalls == 1); // Vanilla only during cooldown!
-
-    // Restore player back to Overworld while Nether Dimension is corrupted/unloaded:
-    // (a) with captured Nether volume still cached, portal STILL renders real 3D
-    //     Nether blocks seamlessly without touching corrupt destRegion;
-    // (b) after clearing captured volumes, corrupt Dimension* is rejected cleanly
-    //     with empty voxel quads (graceful atmospheric backdrop only).
-    void* wrongLevelPtr = portalForcerBuf;
-    std::memcpy(netherDimStorage->data() + off::Dimension::mLevel,
-                &wrongLevelPtr, sizeof(wrongLevelPtr));
-    std::memcpy(serverPlayerBuf + off::Actor::mDimension, &owDimPtr, sizeof(owDimPtr));
-    std::memcpy(stateVecBuf + off::StateVectorComponent::mPosition, &playerPos, sizeof(playerPos));
-    s_lastServerScan = Clock::time_point{};
-    serverPlayerNormalTickHook(serverPlayerBuf);
     {
         std::lock_guard<std::mutex> lock(s_snapshotMutex);
         assert(s_snapshot != nullptr);
@@ -754,19 +738,55 @@ static void testEndToEndProductionModule() {
         assert(s_snapshot->portals[0].hasRealDestinationBlocks);
         assert(!s_snapshot->portals[0].frontQuads.empty());
     }
+    g_origPortalTransitionCalls = 0;
+    dimensionTransitionTickPortalHook(nullptr, nullptr);
+    assert(g_origPortalTransitionCalls == 1); // Vanilla only during cooldown!
 
+    // Next Nether tick captures real 3D Nether surroundings!
+    serverPlayerNormalTickHook(serverPlayerBuf);
     {
         std::lock_guard<std::mutex> lock(s_cacheMutex);
-        s_capturedVolumes.clear();
+        assert(s_capturedVolumes.size() == 2);
     }
-    s_lastServerScan = Clock::time_point{};
+
+    // Return to Overworld -> immediately sees real 3D captured Nether blocks!
+    // And verify disable/re-enable preserves captured terrain + learned links!
+    std::memcpy(serverPlayerBuf + off::Actor::mDimension, &owDimPtr, sizeof(owDimPtr));
+    std::memcpy(stateVecBuf + off::StateVectorComponent::mPosition, &playerPos, sizeof(playerPos));
     serverPlayerNormalTickHook(serverPlayerBuf);
     {
         std::lock_guard<std::mutex> lock(s_snapshotMutex);
         assert(s_snapshot != nullptr);
         assert(s_snapshot->portals.size() == 1);
-        assert(!s_snapshot->portals[0].hasRealDestinationBlocks);
-        assert(s_snapshot->portals[0].frontQuads.empty());
+        assert(s_snapshot->portals[0].hasRealDestinationBlocks);
+        assert(!s_snapshot->portals[0].frontQuads.empty());
+        assert(!s_snapshot->portals[0].backQuads.empty());
+    }
+
+    // Render again with real 3D destination quads -> verify all vertices still
+    // project strictly onto the portal window plane!
+    g_emittedVerts.clear();
+    renderLevelHook(fakeLevelRenderer, fakeScreenCtx, nullptr);
+    assert(!g_emittedVerts.empty());
+    for (const auto& v : g_emittedVerts) {
+        assert(approxEq(v.z, expectedPlaneZ, 1e-3f));
+        assert(v.x >= 15.99f && v.x <= 18.01f);
+        assert(v.y >= 63.99f && v.y <= 67.01f);
+    }
+
+    // Disable & re-enable in-world: captured terrain & learned links survive!
+    mod.setMasterEnabled(false);
+    {
+        std::lock_guard<std::mutex> lock(s_snapshotMutex);
+        assert(s_snapshot == nullptr);
+    }
+    mod.setMasterEnabled(true);
+    serverPlayerNormalTickHook(serverPlayerBuf);
+    {
+        std::lock_guard<std::mutex> lock(s_snapshotMutex);
+        assert(s_snapshot != nullptr);
+        assert(s_snapshot->portals.size() == 1);
+        assert(s_snapshot->portals[0].hasRealDestinationBlocks);
     }
 
     // 4b. Regression test for odd-coordinate Overworld flat-world portal (Y=-60)
@@ -808,8 +828,8 @@ static void testEndToEndProductionModule() {
         std::memcpy(netherDim2->data() + off::Dimension::mBlockSource, &netherReg2Ptr, sizeof(netherReg2Ptr));
         g_fakeNetherDimShared = netherDim2;
 
-        // Tick in Overworld at (44, -60, 2): checkerboard scan MUST find the
-        // odd-Z portal and capture real grass blocks around it!
+        // Tick 1 in Overworld at (44, -60, 2): checkerboard scan MUST find the
+        // odd-Z portal; Tick 2 executes deferred capture of real grass blocks!
         void* flatOwDimPtr = flatOwDimBuf;
         bedrocktools::sdk::Vec3 flatPos{44.0f, -60.0f, 2.0f};
         std::memcpy(serverPlayerBuf + off::Actor::mDimension, &flatOwDimPtr, sizeof(flatOwDimPtr));
@@ -822,9 +842,10 @@ static void testEndToEndProductionModule() {
             assert(s_snapshot->portals[0].srcFrame.planeCoord == 1);
             assert(s_snapshot->portals[0].srcFrame.minY == -60);
         }
+        serverPlayerNormalTickHook(serverPlayerBuf); // Deferred capture tick
 
         // Now simulate player crossing to Nether AND Bedrock unloading ALL
-        // Overworld chunks (flatOwBlocks cleared so destRegion is 100% air!).
+        // Overworld chunks (flatOwBlocks cleared completely!).
         flatOwBlocks.clear();
         void* netherDim2Ptr = netherDim2->data();
         bedrocktools::sdk::Vec3 netherArrivalPos{0.5f, 34.0f, -8.5f};
@@ -861,6 +882,7 @@ static void testEndToEndProductionModule() {
         std::lock_guard<std::mutex> lock(s_snapshotMutex);
         assert(s_snapshot == nullptr);
     }
+    assert(g_getDimCalls == 0);
     assert(g_getOrCreateDimCalls == 0);
     assert(g_brightnessCalls == 0);
 
