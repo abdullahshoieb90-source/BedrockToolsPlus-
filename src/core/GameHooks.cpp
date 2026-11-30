@@ -148,7 +148,7 @@ void tickDetour(void* actor) {
     bus().publish(event);
 }
 
-#ifndef BEDROCKTOOLS_TRAJECTORY_ONLY
+#if !defined(BEDROCKTOOLS_TRAJECTORY_ONLY) && !defined(BEDROCKTOOLS_ITEMHIGHLIGHTER_ONLY)
 bool gameModeStartDestroyBlockDetour(void* gameMode, const void* position, std::uint8_t face, bool* destroyed) {
     GameModeActionScope scope{GameModeType::GameMode, gameMode};
     const bool result = gameModeStartDestroyBlockOriginal ? gameModeStartDestroyBlockOriginal(gameMode, position, face, destroyed) : false;
