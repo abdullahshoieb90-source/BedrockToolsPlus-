@@ -21,6 +21,7 @@
 #include "hud/inventoryhud.hpp"
 #include "hud/armorhud.hpp"
 #include "hud/paperdoll.hpp"
+#include "hud/betterf3.hpp"
 #endif
 
 
@@ -101,5 +102,8 @@ void registerAllModules() {
 #endif
 #ifndef BEDROCKTOOLS_TRAJECTORY_ONLY
     registry.emplace<ItemHighlighterModule>();
+#endif
+#if !defined(BEDROCKTOOLS_TRAJECTORY_ONLY) && !defined(BEDROCKTOOLS_ITEMHIGHLIGHTER_ONLY)
+    registry.emplace<BetterF3Module>();
 #endif
 }

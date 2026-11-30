@@ -270,6 +270,14 @@ void registerModulesWithLauncher() {
                     // command buttons.
                     minVal = 0.5f;
                     maxVal = 2.0f;
+                } else if (kLower == "fontscale") {
+                    // BetterF3 text scale multiplier.
+                    minVal = 0.5f;
+                    maxVal = 2.5f;
+                } else if (kLower == "animationspeed") {
+                    // BetterF3 slide-in/slide-out speed multiplier.
+                    minVal = 0.2f;
+                    maxVal = 3.0f;
                 } else if (kLower.find("scale") != std::string::npos) {
                     minVal = 0.1f;
                     maxVal = 5.0f;

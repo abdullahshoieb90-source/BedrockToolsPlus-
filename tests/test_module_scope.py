@@ -21,6 +21,7 @@ class ModuleScopeTest(unittest.TestCase):
             "InventoryHudModule", "ArmorModule", "PaperDollModule",
             "JumpCircleModule", "DamageCircleModule", "HitRangeModule",
             "ProjectileTrajectoryModule", "AutoBowModule", "ItemHighlighterModule",
+            "BetterF3Module",
         ])
 
     def test_only_plus_module_implementations_are_built(self):
@@ -34,7 +35,7 @@ class ModuleScopeTest(unittest.TestCase):
             "misc/commandhotkey.cpp", "misc/autobow.cpp", "hud/effectdisplay.cpp",
             "hud/crosshair.cpp", "hud/huditems.cpp",
             "hud/inventoryhud.cpp", "hud/armorhud.cpp", "hud/paperdoll.cpp",
-            "visual/hitbox.cpp",
+            "hud/betterf3.cpp", "visual/hitbox.cpp",
             "visual/blockoutline.cpp", "visual/wings.cpp", "visual/jumpcircle.cpp",
             "visual/damagecircle.cpp", "visual/hitrange.cpp", "visual/trajectory.cpp",
             "visual/itemhighlighter.cpp",

@@ -83,7 +83,8 @@ InteractFn gameModeInteractOriginal = nullptr;
 InteractFn survivalModeInteractOriginal = nullptr;
 AttackFn gameModeAttackOriginal = nullptr;
 EglSwapBuffersFn swapBuffersOriginal = nullptr;
-std::string gameVersion;
+std::mutex gameVersionMutex;
+std::string cachedGameVersion;
 thread_local std::uint32_t gameModeActionDepth = 0;
 
 class GameModeActionScope {
@@ -134,7 +135,10 @@ AttackKind attackKindFor(void* gameMode) {
 
 std::string versionDetour(void* self) {
     std::string version = versionOriginal ? versionOriginal(self) : std::string{};
-    if (gameVersion.empty()) gameVersion = version;
+    if (!version.empty()) {
+        std::lock_guard lock(gameVersionMutex);
+        if (cachedGameVersion.empty()) cachedGameVersion = version;
+    }
     return std::string("\xC2\xA7" "b") + std::string(bedrocktools::Name) + " v" + std::string(bedrocktools::Version) + " " + "\xC2\xA7" "fby " + "\xC2\xA7" "e" + std::string(bedrocktools::Author) + " " + "\xC2\xA7" "f- " + "\xC2\xA7" "r" + version;
 }
 #endif
@@ -371,6 +375,15 @@ void uninstall() {
 
 void* clientInstance() {
     return currentClientInstance.load(std::memory_order_acquire);
+}
+
+std::string gameVersion() {
+#if !defined(BEDROCKTOOLS_TRAJECTORY_ONLY) && !defined(BEDROCKTOOLS_ITEMHIGHLIGHTER_ONLY)
+    std::lock_guard lock(gameVersionMutex);
+    return cachedGameVersion;
+#else
+    return {};
+#endif
 }
 
 }

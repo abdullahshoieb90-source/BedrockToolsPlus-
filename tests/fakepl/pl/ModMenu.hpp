@@ -54,9 +54,23 @@ struct DrawCommand {
     std::string imageId;
 };
 
+struct HudSurfaceSize {
+    float width{};
+    float height{};
+};
+
+inline HudSurfaceSize g_fakeHudSurfaceSize{1920.0f, 1080.0f};
+inline HudSurfaceSize getHudSurfaceSize() { return g_fakeHudSurfaceSize; }
+
+inline std::vector<DrawCommand> g_fakeSubmittedCommands;
+inline std::string g_fakeSubmittedModuleId;
+
 // Mirrors the real header (span-based) so the ModuleRegistry.hpp wrapper —
 // which is an exact-match overload for std::vector — stays unambiguous.
-inline void submitDrawCommands(std::string_view, std::span<const DrawCommand>) {}
+inline void submitDrawCommands(std::string_view moduleId, std::span<const DrawCommand> cmds) {
+    g_fakeSubmittedModuleId = std::string(moduleId);
+    g_fakeSubmittedCommands.assign(cmds.begin(), cmds.end());
+}
 
 struct HudEditorElement {
     std::string elementId;
