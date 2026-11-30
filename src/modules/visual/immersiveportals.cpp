@@ -28,6 +28,13 @@
 
 #ifdef __ANDROID__
 #include <android/log.h>
+#include <cstdio>
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <sys/stat.h>
+#include <ucontext.h>
+#include <unistd.h>
 #define IP_LOGI(...) __android_log_print(ANDROID_LOG_INFO, "ImmersivePortals", __VA_ARGS__)
 #else
 #define IP_LOGI(...) ((void)0)
@@ -39,6 +46,264 @@ namespace ip = immersiveportals;
 namespace off = bedrocktools::sdk::offsets;
 using bedrocktools::memory::SignatureId;
 using Clock = std::chrono::steady_clock;
+
+#ifdef __ANDROID__
+#ifdef BEDROCKTOOLS_IMMERSIVEPORTALS_ONLY
+constexpr const char* kTraceDir = "/sdcard/games/ImmersivePortals";
+constexpr const char* kTracePathPrimary = "/sdcard/games/ImmersivePortals/debug.txt";
+#else
+constexpr const char* kTraceDir = "/sdcard/games/BedrockToolsPlus";
+constexpr const char* kTracePathPrimary = "/sdcard/games/BedrockToolsPlus/immersiveportals_debug.txt";
+#endif
+constexpr const char* kTracePathFallback = "/sdcard/Download/immersiveportals_debug.txt";
+
+char s_tracePath[128]{};
+std::atomic<const char*> s_hookStep{"boot"};
+std::atomic<const char*> s_serverStep{"idle"};
+std::atomic<const char*> s_renderStep{"idle"};
+std::atomic<std::uintptr_t> s_selfBase{0};
+std::atomic<std::uintptr_t> s_mcBase{0};
+std::atomic<int> s_crashLogCount{0};
+std::atomic<std::uint64_t> s_lastCrashKey{0};
+struct sigaction s_prevSigSegv{};
+struct sigaction s_prevSigBus{};
+struct sigaction s_prevSigAbrt{};
+struct sigaction s_prevSigIll{};
+
+std::atomic<bool> s_traceTickOnce{false};
+std::atomic<bool> s_tracePortalOnce{false};
+std::atomic<bool> s_traceCaptureOnce{false};
+std::atomic<bool> s_traceRenderOnce{false};
+std::atomic<bool> s_traceWobbleOnce{false};
+
+void rawAppendStr(char* dst, std::size_t& pos, std::size_t cap, const char* s) noexcept {
+    if (!s) return;
+    while (*s && pos + 1 < cap) dst[pos++] = *s++;
+}
+
+void rawAppendHex(char* dst, std::size_t& pos, std::size_t cap, std::uint64_t v) noexcept {
+    static constexpr char kHex[] = "0123456789abcdef";
+    rawAppendStr(dst, pos, cap, "0x");
+    char tmp[16];
+    int n = 0;
+    do {
+        tmp[n++] = kHex[v & 0xFu];
+        v >>= 4;
+    } while (v != 0 && n < 16);
+    while (n > 0 && pos + 1 < cap) dst[pos++] = tmp[--n];
+}
+
+void rawAppendDec(char* dst, std::size_t& pos, std::size_t cap, std::int64_t v) noexcept {
+    if (v < 0) {
+        if (pos + 1 < cap) dst[pos++] = '-';
+        v = -v;
+    }
+    char tmp[24];
+    int n = 0;
+    do {
+        tmp[n++] = static_cast<char>('0' + (v % 10));
+        v /= 10;
+    } while (v != 0 && n < 24);
+    while (n > 0 && pos + 1 < cap) dst[pos++] = tmp[--n];
+}
+
+void traceWriteRaw(const char* data, std::size_t len) noexcept {
+    if (s_tracePath[0] == '\0' || !data || len == 0) return;
+    const int fd = ::open(s_tracePath, O_WRONLY | O_CREAT | O_APPEND, 0666);
+    if (fd >= 0) {
+        (void)::write(fd, data, len);
+        ::close(fd);
+    }
+}
+
+void traceLine(const char* text) noexcept {
+    if (!text) return;
+    IP_LOGI("%s", text);
+    char buf[320];
+    std::size_t pos = 0;
+    rawAppendStr(buf, pos, sizeof(buf), text);
+    if (pos + 1 < sizeof(buf)) buf[pos++] = '\n';
+    traceWriteRaw(buf, pos);
+}
+
+void initTraceFile() noexcept {
+    ::mkdir("/sdcard/games", 0777);
+    ::mkdir(kTraceDir, 0777);
+    int fd = ::open(kTracePathPrimary, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    if (fd >= 0) {
+        std::strncpy(s_tracePath, kTracePathPrimary, sizeof(s_tracePath) - 1);
+        ::close(fd);
+    } else {
+        fd = ::open(kTracePathFallback, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+        if (fd >= 0) {
+            std::strncpy(s_tracePath, kTracePathFallback, sizeof(s_tracePath) - 1);
+            ::close(fd);
+        }
+    }
+}
+
+void crashSignalHandler(int sig, siginfo_t* info, void* uctx) {
+    std::uint64_t pc = 0;
+#if defined(__aarch64__)
+    if (uctx) {
+        pc = reinterpret_cast<const ucontext_t*>(uctx)->uc_mcontext.pc;
+    }
+#endif
+    const std::uint64_t faultAddr = info ? reinterpret_cast<std::uintptr_t>(info->si_addr) : 0ULL;
+    const std::uint64_t key =
+        (pc ^ (faultAddr * 0x9e3779b97f4a7c15ULL) ^ static_cast<std::uint64_t>(sig)) | 1ULL;
+
+    // If the exact same signal re-fires at the same PC/addr, restore SIG_DFL
+    // immediately so the process terminates cleanly instead of looping.
+    if (s_lastCrashKey.exchange(key, std::memory_order_acq_rel) == key) {
+        signal(sig, SIG_DFL);
+        if (sig == SIGABRT) raise(sig);
+        return;
+    }
+
+    if (s_crashLogCount.fetch_add(1, std::memory_order_acq_rel) < 6) {
+        char buf[1280];
+        std::size_t pos = 0;
+        const std::uintptr_t selfBase = s_selfBase.load(std::memory_order_acquire);
+        const std::uintptr_t mcBase = s_mcBase.load(std::memory_order_acquire);
+
+        rawAppendStr(buf, pos, sizeof(buf), "\n=== CRASH ===\nsig=");
+        rawAppendDec(buf, pos, sizeof(buf), sig);
+        rawAppendStr(buf, pos, sizeof(buf), " code=");
+        rawAppendDec(buf, pos, sizeof(buf), info ? info->si_code : 0);
+        rawAppendStr(buf, pos, sizeof(buf), " addr=");
+        rawAppendHex(buf, pos, sizeof(buf), faultAddr);
+        rawAppendStr(buf, pos, sizeof(buf), "\nhookStep=");
+        rawAppendStr(buf, pos, sizeof(buf), s_hookStep.load(std::memory_order_acquire));
+        rawAppendStr(buf, pos, sizeof(buf), " serverStep=");
+        rawAppendStr(buf, pos, sizeof(buf), s_serverStep.load(std::memory_order_acquire));
+        rawAppendStr(buf, pos, sizeof(buf), " renderStep=");
+        rawAppendStr(buf, pos, sizeof(buf), s_renderStep.load(std::memory_order_acquire));
+        rawAppendStr(buf, pos, sizeof(buf), "\nselfBase=");
+        rawAppendHex(buf, pos, sizeof(buf), selfBase);
+        rawAppendStr(buf, pos, sizeof(buf), " mcBase=");
+        rawAppendHex(buf, pos, sizeof(buf), mcBase);
+
+#if defined(__aarch64__)
+        if (uctx) {
+            const auto* uc = reinterpret_cast<const ucontext_t*>(uctx);
+            const std::uint64_t lr = uc->uc_mcontext.regs[30];
+            const std::uint64_t fp = uc->uc_mcontext.regs[29];
+            const std::uint64_t sp = uc->uc_mcontext.sp;
+            rawAppendStr(buf, pos, sizeof(buf), "\npc=");
+            rawAppendHex(buf, pos, sizeof(buf), pc);
+            if (selfBase && pc >= selfBase && (pc - selfBase) < 0x1000000ULL) {
+                rawAppendStr(buf, pos, sizeof(buf), " (self+");
+                rawAppendHex(buf, pos, sizeof(buf), pc - selfBase);
+                rawAppendStr(buf, pos, sizeof(buf), ")");
+            } else if (mcBase && pc >= mcBase && (pc - mcBase) < 0x20000000ULL) {
+                rawAppendStr(buf, pos, sizeof(buf), " (mc+");
+                rawAppendHex(buf, pos, sizeof(buf), pc - mcBase);
+                rawAppendStr(buf, pos, sizeof(buf), ")");
+            }
+            rawAppendStr(buf, pos, sizeof(buf), "\nlr=");
+            rawAppendHex(buf, pos, sizeof(buf), lr);
+            if (selfBase && lr >= selfBase && (lr - selfBase) < 0x1000000ULL) {
+                rawAppendStr(buf, pos, sizeof(buf), " (self+");
+                rawAppendHex(buf, pos, sizeof(buf), lr - selfBase);
+                rawAppendStr(buf, pos, sizeof(buf), ")");
+            } else if (mcBase && lr >= mcBase && (lr - mcBase) < 0x20000000ULL) {
+                rawAppendStr(buf, pos, sizeof(buf), " (mc+");
+                rawAppendHex(buf, pos, sizeof(buf), lr - mcBase);
+                rawAppendStr(buf, pos, sizeof(buf), ")");
+            }
+            rawAppendStr(buf, pos, sizeof(buf), "\nsp=");
+            rawAppendHex(buf, pos, sizeof(buf), sp);
+            rawAppendStr(buf, pos, sizeof(buf), " fp=");
+            rawAppendHex(buf, pos, sizeof(buf), fp);
+            rawAppendStr(buf, pos, sizeof(buf), "\nx0=");
+            rawAppendHex(buf, pos, sizeof(buf), uc->uc_mcontext.regs[0]);
+            rawAppendStr(buf, pos, sizeof(buf), " x1=");
+            rawAppendHex(buf, pos, sizeof(buf), uc->uc_mcontext.regs[1]);
+            rawAppendStr(buf, pos, sizeof(buf), " x2=");
+            rawAppendHex(buf, pos, sizeof(buf), uc->uc_mcontext.regs[2]);
+            rawAppendStr(buf, pos, sizeof(buf), " x3=");
+            rawAppendHex(buf, pos, sizeof(buf), uc->uc_mcontext.regs[3]);
+            rawAppendStr(buf, pos, sizeof(buf), "\nx4=");
+            rawAppendHex(buf, pos, sizeof(buf), uc->uc_mcontext.regs[4]);
+            rawAppendStr(buf, pos, sizeof(buf), " x5=");
+            rawAppendHex(buf, pos, sizeof(buf), uc->uc_mcontext.regs[5]);
+            rawAppendStr(buf, pos, sizeof(buf), " x6=");
+            rawAppendHex(buf, pos, sizeof(buf), uc->uc_mcontext.regs[6]);
+            rawAppendStr(buf, pos, sizeof(buf), " x7=");
+            rawAppendHex(buf, pos, sizeof(buf), uc->uc_mcontext.regs[7]);
+        }
+#endif
+        rawAppendStr(buf, pos, sizeof(buf), "\n=== END ===\n");
+        traceWriteRaw(buf, pos);
+    }
+
+    const struct sigaction* prev = nullptr;
+    if (sig == SIGSEGV) prev = &s_prevSigSegv;
+    else if (sig == SIGBUS) prev = &s_prevSigBus;
+    else if (sig == SIGABRT) prev = &s_prevSigAbrt;
+    else if (sig == SIGILL) prev = &s_prevSigIll;
+
+    if (prev) {
+        if ((prev->sa_flags & SA_SIGINFO) && prev->sa_sigaction &&
+            prev->sa_sigaction != &crashSignalHandler) {
+            prev->sa_sigaction(sig, info, uctx);
+            // If prev was Android ART handling a benign Java NPE SIGSEGV,
+            // it redirected uctx->pc and returned here; clear the loop key so
+            // our handler remains armed for any future native crash.
+#if defined(__aarch64__)
+            if (sig == SIGSEGV && uctx &&
+                reinterpret_cast<const ucontext_t*>(uctx)->uc_mcontext.pc != pc) {
+                s_lastCrashKey.store(0, std::memory_order_release);
+            }
+#endif
+            return;
+        }
+        if (!(prev->sa_flags & SA_SIGINFO) &&
+            prev->sa_handler && prev->sa_handler != SIG_DFL && prev->sa_handler != SIG_IGN) {
+            prev->sa_handler(sig);
+            return;
+        }
+    }
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+
+void installOneSignal(int sig, struct sigaction& prevStorage) noexcept {
+    struct sigaction cur{};
+    if (sigaction(sig, nullptr, &cur) == 0 &&
+        (cur.sa_flags & SA_SIGINFO) &&
+        cur.sa_sigaction == &crashSignalHandler) {
+        return;
+    }
+    struct sigaction sa{};
+    sa.sa_sigaction = &crashSignalHandler;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+    sigaction(sig, &sa, &prevStorage);
+}
+
+void ensureCrashHandlerInstalled() noexcept {
+    installOneSignal(SIGSEGV, s_prevSigSegv);
+    installOneSignal(SIGBUS, s_prevSigBus);
+    installOneSignal(SIGABRT, s_prevSigAbrt);
+    installOneSignal(SIGILL, s_prevSigIll);
+}
+
+#define IP_SET_HOOK_STEP(name) s_hookStep.store((name), std::memory_order_release)
+#define IP_SET_SERVER_STEP(name) s_serverStep.store((name), std::memory_order_release)
+#define IP_SET_RENDER_STEP(name) s_renderStep.store((name), std::memory_order_release)
+#define IP_TRACE_FMT(...) do { \
+    char ipBuf_[256]; \
+    std::snprintf(ipBuf_, sizeof(ipBuf_), __VA_ARGS__); \
+    traceLine(ipBuf_); \
+} while (0)
+#else
+#define IP_SET_HOOK_STEP(name) ((void)0)
+#define IP_SET_SERVER_STEP(name) ((void)0)
+#define IP_SET_RENDER_STEP(name) ((void)0)
+#define IP_TRACE_FMT(...) ((void)0)
+#endif
 
 constexpr std::uintptr_t kTbiAddressMask = 0x00FFFFFFFFFFFFFFULL;
 constexpr std::uintptr_t kMinValidPtr = 0x10000ULL;
@@ -505,6 +770,7 @@ void scanAndRebuildPortalsOnServerTick(void* serverPlayer) {
     if (!g_module || !g_module->enabled || !isValidPtr(serverPlayer) || !s_getBlock) {
         return;
     }
+    IP_SET_SERVER_STEP("tick_lock");
     std::lock_guard<std::mutex> cacheLock(s_cacheMutex);
 
     // Read ServerPlayer -> Dimension*, BlockSource*, Position.
@@ -512,6 +778,7 @@ void scanAndRebuildPortalsOnServerTick(void* serverPlayer) {
     // (never calls Level::getDimension/getOrCreateDimension, never queries an
     // inactive opposite Dimension's BlockSource, and never chases raw
     // PortalForcer hash-table pointers).
+    IP_SET_SERVER_STEP("tick_read_dim");
     void* srcDimPtr = nullptr;
     if (!readField(serverPlayer, off::Actor::mDimension, srcDimPtr) || !isAlignedPtr(srcDimPtr)) return;
 
@@ -519,10 +786,12 @@ void scanAndRebuildPortalsOnServerTick(void* serverPlayer) {
     if (!readField(srcDimPtr, off::Dimension::mBlockSource, srcRegion) || !isAlignedPtr(srcRegion)) return;
     if (!readVtableSlot(srcRegion, off::VTable::BlockSource_getDimensionId)) return;
 
+    IP_SET_SERVER_STEP("tick_dim_id");
     auto* srcBlockSource = reinterpret_cast<bedrocktools::sdk::BlockSource*>(srcRegion);
     const int srcDimId = srcBlockSource->dimensionId();
     const int destDimId = ip::oppositeNetherDimension(srcDimId);
 
+    IP_SET_SERVER_STEP("tick_read_pos");
     ip::Vec3f playerPos{};
     if (!readActorPosition(serverPlayer, playerPos)) return;
 
@@ -532,7 +801,15 @@ void scanAndRebuildPortalsOnServerTick(void* serverPlayer) {
         static_cast<int>(std::floor(playerPos.z)),
     };
 
+#ifdef __ANDROID__
+    if (!s_traceTickOnce.exchange(true, std::memory_order_acq_rel)) {
+        IP_TRACE_FMT("S1 tick_enter dim=%d pos=(%d,%d,%d) srcDim=%p srcReg=%p",
+                     srcDimId, playerBlock.x, playerBlock.y, playerBlock.z, srcDimPtr, srcRegion);
+    }
+#endif
+
     // Fast per-tick check: is the player currently standing inside a portal block?
+    IP_SET_SERVER_STEP("tick_inside_check");
     bool insidePortalNow = false;
     if (destDimId >= 0) {
         for (int dy = 0; dy <= 1 && !insidePortalNow; ++dy) {
@@ -552,6 +829,7 @@ void scanAndRebuildPortalsOnServerTick(void* serverPlayer) {
     if (destDimId < 0) {
         std::lock_guard<std::mutex> lock(s_snapshotMutex);
         if (s_snapshot && !s_snapshot->portals.empty()) s_snapshot.reset();
+        IP_SET_SERVER_STEP("tick_idle");
         return;
     }
 
@@ -559,7 +837,7 @@ void scanAndRebuildPortalsOnServerTick(void* serverPlayer) {
     // portal for exact pair linking, and start crossing cooldown.
     const auto now = Clock::now();
     if (s_lastScanDim != -999 && s_lastScanDim != srcDimId) {
-        IP_LOGI("Dimension changed %d -> %d", s_lastScanDim, srcDimId);
+        IP_TRACE_FMT("S_dim_change %d -> %d", s_lastScanDim, srcDimId);
         s_lastDimChangeNs.store(now.time_since_epoch().count(), std::memory_order_release);
         s_portalBoostAccum.store(0, std::memory_order_release);
         s_lastServerScan = Clock::time_point{};
@@ -618,10 +896,26 @@ void scanAndRebuildPortalsOnServerTick(void* serverPlayer) {
         s_hasPendingCapture = false;
         if (s_pendingCaptureDim == srcDimId &&
             ip::lengthSq(s_pendingCaptureFrame.center() - playerPos) <= 24.0f * 24.0f) {
-            if (upsertCapturedVolume(srcDimId, s_pendingCaptureFrame, now, false, sampleSrcCell)) {
-                IP_LOGI("Captured 3D portal volume in dim=%d (cached=%zu)",
-                        srcDimId, s_capturedVolumes.size());
+            IP_SET_SERVER_STEP("tick_capture_start");
+#ifdef __ANDROID__
+            const bool logCap = !s_traceCaptureOnce.exchange(true, std::memory_order_acq_rel);
+            if (logCap) {
+                const auto fc = s_pendingCaptureFrame.center();
+                IP_TRACE_FMT("S5 capture_start dim=%d center=(%.1f,%.1f,%.1f)",
+                             srcDimId, fc.x, fc.y, fc.z);
             }
+#endif
+            const bool ok = upsertCapturedVolume(
+                srcDimId, s_pendingCaptureFrame, now, false, sampleSrcCell);
+            IP_SET_SERVER_STEP("tick_capture_done");
+#ifdef __ANDROID__
+            if (logCap || ok) {
+                IP_TRACE_FMT("S6 capture_done ok=%d cached=%zu", ok ? 1 : 0, s_capturedVolumes.size());
+            }
+#else
+            (void)ok;
+#endif
+            IP_SET_SERVER_STEP("tick_idle");
             return;
         }
     }
@@ -641,6 +935,7 @@ void scanAndRebuildPortalsOnServerTick(void* serverPlayer) {
     if (!forcedRescan && !settingsChanged && !movedSignificantly &&
         s_lastServerScan.time_since_epoch().count() != 0 &&
         (now - s_lastServerScan) < kPortalScanInterval) {
+        IP_SET_SERVER_STEP("tick_idle");
         return;
     }
 
@@ -652,6 +947,7 @@ void scanAndRebuildPortalsOnServerTick(void* serverPlayer) {
     s_lastScanAo = g_module->ambientOcclusion;
 
     // 1. Scan nearby source-world blocks for minecraft:portal apertures.
+    IP_SET_SERVER_STEP("tick_coarse_scan");
     const int scanRadius = std::clamp(g_module->portalRange, 8, 28);
     const int scanYRadius = std::min(scanRadius, 10);
 
@@ -680,15 +976,22 @@ void scanAndRebuildPortalsOnServerTick(void* serverPlayer) {
     }
 
     if (seedHits.empty()) {
+#ifdef __ANDROID__
+        if (!s_tracePortalOnce.exchange(true, std::memory_order_acq_rel)) {
+            IP_TRACE_FMT("S2 scan_done seeds=0 y=[%d..%d] r=%d", yStart, yEnd, scanRadius);
+        }
+#endif
         auto emptySnap = std::make_shared<RenderWorldSnapshot>();
         emptySnap->playerDimension = srcDimId;
         emptySnap->updated = now;
         std::lock_guard<std::mutex> lock(s_snapshotMutex);
         s_snapshot = std::move(emptySnap);
+        IP_SET_SERVER_STEP("tick_idle");
         return;
     }
 
     // Flood-fill each seed hit at exact 1-block resolution in srcRegion.
+    IP_SET_SERVER_STEP("tick_flood_fill");
     std::unordered_set<ip::BlockCoord, ip::BlockCoordHash> visited;
     visited.reserve(128);
     std::queue<ip::BlockCoord> flood;
@@ -723,6 +1026,7 @@ void scanAndRebuildPortalsOnServerTick(void* serverPlayer) {
         }
     }
 
+    IP_SET_SERVER_STEP("tick_detect_frames");
     const std::size_t maxPortalCount = static_cast<std::size_t>(std::clamp(g_module->maxPortals, 1, 6));
     const auto detectedFrames = ip::detectPortalFrames(portalBlocks, playerPos, maxPortalCount);
     if (detectedFrames.empty()) {
@@ -731,26 +1035,27 @@ void scanAndRebuildPortalsOnServerTick(void* serverPlayer) {
         emptySnap->updated = now;
         std::lock_guard<std::mutex> lock(s_snapshotMutex);
         s_snapshot = std::move(emptySnap);
+        IP_SET_SERVER_STEP("tick_idle");
         return;
     }
 
     if (!s_loggedFirstPortal) {
         s_loggedFirstPortal = true;
         [[maybe_unused]] const auto c = detectedFrames.front().center();
-        IP_LOGI("Detected %zu portal(s) in dim=%d near (%.1f, %.1f, %.1f)",
-                detectedFrames.size(), srcDimId, c.x, c.y, c.z);
+        IP_TRACE_FMT("S3 portal_found count=%zu dim=%d center=(%.1f,%.1f,%.1f) blocks=%zu",
+                     detectedFrames.size(), srcDimId, c.x, c.y, c.z, portalBlocks.size());
     }
 
     // Track the closest portal for exact bidirectional link learning across
     // dimension transitions.
+    IP_SET_SERVER_STEP("tick_link_and_mesh");
     const ip::PortalFrame& closestSrcFrame = detectedFrames.front();
     const float closestDistSq = ip::lengthSq(closestSrcFrame.center() - playerPos);
     if (s_hasPendingDeparture) {
         if ((now - s_pendingDepartureAt) <= std::chrono::seconds(15) &&
             s_pendingDepartureDim == destDimId && closestDistSq <= 10.0f * 10.0f) {
             recordLearnedLink(s_pendingDepartureDim, s_pendingDepartureFrame, srcDimId, closestSrcFrame);
-            IP_LOGI("Learned bidirectional portal link dim %d <-> dim %d",
-                    s_pendingDepartureDim, srcDimId);
+            IP_TRACE_FMT("S_learned_link dim %d <-> dim %d", s_pendingDepartureDim, srcDimId);
             s_hasPendingDeparture = false;
         } else if ((now - s_pendingDepartureAt) > std::chrono::seconds(15)) {
             s_hasPendingDeparture = false;
@@ -832,6 +1137,7 @@ void scanAndRebuildPortalsOnServerTick(void* serverPlayer) {
         cached.destDimension = destDimId;
 
         if (cachedVol && cachedVol->valid()) {
+            IP_SET_SERVER_STEP("tick_mesh_cached");
             auto sampleCachedCell = [&](int wx, int wy, int wz) noexcept -> ip::VoxelCell {
                 return cachedVol->sampleWorld(wx, wy, wz, defaultDestAirLight);
             };
@@ -849,8 +1155,12 @@ void scanAndRebuildPortalsOnServerTick(void* serverPlayer) {
         nextSnap->portals.push_back(std::move(cached));
     }
 
-    std::lock_guard<std::mutex> lock(s_snapshotMutex);
-    s_snapshot = std::move(nextSnap);
+    IP_SET_SERVER_STEP("tick_publish_snap");
+    {
+        std::lock_guard<std::mutex> lock(s_snapshotMutex);
+        s_snapshot = std::move(nextSnap);
+    }
+    IP_SET_SERVER_STEP("tick_idle");
 }
 
 // --- Rendering Helpers (Render Thread Only) ---
@@ -907,12 +1217,16 @@ struct QuadBatcher {
 
     void flush() {
         if (pending.empty()) return;
+        IP_SET_RENDER_STEP("render_tess_begin");
         s_tessBegin(tessellator, nullptr, 1, static_cast<int>(pending.size() * 4), 0);
+        IP_SET_RENDER_STEP("render_tess_verts");
         for (const auto& e : pending) {
             emitQuadToTess(tessellator, e.v[0], e.v[1], e.v[2], e.v[3], camera, e.rgb, e.alpha);
         }
         char pad[0x58]{};
+        IP_SET_RENDER_STEP("render_mesh_submit");
         s_renderMesh(screenContext, tessellator, material, pad);
+        IP_SET_RENDER_STEP("render_flush_done");
         pending.clear();
     }
 };
@@ -948,6 +1262,7 @@ void renderSinglePortal(const CachedPortal& portal,
     // 2. Layered 3D perspective-parallax atmospheric dimension vista behind the
     //    blocks (Nether glowing lava horizon + crimson cavern gloom, or
     //    Overworld sunlit sky + horizon haze).
+    IP_SET_RENDER_STEP("render_backdrop");
     const float backdropDepth = static_cast<float>(std::clamp(g_module->renderDepth, 6, 28)) + 3.0f;
     const auto backdropQuads = ip::buildDimensionBackdropQuads(
         portal.srcFrame, portal.destDimension, side, backdropDepth);
@@ -963,6 +1278,7 @@ void renderSinglePortal(const CachedPortal& portal,
 
     // 3. Clip, back-face cull, back-to-front depth sort, and reproject all
     //    real sampled destination blocks onto the portal window plane.
+    IP_SET_RENDER_STEP("render_quads");
     const auto& sideQuads = (side > 0) ? portal.frontQuads : portal.backQuads;
     if (!sideQuads.empty()) {
         std::vector<ProjectedFace> visible;
@@ -1048,41 +1364,65 @@ void renderImmersivePortals(void* levelRenderer, void* screenContext) {
     if (!isValidPtr(levelRenderer) || !isValidPtr(screenContext)) return;
     if (!s_tessBegin || !s_tessColor || !s_tessVertex || !s_renderMesh) return;
 
+    IP_SET_RENDER_STEP("render_snap");
     std::shared_ptr<const RenderWorldSnapshot> snap;
     {
         std::lock_guard<std::mutex> lock(s_snapshotMutex);
         snap = s_snapshot;
     }
-    if (!snap || snap->portals.empty()) return;
+    if (!snap || snap->portals.empty()) {
+        IP_SET_RENDER_STEP("render_idle");
+        return;
+    }
 
     const auto now = Clock::now();
-    if (now - snap->updated > kSnapshotMaxAge) return;
+    if (now - snap->updated > kSnapshotMaxAge) {
+        IP_SET_RENDER_STEP("render_idle");
+        return;
+    }
 
+    IP_SET_RENDER_STEP("render_read_ptrs");
     void* tessellator = nullptr;
     if (!readField(screenContext, off::ScreenContext::mTessellator, tessellator) ||
         !isValidPtr(tessellator)) {
+        IP_SET_RENDER_STEP("render_idle");
         return;
     }
 
     void* playerRenderer = nullptr;
     if (!readField(levelRenderer, off::LevelRenderer::mLevelRendererPlayer, playerRenderer) ||
         !isValidPtr(playerRenderer)) {
+        IP_SET_RENDER_STEP("render_idle");
         return;
     }
 
     bedrocktools::sdk::Vec3 camSdk{};
-    if (!readField(playerRenderer, off::LevelRendererPlayer::mCamPos, camSdk)) return;
-    if (!std::isfinite(camSdk.x) || !std::isfinite(camSdk.y) || !std::isfinite(camSdk.z)) return;
+    if (!readField(playerRenderer, off::LevelRendererPlayer::mCamPos, camSdk)) {
+        IP_SET_RENDER_STEP("render_idle");
+        return;
+    }
+    if (!std::isfinite(camSdk.x) || !std::isfinite(camSdk.y) || !std::isfinite(camSdk.z)) {
+        IP_SET_RENDER_STEP("render_idle");
+        return;
+    }
     const ip::Vec3f camera{camSdk.x, camSdk.y, camSdk.z};
 
+    IP_SET_RENDER_STEP("render_materials");
     ensureMaterials();
     void* material = s_translucentMaterial
         ? static_cast<void*>(&s_translucentMaterial)
         : (s_selectionMaterial ? static_cast<void*>(&s_selectionMaterial) : nullptr);
-    if (!material) return;
+    if (!material) {
+        IP_SET_RENDER_STEP("render_idle");
+        return;
+    }
 
+    IP_SET_RENDER_STEP("render_shader_color");
     bedrocktools::core::ScopedShaderColor shaderColor(screenContext);
-    if (!shaderColor) return;
+    if (!shaderColor) {
+        IP_SET_RENDER_STEP("render_idle");
+        return;
+    }
 
     // Sort portals back-to-front relative to the camera so nested/overlapping
     // portal frames compose cleanly.
@@ -1096,12 +1436,23 @@ void renderImmersivePortals(void* levelRenderer, void* screenContext) {
             ordered.push_back(&p);
         }
     }
-    if (ordered.empty()) return;
+    if (ordered.empty()) {
+        IP_SET_RENDER_STEP("render_idle");
+        return;
+    }
 
     std::sort(ordered.begin(), ordered.end(), [&](const CachedPortal* a, const CachedPortal* b) {
         return ip::lengthSq(a->srcFrame.center() - camera) >
                ip::lengthSq(b->srcFrame.center() - camera);
     });
+
+#ifdef __ANDROID__
+    const bool logRender = !s_traceRenderOnce.exchange(true, std::memory_order_acq_rel);
+    if (logRender) {
+        IP_TRACE_FMT("R1 render_start portals=%zu cam=(%.1f,%.1f,%.1f) tess=%p mat=%p",
+                     ordered.size(), camera.x, camera.y, camera.z, tessellator, material);
+    }
+#endif
 
     const double seconds = std::chrono::duration<double>(now.time_since_epoch()).count();
     QuadBatcher batch{};
@@ -1111,10 +1462,18 @@ void renderImmersivePortals(void* levelRenderer, void* screenContext) {
     batch.camera = camera;
     batch.pending.reserve(kMaxQuadsPerBatch);
 
+    IP_SET_RENDER_STEP("render_single_portal");
     for (const CachedPortal* portal : ordered) {
         renderSinglePortal(*portal, camera, seconds, batch);
     }
+    IP_SET_RENDER_STEP("render_final_flush");
     batch.flush();
+#ifdef __ANDROID__
+    if (logRender) {
+        IP_TRACE_FMT("R2 render_complete");
+    }
+#endif
+    IP_SET_RENDER_STEP("render_idle");
 }
 
 // --- Engine Hooks ---
@@ -1145,6 +1504,12 @@ void* levelDtorHook(void* level) {
 void cameraPortalDistortionTickHook(void* system, void* registry, void* a2, void* a3) {
     if (g_module && g_module->enabled && g_module->disablePortalWobble &&
         s_localWorldActive.load(std::memory_order_acquire)) {
+#ifdef __ANDROID__
+        if (!s_traceWobbleOnce.exchange(true, std::memory_order_acq_rel)) {
+            IP_SET_HOOK_STEP("wobble_suppressed");
+            IP_TRACE_FMT("H_wobble_suppressed");
+        }
+#endif
         return;
     }
     if (s_cameraDistortionOriginal) s_cameraDistortionOriginal(system, registry, a2, a3);
@@ -1167,6 +1532,7 @@ void dimensionTransitionTickPortalHook(void* view, void* execCtx) {
     }
 
     if (s_inTransitionBoost.exchange(true, std::memory_order_acq_rel)) return;
+    IP_SET_HOOK_STEP("portal_boost");
 
     // Advance the 80-tick survival portal timer safely up to 78 ticks across
     // ~4 frames (~0.25s total), letting vanilla execute tick 80 cleanly once.
@@ -1214,6 +1580,20 @@ ImmersivePortalsModule::~ImmersivePortalsModule() {
 
 void ImmersivePortalsModule::onInit() {
     using bedrocktools::memory::resolve;
+    IP_SET_HOOK_STEP("onInit_start");
+#ifdef __ANDROID__
+    initTraceFile();
+    {
+        Dl_info selfInfo{};
+        if (dladdr(reinterpret_cast<const void*>(&scanAndRebuildPortalsOnServerTick), &selfInfo) &&
+            selfInfo.dli_fbase) {
+            s_selfBase.store(reinterpret_cast<std::uintptr_t>(selfInfo.dli_fbase),
+                             std::memory_order_release);
+        }
+    }
+    ensureCrashHandlerInstalled();
+    IP_TRACE_FMT("=== ImmersivePortals diag-v1 onInit start ===");
+#endif
 
     if (const std::uintptr_t fn = resolve(SignatureId::TessellatorBegin)) {
         s_tessBegin = reinterpret_cast<TessellatorBeginFn>(fn);
@@ -1241,47 +1621,99 @@ void ImmersivePortalsModule::onInit() {
         }
     }
 
+#ifdef __ANDROID__
+    {
+        const void* probeMc = s_getBlock
+            ? reinterpret_cast<const void*>(s_getBlock)
+            : reinterpret_cast<const void*>(s_tessBegin);
+        Dl_info mcInfo{};
+        if (probeMc && dladdr(probeMc, &mcInfo) && mcInfo.dli_fbase) {
+            s_mcBase.store(reinterpret_cast<std::uintptr_t>(mcInfo.dli_fbase),
+                           std::memory_order_release);
+        }
+        const std::uintptr_t sb = s_selfBase.load(std::memory_order_acquire);
+        const std::uintptr_t mb = s_mcBase.load(std::memory_order_acquire);
+        auto rva = [](const void* p, std::uintptr_t base) -> unsigned long long {
+            const auto a = reinterpret_cast<std::uintptr_t>(p);
+            return (a && base && a >= base) ? static_cast<unsigned long long>(a - base) : 0ULL;
+        };
+        IP_TRACE_FMT("bases self=0x%llx mc=0x%llx",
+                     static_cast<unsigned long long>(sb), static_cast<unsigned long long>(mb));
+        IP_TRACE_FMT("self_rva scan=0x%llx render=0x%llx single=0x%llx wobble=0x%llx",
+                     rva(reinterpret_cast<const void*>(&scanAndRebuildPortalsOnServerTick), sb),
+                     rva(reinterpret_cast<const void*>(&renderImmersivePortals), sb),
+                     rva(reinterpret_cast<const void*>(&renderSinglePortal), sb),
+                     rva(reinterpret_cast<const void*>(&cameraPortalDistortionTickHook), sb));
+        IP_TRACE_FMT("mc_rva tessB=0x%llx mesh=0x%llx getBlk=0x%llx matGrp=0x%llx",
+                     rva(reinterpret_cast<const void*>(s_tessBegin), mb),
+                     rva(reinterpret_cast<const void*>(s_renderMesh), mb),
+                     rva(reinterpret_cast<const void*>(s_getBlock), mb),
+                     rva(reinterpret_cast<const void*>(s_renderMaterialGroup), mb));
+    }
+#endif
+
     // Install ALL hooks (server tick, lifecycle, ECS, AND RenderLevel) once at
     // init before any world/render threads spawn, so toggling the module ON/OFF
     // while already inside a world NEVER hot-patches running ARM64 code!
+    IP_SET_HOOK_STEP("onInit_hooks");
     installCoreHooks();
     installRenderHook();
-    IP_LOGI("onInit complete (tess=%d mesh=%d getBlock=%d matGrp=%d)",
-            s_tessBegin != nullptr, s_renderMesh != nullptr,
-            s_getBlock != nullptr, s_renderMaterialGroup != 0);
+    IP_SET_HOOK_STEP("onInit_done");
+    IP_TRACE_FMT("onInit done (tess=%d mesh=%d getBlock=%d matGrp=%d coreH=%d renH=%d)",
+                 s_tessBegin != nullptr, s_renderMesh != nullptr,
+                 s_getBlock != nullptr, s_renderMaterialGroup != 0,
+                 s_coreHooksInstalled ? 1 : 0, s_renderHookInstalled ? 1 : 0);
 }
 
 void ImmersivePortalsModule::installCoreHooks() {
     if (s_coreHooksInstalled) return;
     using bedrocktools::memory::resolve;
 
-    if (const std::uintptr_t addr = resolve(SignatureId::ServerPlayerNormalTick)) {
+    const std::uintptr_t tickAddr = resolve(SignatureId::ServerPlayerNormalTick);
+    const std::uintptr_t spDtorAddr = resolve(SignatureId::ServerPlayerDtor);
+    const std::uintptr_t lvlDtorAddr = resolve(SignatureId::LevelDtor);
+    const std::uintptr_t wobbleAddr = resolve(SignatureId::CameraPortalDistortionTick);
+    const std::uintptr_t transAddr = resolve(SignatureId::DimensionTransitionTickPortal);
+
+#ifdef __ANDROID__
+    {
+        const std::uintptr_t mb = s_mcBase.load(std::memory_order_acquire);
+        auto rva = [mb](std::uintptr_t a) -> unsigned long long {
+            return (a && mb && a >= mb) ? static_cast<unsigned long long>(a - mb) : 0ULL;
+        };
+        IP_TRACE_FMT("hooks_core tick=0x%llx spD=0x%llx lvlD=0x%llx wob=0x%llx trn=0x%llx",
+                     rva(tickAddr), rva(spDtorAddr), rva(lvlDtorAddr),
+                     rva(wobbleAddr), rva(transAddr));
+    }
+#endif
+
+    if (tickAddr) {
         bedrocktools::hooks::install(
-            reinterpret_cast<void*>(addr),
+            reinterpret_cast<void*>(tickAddr),
             reinterpret_cast<void*>(&serverPlayerNormalTickHook),
             reinterpret_cast<void**>(&s_serverPlayerNormalTickOriginal));
     }
-    if (const std::uintptr_t addr = resolve(SignatureId::ServerPlayerDtor)) {
+    if (spDtorAddr) {
         bedrocktools::hooks::install(
-            reinterpret_cast<void*>(addr),
+            reinterpret_cast<void*>(spDtorAddr),
             reinterpret_cast<void*>(&serverPlayerDtorHook),
             reinterpret_cast<void**>(&s_serverPlayerDtorOriginal));
     }
-    if (const std::uintptr_t addr = resolve(SignatureId::LevelDtor)) {
+    if (lvlDtorAddr) {
         bedrocktools::hooks::install(
-            reinterpret_cast<void*>(addr),
+            reinterpret_cast<void*>(lvlDtorAddr),
             reinterpret_cast<void*>(&levelDtorHook),
             reinterpret_cast<void**>(&s_levelDtorOriginal));
     }
-    if (const std::uintptr_t addr = resolve(SignatureId::CameraPortalDistortionTick)) {
+    if (wobbleAddr) {
         bedrocktools::hooks::install(
-            reinterpret_cast<void*>(addr),
+            reinterpret_cast<void*>(wobbleAddr),
             reinterpret_cast<void*>(&cameraPortalDistortionTickHook),
             reinterpret_cast<void**>(&s_cameraDistortionOriginal));
     }
-    if (const std::uintptr_t addr = resolve(SignatureId::DimensionTransitionTickPortal)) {
+    if (transAddr) {
         bedrocktools::hooks::install(
-            reinterpret_cast<void*>(addr),
+            reinterpret_cast<void*>(transAddr),
             reinterpret_cast<void*>(&dimensionTransitionTickPortalHook),
             reinterpret_cast<void**>(&s_portalTransitionOriginal));
     }
@@ -1293,7 +1725,16 @@ void ImmersivePortalsModule::installRenderHook() {
     if (s_renderHookInstalled) return;
     using bedrocktools::memory::resolve;
 
-    if (const std::uintptr_t addr = resolve(SignatureId::RenderLevel)) {
+    const std::uintptr_t addr = resolve(SignatureId::RenderLevel);
+#ifdef __ANDROID__
+    {
+        const std::uintptr_t mb = s_mcBase.load(std::memory_order_acquire);
+        const unsigned long long rva = (addr && mb && addr >= mb)
+            ? static_cast<unsigned long long>(addr - mb) : 0ULL;
+        IP_TRACE_FMT("hooks_render renderLvl=0x%llx", rva);
+    }
+#endif
+    if (addr) {
         bedrocktools::hooks::install(
             reinterpret_cast<void*>(addr),
             reinterpret_cast<void*>(&renderLevelHook),
@@ -1304,14 +1745,29 @@ void ImmersivePortalsModule::installRenderHook() {
 }
 
 void ImmersivePortalsModule::onEnable() {
+    IP_SET_HOOK_STEP("onEnable_enter");
+#ifdef __ANDROID__
+    if (s_tracePath[0] == '\0') initTraceFile();
+    ensureCrashHandlerInstalled();
+    s_traceTickOnce.store(false, std::memory_order_release);
+    s_tracePortalOnce.store(false, std::memory_order_release);
+    s_traceCaptureOnce.store(false, std::memory_order_release);
+    s_traceRenderOnce.store(false, std::memory_order_release);
+    s_traceWobbleOnce.store(false, std::memory_order_release);
+#endif
+    IP_TRACE_FMT("H1 onEnable enter localWorld=%d coreH=%d renH=%d",
+                 s_localWorldActive.load(std::memory_order_acquire) ? 1 : 0,
+                 s_coreHooksInstalled ? 1 : 0, s_renderHookInstalled ? 1 : 0);
     installCoreHooks();
     installRenderHook();
     s_forceRescan.store(true, std::memory_order_release);
-    IP_LOGI("onEnable (localWorld=%d)", s_localWorldActive.load(std::memory_order_acquire) ? 1 : 0);
+    IP_SET_HOOK_STEP("onEnable_done");
+    IP_TRACE_FMT("H2 onEnable exit");
 }
 
 void ImmersivePortalsModule::onDisable() {
-    IP_LOGI("onDisable");
+    IP_SET_HOOK_STEP("onDisable");
+    IP_TRACE_FMT("H_onDisable");
     clearRenderState();
 }
 
