@@ -263,7 +263,6 @@ bool shouldResolveSignature(SignatureId id) noexcept {
         case SignatureId::MeshHelpersRenderMeshImmediately2:
         case SignatureId::RenderMaterialGroupCommon:
         case SignatureId::BlockSourceGetBlock:
-        case SignatureId::BlockSourceGetBrightness:
         case SignatureId::CameraPortalDistortionTick:
         case SignatureId::DimensionTransitionTickPortal:
             return true;

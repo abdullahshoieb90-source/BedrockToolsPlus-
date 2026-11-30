@@ -343,6 +343,12 @@ struct PackedVoxelCell {
     }
 };
 
+inline float defaultSkyLight(int dimId, bool skyExposed) noexcept {
+    if (dimId == kDimensionNether) return skyExposed ? 0.72f : 0.62f;
+    if (dimId == kDimensionEnd) return 0.68f;
+    return skyExposed ? 0.94f : 0.56f;
+}
+
 struct CapturedPortalVolume {
     int dimension = kDimensionOverworld;
     PortalFrame frame{};
@@ -405,8 +411,18 @@ struct CapturedPortalVolume {
         vol.sizeX = rx * 2 + 1;
         vol.sizeY = dyDown + dyUp + 1;
         vol.sizeZ = rx * 2 + 1;
-        vol.cells.resize(static_cast<std::size_t>(vol.sizeX) * vol.sizeY * vol.sizeZ);
 
+        const std::size_t total =
+            static_cast<std::size_t>(vol.sizeX) * vol.sizeY * vol.sizeZ;
+        std::vector<VoxelCell> raw(total);
+        auto cellIdx = [&](int dx, int dy, int dz) noexcept -> std::size_t {
+            return (static_cast<std::size_t>(dy) * static_cast<std::size_t>(vol.sizeZ) +
+                    static_cast<std::size_t>(dz)) *
+                       static_cast<std::size_t>(vol.sizeX) +
+                   static_cast<std::size_t>(dx);
+        };
+
+        bool needsAutoLight = false;
         std::size_t idx = 0;
         for (int dy = 0; dy < vol.sizeY; ++dy) {
             const int wy = vol.originY + dy;
@@ -420,9 +436,62 @@ struct CapturedPortalVolume {
                         c.kind == BlockRenderKind::Translucent) {
                         ++vol.nonAirBlocks;
                     }
-                    vol.cells[idx++] = PackedVoxelCell::pack(c);
+                    if (c.light < 0.0f) needsAutoLight = true;
+                    raw[idx++] = c;
                 }
             }
+        }
+
+        // Pure-C++ voxel lighting (sky exposure + nearby emissive glow) when
+        // the sampler leaves `light < 0.0f` — avoids calling engine lighting
+        // APIs on the server thread while keeping outdoor/cave/lava contrast!
+        if (needsAutoLight) {
+            for (int dz = 0; dz < vol.sizeZ; ++dz) {
+                for (int dx = 0; dx < vol.sizeX; ++dx) {
+                    bool skyOpen = true;
+                    for (int dy = vol.sizeY - 1; dy >= 0; --dy) {
+                        VoxelCell& c = raw[cellIdx(dx, dy, dz)];
+                        if (c.kind == BlockRenderKind::Opaque || c.kind == BlockRenderKind::Emissive) {
+                            skyOpen = false;
+                        } else if (c.light < 0.0f) {
+                            c.light = defaultSkyLight(dimId, skyOpen);
+                        }
+                    }
+                }
+            }
+            for (int dy = 0; dy < vol.sizeY; ++dy) {
+                for (int dz = 0; dz < vol.sizeZ; ++dz) {
+                    for (int dx = 0; dx < vol.sizeX; ++dx) {
+                        if (raw[cellIdx(dx, dy, dz)].kind != BlockRenderKind::Emissive) continue;
+                        for (int oy = -2; oy <= 2; ++oy) {
+                            const int ny = dy + oy;
+                            if (ny < 0 || ny >= vol.sizeY) continue;
+                            for (int oz = -2; oz <= 2; ++oz) {
+                                const int nz = dz + oz;
+                                if (nz < 0 || nz >= vol.sizeZ) continue;
+                                for (int ox = -2; ox <= 2; ++ox) {
+                                    const int nx = dx + ox;
+                                    if (nx < 0 || nx >= vol.sizeX) continue;
+                                    const int dist = std::abs(ox) + std::abs(oy) + std::abs(oz);
+                                    if (dist == 0 || dist > 2) continue;
+                                    VoxelCell& nb = raw[cellIdx(nx, ny, nz)];
+                                    if (nb.kind == BlockRenderKind::Air ||
+                                        nb.kind == BlockRenderKind::Portal ||
+                                        nb.kind == BlockRenderKind::Translucent) {
+                                        const float glow = 1.0f - static_cast<float>(dist) * 0.14f;
+                                        if (glow > nb.light) nb.light = glow;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        vol.cells.resize(total);
+        for (std::size_t i = 0; i < total; ++i) {
+            vol.cells[i] = PackedVoxelCell::pack(raw[i]);
         }
         return vol;
     }
@@ -566,6 +635,7 @@ inline MeshedSideResult meshDestinationSide(
     const int portalHalfW = std::max(1, (srcFrame.width() + 1) / 2);
     const int portalH = std::max(2, srcFrame.height());
 
+    bool needsAutoLight = false;
     for (int id = dMin - 1; id <= dMax + 1; ++id) {
         const int maxSpreadU = std::min(halfW + 1, portalHalfW + 2 + (std::max(0, id) * 3) / 4);
         const int minSpreadV = std::max(vMin - 1, -2 - (std::max(0, id) * 2) / 3);
@@ -583,6 +653,8 @@ inline MeshedSideResult meshDestinationSide(
                     cell.kind = BlockRenderKind::Air;
                 }
 
+                if (cell.light < 0.0f) needsAutoLight = true;
+
                 if (id >= dMin && id <= dMax && iv >= vMin && iv <= vMax &&
                     iu >= uMin && iu <= uMax && isVisibleCell(cell)) {
                     ++result.nonAirBlocks;
@@ -593,6 +665,56 @@ inline MeshedSideResult meshDestinationSide(
     }
 
     if (result.nonAirBlocks == 0) return result;
+
+    if (needsAutoLight) {
+        // 1. Column sky-exposure check (top-down along +V).
+        for (int id = dMin - 1; id <= dMax + 1; ++id) {
+            const int maxSpreadU = std::min(halfW + 1, portalHalfW + 2 + (std::max(0, id) * 3) / 4);
+            const int minSpreadV = std::max(vMin - 1, -2 - (std::max(0, id) * 2) / 3);
+            const int maxSpreadV = std::min(vMax + 1, portalH + 2 + (std::max(0, id) * 2) / 3);
+            for (int iu = -maxSpreadU; iu <= maxSpreadU; ++iu) {
+                bool skyOpen = true;
+                for (int iv = maxSpreadV; iv >= minSpreadV; --iv) {
+                    VoxelCell& cell = grid[gridIndex(iu, iv, id)];
+                    if (isOpaqueCell(cell)) {
+                        skyOpen = false;
+                    } else if (cell.light < 0.0f) {
+                        cell.light = defaultSkyLight(destDimension, skyOpen);
+                    }
+                }
+            }
+        }
+        // 2. Local emissive light radius around lava, glowstone, torches, etc.
+        for (int id = dMin - 1; id <= dMax + 1; ++id) {
+            const int maxSpreadU = std::min(halfW + 1, portalHalfW + 2 + (std::max(0, id) * 3) / 4);
+            const int minSpreadV = std::max(vMin - 1, -2 - (std::max(0, id) * 2) / 3);
+            const int maxSpreadV = std::min(vMax + 1, portalH + 2 + (std::max(0, id) * 2) / 3);
+            for (int iv = minSpreadV; iv <= maxSpreadV; ++iv) {
+                for (int iu = -maxSpreadU; iu <= maxSpreadU; ++iu) {
+                    if (grid[gridIndex(iu, iv, id)].kind != BlockRenderKind::Emissive) continue;
+                    for (int od = -2; od <= 2; ++od) {
+                        const int nd = id + od;
+                        if (nd < dMin - 1 || nd > dMax + 1) continue;
+                        for (int ov = -2; ov <= 2; ++ov) {
+                            const int nv = iv + ov;
+                            if (nv < vMin - 1 || nv > vMax + 1) continue;
+                            for (int ou = -2; ou <= 2; ++ou) {
+                                const int nu = iu + ou;
+                                if (nu < uMin - 1 || nu > uMax + 1) continue;
+                                const int dist = std::abs(ou) + std::abs(ov) + std::abs(od);
+                                if (dist == 0 || dist > 2) continue;
+                                VoxelCell& nb = grid[gridIndex(nu, nv, nd)];
+                                if (!isOpaqueCell(nb)) {
+                                    const float glow = 1.0f - static_cast<float>(dist) * 0.14f;
+                                    if (glow > nb.light) nb.light = glow;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     // 6 cardinal world faces (matching Minecraft standard face directions).
     struct FaceDef {

@@ -84,14 +84,23 @@ const void* fakeGetBlock(void* region, const BlockPosI& pos) {
     return g_blkAir.blockBuf;
 }
 
+int g_brightnessCalls = 0;
+int g_getOrCreateDimCalls = 0;
+
 float fakeGetBrightness(void* region, const BlockPosI&) {
+    ++g_brightnessCalls;
     auto* bs = reinterpret_cast<FakeBlockSourceObject*>(region);
     return bs ? bs->brightness : 0.8f;
 }
 
-// Fake Level with vtable slot[6] / slot[7] returning std::weak_ptr<void>.
+// Fake Level with vtable slot[6] (trap!) / slot[7] (read-only lookup).
 std::shared_ptr<void> g_fakeNetherDimShared;
 void* g_fakeLevelVtable[16]{};
+
+std::weak_ptr<void> fakeLevelGetOrCreateDimTrap(void*, int) {
+    ++g_getOrCreateDimCalls;
+    return {};
+}
 
 std::weak_ptr<void> fakeLevelGetDim(void*, int dimId) {
     if (dimId == ip::kDimensionNether) return g_fakeNetherDimShared;
@@ -420,23 +429,42 @@ static void testBlockClassificationAndVoxelMesher() {
         assert(r3.span == 4 && r3.xInc == 0 && r3.zInc == -1 && r3.axis() == ip::PortalAxis::Z);
     }
 
-    // CapturedPortalVolume pack/unpack round-trip preserves grass topRgb, light & kind.
+    // CapturedPortalVolume pack/unpack round-trip preserves grass topRgb, light & kind,
+    // AND pure-C++ auto-lighting (`light = -1.0f`) distinguishes outdoor sky,
+    // roof-covered cave shade, and emissive glow without calling BlockSource::getBrightness.
     {
         ip::PortalFrame owFrame{ip::PortalAxis::X, 43, 44, -60, -58, 1};
         auto captured = ip::CapturedPortalVolume::capture(
             ip::kDimensionOverworld, owFrame, 8, 4, 6,
-            [](int /*wx*/, int wy, int /*wz*/) -> ip::VoxelCell {
+            [](int wx, int wy, int wz) -> ip::VoxelCell {
                 if (wy == -61) {
                     const auto v = ip::classifyBlock("minecraft:grass_block", 0);
                     return {v.kind, v.rgb, v.alpha, 0.0f, v.topRgb};
                 }
-                return {ip::BlockRenderKind::Air, 0, 0.0f, 1.0f, 0};
+                // Roof over x=40, z=2 at y=-57 -> shades (40, -60, 2)
+                if (wx == 40 && wz == 2 && wy == -57) {
+                    const auto v = ip::classifyBlock("minecraft:stone", 0);
+                    return {v.kind, v.rgb, v.alpha, 0.0f, 0};
+                }
+                // Glowing lava block at (40, -60, 5) -> illuminates neighbor (40, -60, 4)
+                if (wx == 40 && wz == 5 && wy == -60) {
+                    const auto v = ip::classifyBlock("minecraft:lava", 15);
+                    return {v.kind, v.rgb, v.alpha, 1.0f, 0};
+                }
+                return {ip::BlockRenderKind::Air, 0, 0.0f, -1.0f, 0};
             });
         assert(captured.valid());
         const auto sampled = captured.sampleWorld(44, -61, 3, 0.9f);
         assert(sampled.kind == ip::BlockRenderKind::Opaque);
         assert(sampled.topRgb == grassVis.topRgb);
         assert(sampled.rgb == grassVis.rgb);
+
+        const auto skyAir = captured.sampleWorld(44, -60, 3, 0.5f);
+        const auto roofAir = captured.sampleWorld(40, -60, 2, 0.5f);
+        const auto lavaAdjAir = captured.sampleWorld(40, -60, 4, 0.5f);
+        assert(skyAir.light > 0.85f);
+        assert(roofAir.light < skyAir.light - 0.25f);
+        assert(lavaAdjAir.light >= 0.80f);
     }
 
     std::cout << "[PASS] testBlockClassificationAndVoxelMesher\n";
@@ -454,7 +482,7 @@ static void testEndToEndProductionModule() {
     g_blockSourceVtable[off::VTable::BlockSource_getDimensionId] =
         reinterpret_cast<void*>(&fakeBlockSourceGetDimId);
     g_fakeLevelVtable[off::VTable::Level_getOrCreateDimension] =
-        reinterpret_cast<void*>(&fakeLevelGetDim);
+        reinterpret_cast<void*>(&fakeLevelGetOrCreateDimTrap);
     g_fakeLevelVtable[off::VTable::Level_getDimension] =
         reinterpret_cast<void*>(&fakeLevelGetDim);
     g_matGroupVtable[off::VTable::RenderMaterialGroup_getMaterial] =
@@ -515,13 +543,17 @@ static void testEndToEndProductionModule() {
     alignas(8) std::byte dimNode[64]{};
     int netherDimId = ip::kDimensionNether;
     void* recHead = recNode;
+    std::size_t recCount = 1;
     std::memcpy(dimNode + off::PortalForcer::DimNodeDimId, &netherDimId, sizeof(netherDimId));
     std::memcpy(dimNode + off::PortalForcer::DimNodeRecordHead, &recHead, sizeof(recHead));
+    std::memcpy(dimNode + off::PortalForcer::DimNodeRecordCount, &recCount, sizeof(recCount));
 
     alignas(8) std::byte portalForcerBuf[0xB00]{};
     void* dimHead = dimNode;
+    std::size_t dimCount = 1;
     std::memcpy(portalForcerBuf + off::PortalForcer::mLevel, &levelPtr, sizeof(levelPtr));
     std::memcpy(portalForcerBuf + off::PortalForcer::mDimListHead, &dimHead, sizeof(dimHead));
+    std::memcpy(portalForcerBuf + off::PortalForcer::mDimCount, &dimCount, sizeof(dimCount));
 
     void* pfPtr = portalForcerBuf;
     std::memcpy(fakeLevelBuf + off::Level::mPortalForcer, &pfPtr, sizeof(pfPtr));
@@ -539,8 +571,17 @@ static void testEndToEndProductionModule() {
     std::memcpy(serverPlayerBuf + off::Actor::mStateVectorComponent, &svPtr, sizeof(svPtr));
 
     // Initialize module while disabled.
+    g_brightnessCalls = 0;
+    g_getOrCreateDimCalls = 0;
     ImmersivePortalsModule mod;
     mod.onInit();
+    // Regression test: BOTH core hooks AND RenderLevel MUST be installed during
+    // onInit() while disabled so toggling the module ON inside a world NEVER
+    // hot-patches ARM64 machine code while the render thread is executing!
+    assert(!mod.enabled);
+    assert(s_coreHooksInstalled);
+    assert(s_renderHookInstalled);
+
     // Bind host original trampolines since fakepl's Hook.hpp leaves them null.
     s_renderLevelOriginal = &origRenderLevel;
     s_serverPlayerNormalTickOriginal = &origServerTick;
@@ -563,12 +604,45 @@ static void testEndToEndProductionModule() {
         assert(g_lastDistortionArgs[3] == &tok3);
     }
 
-    mod.setMasterEnabled(true);
-    assert(mod.enabled);
+    // Regression test: enabling in-world BEFORE Nether dimension exists MUST NOT
+    // call Level::getOrCreateDimension (SL[6]) or BlockSource::getBrightness!
+    {
+        auto savedNether = g_fakeNetherDimShared;
+        g_fakeNetherDimShared.reset();
+        mod.setMasterEnabled(true);
+        assert(mod.enabled);
+        serverPlayerNormalTickHook(serverPlayerBuf);
+        assert(g_getOrCreateDimCalls == 0);
+        assert(g_brightnessCalls == 0);
+        {
+            std::lock_guard<std::mutex> lock(s_snapshotMutex);
+            assert(s_snapshot != nullptr);
+            assert(s_snapshot->portals.size() == 1);
+            assert(!s_snapshot->portals[0].hasRealDestinationBlocks);
+        }
+        g_fakeNetherDimShared = savedNether;
+        s_forceRescan.store(true, std::memory_order_release);
+    }
+
+    // Regression test: corrupt PortalForcer dimCount / unaligned head must be
+    // rejected cleanly without dereferencing invalid pointers.
+    {
+        std::size_t badCount = 9999;
+        std::memcpy(portalForcerBuf + off::PortalForcer::mDimCount, &badCount, sizeof(badCount));
+        assert(readPortalForcerRecords(levelPtr, levelPtr, ip::kDimensionNether).empty());
+        std::memcpy(portalForcerBuf + off::PortalForcer::mDimCount, &dimCount, sizeof(dimCount));
+
+        void* unaligned = reinterpret_cast<void*>(reinterpret_cast<std::uintptr_t>(dimNode) + 1);
+        std::memcpy(portalForcerBuf + off::PortalForcer::mDimListHead, &unaligned, sizeof(unaligned));
+        assert(readPortalForcerRecords(levelPtr, levelPtr, ip::kDimensionNether).empty());
+        std::memcpy(portalForcerBuf + off::PortalForcer::mDimListHead, &dimHead, sizeof(dimHead));
+    }
 
     // 1. Tick ServerPlayer -> scans portal, reads PortalForcer, acquires Nether
-    //    Dimension via vtable, and meshes real Nether terrain!
+    //    Dimension via read-only vtable slot [7], and meshes real Nether terrain!
     serverPlayerNormalTickHook(serverPlayerBuf);
+    assert(g_getOrCreateDimCalls == 0);
+    assert(g_brightnessCalls == 0);
     assert(s_localWorldActive.load());
     assert(!s_playerInsidePortal.load());
     {
@@ -787,6 +861,8 @@ static void testEndToEndProductionModule() {
         std::lock_guard<std::mutex> lock(s_snapshotMutex);
         assert(s_snapshot == nullptr);
     }
+    assert(g_getOrCreateDimCalls == 0);
+    assert(g_brightnessCalls == 0);
 
     g_fakeNetherDimShared.reset();
     std::cout << "[PASS] testEndToEndProductionModule\n";
