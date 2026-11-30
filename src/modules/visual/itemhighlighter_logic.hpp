@@ -70,6 +70,115 @@ inline CollectionKind classifyCollection(std::string_view collectionName) noexce
     return CollectionKind::Unknown;
 }
 
+// Returns true for UI collections that only exist inside an open inventory or
+// container screen (Survival/Creative inventory, chests, crafting, furnaces,
+// armor/offhand slots inside inventory, etc.) and never on the normal HUD.
+inline bool isContainerOnlyCollection(std::string_view collectionName) noexcept {
+    if (collectionName.empty()) return false;
+    if (collectionName == "hotbar_items" || collectionName == "offhand_items") return false;
+    return true;
+}
+
+// Tracks whether an inventory/container screen is open (or just interacted with /
+// closed) using both controller hooks and UI render passes so subclasses that
+// skip ContainerScreenController::onOpen (such as InventoryScreenController)
+// never misclassify manual item moves as newly picked-up items.
+inline constexpr std::uint64_t kContainerUiTimeoutMs = 250ULL;
+inline constexpr std::uint64_t kContainerEditGraceMs = 450ULL;
+inline constexpr int kHudOnlyFramesBeforeUiClose = 6;
+
+class ContainerActivityState {
+public:
+    void reset() noexcept {
+        mControllerOpen = false;
+        mUiOpen = false;
+        mLastUiMs = 0;
+        mLastInteractionMs = 0;
+        mLastCloseMs = 0;
+        mHudOnlyFrames = 0;
+    }
+
+    void onControllerObserved(std::uint64_t nowMs) noexcept {
+        mControllerOpen = true;
+        mLastInteractionMs = nowMs;
+        mHudOnlyFrames = 0;
+    }
+
+    bool onControllerClosed(std::uint64_t nowMs) noexcept {
+        const bool wasOpen = mControllerOpen || mUiOpen;
+        mControllerOpen = false;
+        mUiOpen = false;
+        mLastUiMs = 0;
+        mHudOnlyFrames = 0;
+        mLastCloseMs = nowMs;
+        return wasOpen;
+    }
+
+    void onContainerUiFrame(std::uint64_t nowMs) noexcept {
+        mUiOpen = true;
+        mLastUiMs = nowMs;
+        mHudOnlyFrames = 0;
+    }
+
+    void onContainerInteraction(std::uint64_t nowMs) noexcept {
+        mLastInteractionMs = nowMs;
+        mHudOnlyFrames = 0;
+    }
+
+    // Invoked when the HUD hotbar finishes rendering with no container
+    // collections on that context. While a container screen is open, HUD and
+    // container frames alternate (hud -> container -> hud), so mHudOnlyFrames
+    // resets to 0 every frame even across lag spikes. Once a container UI that
+    // WAS rendering disappears for >= kHudOnlyFramesBeforeUiClose consecutive
+    // HUD-only frames and > kContainerUiTimeoutMs, we know the screen closed
+    // even if a subclass bypassed ContainerScreenControllerDtor. When mUiOpen
+    // was never set (e.g. controller-only detection), mControllerOpen stays
+    // open until onControllerClosed() so pausing mid-move never expires it.
+    bool onHudOnlyFrame(std::uint64_t nowMs) noexcept {
+        if (!mUiOpen) return false;
+        ++mHudOnlyFrames;
+        const bool uiTimedOut = nowMs >= mLastUiMs && (nowMs - mLastUiMs) > kContainerUiTimeoutMs;
+        if (mHudOnlyFrames >= kHudOnlyFramesBeforeUiClose && uiTimedOut) {
+            mUiOpen = false;
+            mControllerOpen = false;
+            mLastUiMs = 0;
+            mHudOnlyFrames = 0;
+            mLastCloseMs = nowMs;
+            return true;
+        }
+        return false;
+    }
+
+    bool isOpen(std::uint64_t nowMs) const noexcept {
+        if (mControllerOpen) return true;
+        if (mUiOpen && nowMs >= mLastUiMs && (nowMs - mLastUiMs) <= kContainerUiTimeoutMs) {
+            return true;
+        }
+        return false;
+    }
+
+    bool shouldSuppressNewMarks(std::uint64_t nowMs) const noexcept {
+        if (isOpen(nowMs)) return true;
+        if (mLastInteractionMs != 0 && nowMs >= mLastInteractionMs &&
+            (nowMs - mLastInteractionMs) <= kContainerEditGraceMs) {
+            return true;
+        }
+        if (mLastCloseMs != 0 && nowMs >= mLastCloseMs &&
+            (nowMs - mLastCloseMs) <= kContainerEditGraceMs) {
+            return true;
+        }
+        return false;
+    }
+
+private:
+    bool mControllerOpen = false;
+    bool mUiOpen = false;
+    std::uint64_t mLastUiMs = 0;
+    std::uint64_t mLastInteractionMs = 0;
+    std::uint64_t mLastCloseMs = 0;
+    int mHudOnlyFrames = 0;
+};
+
 // Maps a Bedrock UI collection name + index into the canonical 0..35 player
 // inventory slot index (0..8 hotbar, 9..35 main inventory), or -1 if the
 // collection does not belong to the player's 36 inventory slots.

@@ -150,6 +150,7 @@ using CustomRendererRenderFn = void (*)(void*, void*, void*, void*, int);
 using UiRenderContextFinishFn = void (*)(void*);
 using RenderHoverBoxFn = void (*)(void*, void*, void*, void*, float);
 using HandleSelectSlotFn = void (*)(void*, const std::string&, int);
+using HandleAutoPlaceFn = void (*)(void*, int, const std::string&, int);
 using GetSelectedSlotInfoFn = SelectedSlotInfo (*)(const void*);
 using NbtTreeFindFn = void* (*)(void*, const NbtTreeKey*);
 using ItemStackBaseGetRawNameIdFn = std::string (*)(void*);
@@ -188,6 +189,7 @@ struct ContextFrameBuffer {
     void* client = nullptr;
     ih::UiRect hotbarBounds{};
     bool hasHotbarBounds = false;
+    bool hasContainerCollection = false;
     float hoverCursorX = 0.0f;
     float hoverCursorY = 0.0f;
     bool hasHoverCursor = false;
@@ -208,12 +210,16 @@ CustomRendererRenderFn g_hotBarSlotsRenderOrig = nullptr;
 UiRenderContextFinishFn g_uiFinishOrig = nullptr;
 RenderHoverBoxFn g_renderHoverBoxOrig = nullptr;
 HandleSelectSlotFn g_handleSelectSlotOrig = nullptr;
+HandleAutoPlaceFn g_handleAutoPlaceOrig = nullptr;
+GetSelectedSlotInfoFn g_getSelectedSlotInfoOrig = nullptr;
 
 bedrocktools::hooks::Handle g_inventoryItemRenderHook = nullptr;
 bedrocktools::hooks::Handle g_hotBarSlotsRenderHook = nullptr;
 bedrocktools::hooks::Handle g_uiFinishHook = nullptr;
 bedrocktools::hooks::Handle g_hoverBoxHook = nullptr;
 bedrocktools::hooks::Handle g_handleSelectSlotHook = nullptr;
+bedrocktools::hooks::Handle g_handleAutoPlaceHook = nullptr;
+bedrocktools::hooks::Handle g_getSelectedSlotInfoHook = nullptr;
 
 NbtTreeFindFn g_nbtTreeFind = nullptr;
 ItemStackBaseGetRawNameIdFn g_getRawNameId = nullptr;
@@ -221,6 +227,7 @@ JsonApi g_jsonApi{};
 
 std::mutex g_trackerMutex;
 ih::InventoryMarkTracker g_tracker{};
+ih::ContainerActivityState g_containerActivity{};
 void* g_trackedPlayer = nullptr;
 void* g_trackedLevel = nullptr;
 std::vector<void*> g_activeContainers;
@@ -234,6 +241,8 @@ float g_lastHoverCursorY = 0.0f;
 std::uint64_t g_lastHoverTimeMs = 0;
 
 thread_local bool g_inFinish = false;
+thread_local bool g_pollingSelectedSlot = false;
+std::uint64_t (*g_clockOverrideMs)() = nullptr;
 
 std::uintptr_t untagAddress(const void* ptr) noexcept {
     return reinterpret_cast<std::uintptr_t>(ptr) & kTbiAddressMask;
@@ -264,6 +273,7 @@ void** getVtable(const void* object) noexcept {
 }
 
 std::uint64_t steadyNowMs() noexcept {
+    if (g_clockOverrideMs) return g_clockOverrideMs();
     using namespace std::chrono;
     return static_cast<std::uint64_t>(
         duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count());
@@ -351,9 +361,12 @@ void resolveJsonApi() {
 void readControlCollectionBinding(
     void* uiControl,
     ih::CollectionKind& outCollection,
-    int& outIndex) {
+    int& outIndex,
+    bool& outIsContainerCollection,
+    bool readIndex) {
     outCollection = ih::CollectionKind::Unknown;
     outIndex = -1;
+    outIsContainerCollection = false;
     if (!isValidPtr(uiControl)) return;
 
     void* propBagComp = nullptr;
@@ -364,25 +377,30 @@ void readControlCollectionBinding(
     if (!g_jsonApi.isNull || !g_jsonApi.isObject || !g_jsonApi.member) return;
     if (g_jsonApi.isNull(jsonRoot) || !g_jsonApi.isObject(jsonRoot)) return;
 
+    auto classifyName = [&](std::string_view name) {
+        outCollection = ih::classifyCollection(name);
+        outIsContainerCollection = ih::isContainerOnlyCollection(name);
+    };
+
     // Read "#collection_name"
     const void* nameVal = g_jsonApi.member(jsonRoot, "#collection_name");
     if (isValidPtr(nameVal) && g_jsonApi.isString && g_jsonApi.isString(nameVal)) {
         if (g_jsonApi.asCString) {
             const char* cstr = g_jsonApi.asCString(nameVal);
-            if (cstr) outCollection = ih::classifyCollection(cstr);
+            if (cstr) classifyName(cstr);
         } else if (g_jsonApi.asString) {
             static const std::string kEmpty;
             const std::string name = g_jsonApi.asString(nameVal, kEmpty);
-            outCollection = ih::classifyCollection(name);
+            classifyName(name);
         }
     } else if (g_jsonApi.propBagGetString) {
         static const std::string kEmpty;
         const std::string name = g_jsonApi.propBagGetString(jsonRoot, "#collection_name", 16, kEmpty);
-        outCollection = ih::classifyCollection(name);
+        classifyName(name);
     }
 
-    // Read "#collection_index"
-    if (g_jsonApi.isInt && g_jsonApi.isUInt && g_jsonApi.asInt) {
+    // Read "#collection_index" only when slot rendering needs it.
+    if (readIndex && g_jsonApi.isInt && g_jsonApi.isUInt && g_jsonApi.asInt) {
         const void* idxVal = g_jsonApi.member(jsonRoot, "#collection_index");
         if (isValidPtr(idxVal) && (g_jsonApi.isInt(idxVal) || g_jsonApi.isUInt(idxVal))) {
             outIndex = g_jsonApi.asInt(idxVal, -1);
@@ -620,6 +638,12 @@ void pollContainerSelectedSlotHover(const ih::Config& cfg) {
     constexpr std::size_t kSlot = offsets::VTable::ContainerScreenControllerGetSelectedSlotInfo;
     if (!vtable || !isValidPtr(vtable[kSlot])) return;
 
+    struct PollScope {
+        bool prev;
+        PollScope() : prev(g_pollingSelectedSlot) { g_pollingSelectedSlot = true; }
+        ~PollScope() { g_pollingSelectedSlot = prev; }
+    } scope;
+
     const SelectedSlotInfo info = reinterpret_cast<GetSelectedSlotInfoFn>(vtable[kSlot])(controller);
     if (!isValidPtr(info.slot)) return;
     if (info.slot->index < 0 || info.slot->collection.empty()) return;
@@ -641,8 +665,38 @@ void inventoryItemRendererDetour(void* self, void* uiContext, void* client, void
     }
 
     auto* mod = g_module.load(std::memory_order_acquire);
-    if (!mod || !mod->enabled || !mod->hasMarkedSlots()) return;
+    if (!mod || !mod->enabled) return;
     if (!isValidPtr(self) || !isValidPtr(uiContext) || !isValidPtr(owner)) return;
+
+    const bool hasMarked = mod->hasMarkedSlots();
+    bool needContainerProbe = false;
+    {
+        std::lock_guard lock(g_frameMutex);
+        ContextFrameBuffer* buf = findOrCreateFrameBufferLocked(uiContext);
+        if (!buf) return;
+        if (!buf->client) buf->client = client;
+        // Probe #collection_name on the first non-HUD slot even when no items
+        // are marked (and even on empty slots) so opening Inventory/Chests
+        // immediately suppresses false marks during manual item moves.
+        needContainerProbe = !buf->hasContainerCollection && !buf->hasHotbarBounds;
+    }
+
+    ih::CollectionKind collection = ih::CollectionKind::Unknown;
+    int collectionIndex = -1;
+    bool isContainerCollection = false;
+    bool bindingRead = false;
+
+    if (needContainerProbe) {
+        readControlCollectionBinding(owner, collection, collectionIndex, isContainerCollection, hasMarked);
+        bindingRead = true;
+        if (isContainerCollection) {
+            std::lock_guard lock(g_frameMutex);
+            ContextFrameBuffer* buf = findOrCreateFrameBufferLocked(uiContext);
+            if (buf) buf->hasContainerCollection = true;
+        }
+    }
+
+    if (!hasMarked) return;
 
     // Skip hidden controls or empty item renderers (mirrors 0x9A26830..0x9A26844).
     std::uint8_t hidden = 0;
@@ -663,9 +717,9 @@ void inventoryItemRendererDetour(void* self, void* uiContext, void* client, void
     const ih::UiRect rect{pos[0], pos[1], size[0], size[1]};
     if (!rect.valid()) return;
 
-    ih::CollectionKind collection = ih::CollectionKind::Unknown;
-    int collectionIndex = -1;
-    readControlCollectionBinding(owner, collection, collectionIndex);
+    if (!bindingRead) {
+        readControlCollectionBinding(owner, collection, collectionIndex, isContainerCollection, true);
+    }
 
     std::uint8_t stackCount = 0;
     readField(self, offsets::InventoryItemRenderer::mItemStack + offsets::Inventory::ItemStackCount, stackCount);
@@ -674,6 +728,7 @@ void inventoryItemRendererDetour(void* self, void* uiContext, void* client, void
     ContextFrameBuffer* buf = findOrCreateFrameBufferLocked(uiContext);
     if (!buf) return;
     if (!buf->client) buf->client = client;
+    if (isContainerCollection) buf->hasContainerCollection = true;
 
     // Avoid duplicating the same slot rect across multi-pass UI rendering.
     for (std::size_t i = 0; i < buf->slotCount; ++i) {
@@ -703,7 +758,7 @@ void hotBarSlotsRendererDetour(void* self, void* uiContext, void* client, void* 
     }
 
     auto* mod = g_module.load(std::memory_order_acquire);
-    if (!mod || !mod->enabled || !mod->hasMarkedSlots()) return;
+    if (!mod || !mod->enabled) return;
     if (!isValidPtr(uiContext) || !isValidPtr(owner)) return;
 
     float pos[2]{0.0f, 0.0f};
@@ -752,12 +807,51 @@ void renderHoverBoxDetour(void* self, void* uiContext, void* client, void* area,
 }
 
 void handleSelectSlotDetour(void* controller, const std::string& collection, int index) {
+    // Record container activity BEFORE calling original so concurrent ticks
+    // never see the moved item before inContainer suppression is active.
+    auto* mod = g_module.load(std::memory_order_acquire);
+    if (mod && mod->enabled) {
+        mod->onSlotSelected(collection, index, controller);
+    }
     if (g_handleSelectSlotOrig) {
         g_handleSelectSlotOrig(controller, collection, index);
     }
+}
+
+void handleAutoPlaceDetour(void* controller, int amount, const std::string& collection, int index) {
     auto* mod = g_module.load(std::memory_order_acquire);
-    if (!mod || !mod->enabled) return;
-    mod->onSlotSelected(collection, index);
+    if (mod && mod->enabled) {
+        mod->onSlotSelected(collection, index, controller);
+    }
+    if (g_handleAutoPlaceOrig) {
+        g_handleAutoPlaceOrig(controller, amount, collection, index);
+    }
+}
+
+SelectedSlotInfo getSelectedSlotInfoDetour(const void* controller) {
+    const SelectedSlotInfo info = g_getSelectedSlotInfoOrig
+        ? g_getSelectedSlotInfoOrig(controller)
+        : SelectedSlotInfo{nullptr, -1};
+    if (!g_pollingSelectedSlot) {
+        auto* mod = g_module.load(std::memory_order_acquire);
+        if (mod && mod->enabled && isValidPtr(controller)) {
+            mod->observeContainerController(const_cast<void*>(controller));
+            if (isValidPtr(info.slot) && info.slot->index >= 0 && !info.slot->collection.empty()) {
+                const ih::Config cfg = mod->snapshotConfig();
+                if (cfg.clearOnHover && mod->hasMarkedSlots()) {
+                    bool anyLeft = false;
+                    {
+                        std::lock_guard lock(g_trackerMutex);
+                        g_tracker.onSlotHovered(info.slot->collection, info.slot->index, cfg);
+                        g_sharedState.marked = g_tracker.markedSnapshot();
+                        anyLeft = g_tracker.anyMarked();
+                    }
+                    mod->setHasMarked(anyLeft);
+                }
+            }
+        }
+    }
+    return info;
 }
 
 void renderStarsForContext(void* uiContext, const ContextFrameBuffer& frame) {
@@ -961,9 +1055,36 @@ void uiRenderContextFinishDetour(void* uiContext) {
     if (!g_inFinish && isValidPtr(uiContext)) {
         ContextFrameBuffer frame{};
         if (popFrameBuffer(uiContext, frame)) {
-            g_inFinish = true;
-            renderStarsForContext(uiContext, frame);
-            g_inFinish = false;
+            auto* mod = g_module.load(std::memory_order_acquire);
+            if (mod && mod->enabled) {
+                const std::uint64_t nowMs = steadyNowMs();
+                if (frame.hasContainerCollection) {
+                    std::lock_guard lock(g_trackerMutex);
+                    g_containerActivity.onContainerUiFrame(nowMs);
+                } else if (frame.hasHotbarBounds) {
+                    const ih::Config cfg = mod->snapshotConfig();
+                    bool closed = false;
+                    bool anyLeft = false;
+                    {
+                        std::lock_guard lock(g_trackerMutex);
+                        closed = g_containerActivity.onHudOnlyFrame(nowMs);
+                        if (closed) {
+                            g_activeContainers.clear();
+                            g_tracker.onContainerClosed(cfg);
+                            g_sharedState.marked = g_tracker.markedSnapshot();
+                        }
+                        anyLeft = g_tracker.anyMarked();
+                    }
+                    if (closed) {
+                        mod->setHasMarked(anyLeft);
+                    }
+                }
+                if (mod->hasMarkedSlots()) {
+                    g_inFinish = true;
+                    renderStarsForContext(uiContext, frame);
+                    g_inFinish = false;
+                }
+            }
         }
     }
     if (g_uiFinishOrig) {
@@ -1036,13 +1157,47 @@ void installNativeHooks() {
     }
 
     if (!g_handleSelectSlotHook) {
-        const std::uintptr_t target = bedrocktools::memory::resolve(
+        std::uintptr_t target = bedrocktools::memory::resolve(
             bedrocktools::memory::SignatureId::ContainerScreenControllerHandleSelectSlot);
+        if (!target) {
+            target = pl::memory::resolveVtableFunction(
+                "25ContainerScreenController",
+                offsets::VTable::ContainerScreenControllerHandleSelectSlot,
+                kMinecraftLibrary);
+        }
         if (target) {
             g_handleSelectSlotHook = bedrocktools::hooks::install(
                 reinterpret_cast<void*>(target),
                 reinterpret_cast<void*>(handleSelectSlotDetour),
                 reinterpret_cast<void**>(&g_handleSelectSlotOrig));
+        }
+    }
+
+    if (!g_handleAutoPlaceHook) {
+        const std::uintptr_t target = bedrocktools::memory::resolve(
+            bedrocktools::memory::SignatureId::ContainerScreenControllerHandleAutoPlace);
+        if (target) {
+            g_handleAutoPlaceHook = bedrocktools::hooks::install(
+                reinterpret_cast<void*>(target),
+                reinterpret_cast<void*>(handleAutoPlaceDetour),
+                reinterpret_cast<void**>(&g_handleAutoPlaceOrig));
+        }
+    }
+
+    if (!g_getSelectedSlotInfoHook) {
+        std::uintptr_t target = bedrocktools::memory::resolve(
+            bedrocktools::memory::SignatureId::ContainerScreenControllerGetSelectedSlotInfo);
+        if (!target) {
+            target = pl::memory::resolveVtableFunction(
+                "25ContainerScreenController",
+                offsets::VTable::ContainerScreenControllerGetSelectedSlotInfo,
+                kMinecraftLibrary);
+        }
+        if (target) {
+            g_getSelectedSlotInfoHook = bedrocktools::hooks::install(
+                reinterpret_cast<void*>(target),
+                reinterpret_cast<void*>(getSelectedSlotInfoDetour),
+                reinterpret_cast<void**>(&g_getSelectedSlotInfoOrig));
         }
     }
 }
@@ -1089,7 +1244,7 @@ void ItemHighlighterModule::onInit() {
             if (event.afterSelection || event.cancelled()) return;
             auto* mod = g_module.load(std::memory_order_acquire);
             if (!mod || !mod->enabled) return;
-            mod->onSlotSelected(event.collectionName, event.index);
+            mod->onSlotSelected(event.collectionName, event.index, event.controller);
         });
 }
 
@@ -1123,46 +1278,64 @@ void ItemHighlighterModule::setHasMarked(bool value) noexcept {
 }
 
 bool ItemHighlighterModule::isContainerOpen() const noexcept {
-    return m_containerDepth.load(std::memory_order_acquire) > 0;
+    std::lock_guard lock(g_trackerMutex);
+    return g_containerActivity.isOpen(steadyNowMs());
 }
 
 void ItemHighlighterModule::clearRuntimeState() {
     {
         std::lock_guard lock(g_trackerMutex);
         g_tracker.reset();
+        g_containerActivity.reset();
+        g_activeContainers.clear();
         g_trackedPlayer = nullptr;
         g_trackedLevel = nullptr;
         g_sharedState = SharedRenderState{};
     }
     clearAllFrameBuffers();
     m_hasMarked.store(false, std::memory_order_release);
+    m_containerOpen.store(false, std::memory_order_release);
+}
+
+void ItemHighlighterModule::observeContainerController(void* controller) {
+    if (!isValidPtr(controller)) return;
+    const std::uint64_t nowMs = steadyNowMs();
+    std::lock_guard lock(g_trackerMutex);
+    auto it = std::find(g_activeContainers.begin(), g_activeContainers.end(), controller);
+    if (it == g_activeContainers.end()) {
+        g_activeContainers.push_back(controller);
+    } else if (it + 1 != g_activeContainers.end()) {
+        g_activeContainers.erase(it);
+        g_activeContainers.push_back(controller);
+    }
+    g_containerActivity.onControllerObserved(nowMs);
+    m_containerOpen.store(true, std::memory_order_release);
 }
 
 void ItemHighlighterModule::onContainerScreenState(bool opened, void* controller) {
     const ih::Config cfg = snapshotConfig();
+    const std::uint64_t nowMs = steadyNowMs();
     bool closedAll = false;
     {
         std::lock_guard lock(g_trackerMutex);
         if (opened) {
-            if (controller) {
+            if (isValidPtr(controller)) {
                 auto it = std::find(g_activeContainers.begin(), g_activeContainers.end(), controller);
                 if (it == g_activeContainers.end()) g_activeContainers.push_back(controller);
             }
-            const int depth = m_containerDepth.fetch_add(1, std::memory_order_acq_rel) + 1;
-            (void)depth;
+            g_containerActivity.onControllerObserved(nowMs);
+            m_containerOpen.store(true, std::memory_order_release);
         } else {
-            if (controller) {
+            if (isValidPtr(controller)) {
                 g_activeContainers.erase(
                     std::remove(g_activeContainers.begin(), g_activeContainers.end(), controller),
                     g_activeContainers.end());
-            }
-            int current = m_containerDepth.load(std::memory_order_acquire);
-            while (current > 0 &&
-                   !m_containerDepth.compare_exchange_weak(current, current - 1, std::memory_order_acq_rel)) {
-            }
-            closedAll = m_containerDepth.load(std::memory_order_acquire) == 0;
-            if (closedAll) {
+            } else {
                 g_activeContainers.clear();
+            }
+            if (g_activeContainers.empty()) {
+                closedAll = g_containerActivity.onControllerClosed(nowMs);
+                m_containerOpen.store(false, std::memory_order_release);
                 g_tracker.onContainerClosed(cfg);
                 g_sharedState.marked = g_tracker.markedSnapshot();
             }
@@ -1174,8 +1347,17 @@ void ItemHighlighterModule::onContainerScreenState(bool opened, void* controller
     }
 }
 
-void ItemHighlighterModule::onSlotSelected(std::string_view collectionName, int index) {
+void ItemHighlighterModule::onSlotSelected(std::string_view collectionName, int index, void* controller) {
+    const std::uint64_t nowMs = steadyNowMs();
     std::lock_guard lock(g_trackerMutex);
+    if (isValidPtr(controller)) {
+        auto it = std::find(g_activeContainers.begin(), g_activeContainers.end(), controller);
+        if (it == g_activeContainers.end()) g_activeContainers.push_back(controller);
+        g_containerActivity.onControllerObserved(nowMs);
+        m_containerOpen.store(true, std::memory_order_release);
+    } else {
+        g_containerActivity.onContainerInteraction(nowMs);
+    }
     g_tracker.onSlotClicked(collectionName, index);
     g_sharedState.marked = g_tracker.markedSnapshot();
     m_hasMarked.store(g_tracker.anyMarked(), std::memory_order_release);
@@ -1195,7 +1377,7 @@ void ItemHighlighterModule::onPlayerTick(void* localPlayer) {
     }
 
     const ih::Config cfg = snapshotConfig();
-    const bool inContainer = isContainerOpen();
+    const std::uint64_t nowMs = steadyNowMs();
 
     std::array<bool, ih::TotalInventorySlots> markedAfter{};
     std::array<bool, ih::TotalInventorySlots> needColorCompute{};
@@ -1203,14 +1385,20 @@ void ItemHighlighterModule::onPlayerTick(void* localPlayer) {
         std::lock_guard lock(g_trackerMutex);
         if (localPlayer != g_trackedPlayer || level != g_trackedLevel) {
             g_tracker.reset();
+            g_containerActivity.reset();
+            g_activeContainers.clear();
             g_trackedPlayer = localPlayer;
             g_trackedLevel = level;
             g_sharedState = SharedRenderState{};
+            m_containerOpen.store(false, std::memory_order_release);
         }
+
+        const bool suppressNewMarks = g_containerActivity.shouldSuppressNewMarks(nowMs);
+        m_containerOpen.store(g_containerActivity.isOpen(nowMs), std::memory_order_release);
 
         const auto markedBefore = g_tracker.markedSnapshot();
         const auto prevInv = g_sharedState.inventory;
-        g_tracker.onTick(current, selectedSlot, inContainer, cfg);
+        g_tracker.onTick(current, selectedSlot, suppressNewMarks, cfg);
         markedAfter = g_tracker.markedSnapshot();
 
         for (std::size_t i = 0; i < ih::TotalInventorySlots; ++i) {

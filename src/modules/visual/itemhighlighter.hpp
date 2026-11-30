@@ -42,12 +42,13 @@ public:
     // Direct entry points invoked by event hooks and host unit tests.
     void onPlayerTick(void* localPlayer);
     void onContainerScreenState(bool opened, void* controller);
-    void onSlotSelected(std::string_view collectionName, int index);
+    void onSlotSelected(std::string_view collectionName, int index, void* controller = nullptr);
+    void observeContainerController(void* controller);
     void clearRuntimeState();
 
 private:
     mutable std::mutex m_configMutex;
     std::atomic_bool m_hasMarked{false};
-    std::atomic_int m_containerDepth{0};
+    std::atomic_bool m_containerOpen{false};
     bool m_initialized = false;
 };

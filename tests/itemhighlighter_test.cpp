@@ -590,8 +590,21 @@ void testEndToEndProductionRenderAndEvents() {
     handleSelectSlotDetour(&fakeController, "hotbar_items", 3);
     assert(!mod.hasMarkedSlots());
 
-    // Pick up again after closing container, then switch world (mLevel) -> baseline resets cleanly.
+    // Pick up again after closing container:
+    // - Within the 450ms post-close grace window, cursor-return items must NOT be marked.
+    // - After the grace window expires, real pickups ARE marked.
+    std::uint64_t virtualClock = 10000ULL;
+    static std::uint64_t* s_clockPtr = nullptr;
+    s_clockPtr = &virtualClock;
+    g_clockOverrideMs = []() noexcept -> std::uint64_t { return *s_clockPtr; };
+
     mod.onContainerScreenState(false, &fakeController);
+    virtualClock += 100ULL; // inside 450ms grace
+    stacks[4].set(&diamondCounter, 1);
+    mod.onPlayerTick(&player);
+    assert(!mod.hasMarkedSlots());
+
+    virtualClock += 500ULL; // past 450ms grace
     stacks[5].set(&diamondCounter, 2);
     mod.onPlayerTick(&player);
     assert(mod.hasMarkedSlots());
@@ -599,6 +612,173 @@ void testEndToEndProductionRenderAndEvents() {
     player.setLevel(&fakeLevelB);
     mod.onPlayerTick(&player);
     assert(!mod.hasMarkedSlots());
+    g_clockOverrideMs = nullptr;
+}
+
+void testContainerActivityStateMachine() {
+    assert(!ih::isContainerOnlyCollection(""));
+    assert(!ih::isContainerOnlyCollection("hotbar_items"));
+    assert(!ih::isContainerOnlyCollection("offhand_items"));
+    assert(ih::isContainerOnlyCollection("inventory_items"));
+    assert(ih::isContainerOnlyCollection("combined_hotbar_and_inventory_items"));
+    assert(ih::isContainerOnlyCollection("container_items"));
+    assert(ih::isContainerOnlyCollection("creative_items"));
+
+    ih::ContainerActivityState state;
+    assert(!state.isOpen(1000));
+    assert(!state.shouldSuppressNewMarks(1000));
+
+    // Alternating HUD + Container UI frames stay open even across a 2-second lag spike.
+    state.onContainerUiFrame(1000);
+    assert(state.isOpen(1016));
+    assert(!state.onHudOnlyFrame(3500)); // single HUD frame after lag spike -> count=1 (<6)
+    state.onContainerUiFrame(3501);      // container frame resets HUD counter back to 0!
+    assert(state.isOpen(3510));
+
+    // Once container UI stops rendering, 6 consecutive HUD-only frames after >250ms close it.
+    bool closed = false;
+    for (int i = 0; i < ih::kHudOnlyFramesBeforeUiClose; ++i) {
+        closed = state.onHudOnlyFrame(3800 + static_cast<std::uint64_t>(i) * 16ULL);
+    }
+    assert(closed);
+    assert(!state.isOpen(3900));
+    // Post-close grace window suppresses cursor-return mutations for 450ms.
+    assert(state.shouldSuppressNewMarks(4100));
+    assert(!state.shouldSuppressNewMarks(4400));
+
+    // Controller-only open (no UI frames) stays open indefinitely until Dtor!
+    state.onControllerObserved(5000);
+    for (int i = 0; i < 20; ++i) {
+        assert(!state.onHudOnlyFrame(8000 + static_cast<std::uint64_t>(i) * 16ULL));
+    }
+    assert(state.isOpen(9000));
+    assert(state.shouldSuppressNewMarks(9000));
+    assert(state.onControllerClosed(9100));
+    assert(!state.isOpen(9100));
+    assert(state.shouldSuppressNewMarks(9400));
+    assert(!state.shouldSuppressNewMarks(9600));
+}
+
+void testMovingItemsInInventoryNeverCreatesStars() {
+    g_uiContextVtable.fill(nullptr);
+    g_uiContextVtable[offsets::VTable::MinecraftUIRenderContextFlushImages] =
+        reinterpret_cast<void*>(&fakeFlushImages);
+    g_uiContextVtable[offsets::VTable::MinecraftUIRenderContextFillRectangle] =
+        reinterpret_cast<void*>(&fakeFillRectangle);
+    g_uiContextVtable[offsets::VTable::MinecraftUIRenderContextGetFullClippingRectangle] =
+        reinterpret_cast<void*>(&fakeGetFullClippingRectangle);
+
+    installFakeJsonApi();
+    int fakeClientToken = 7;
+    g_fakeClientInstance = &fakeClientToken;
+
+    std::uint64_t nowMs = 20000ULL;
+    static std::uint64_t* s_moveClockPtr = nullptr;
+    s_moveClockPtr = &nowMs;
+    g_clockOverrideMs = []() noexcept -> std::uint64_t { return *s_moveClockPtr; };
+
+    FakeItem swordItem{1}, cobbleItem{2};
+    FakeSharedCounter swordCounter{&swordItem}, cobbleCounter{&cobbleItem};
+    std::array<FakeItemStack, ih::TotalInventorySlots> stacks{};
+    for (auto& s : stacks) s.clear();
+    stacks[0].set(&swordCounter, 1);
+    stacks[1].set(&cobbleCounter, 32);
+
+    FakeFillingContainer container{};
+    container.begin = reinterpret_cast<std::uintptr_t>(stacks.data());
+    container.end = container.begin + stacks.size() * offsets::Inventory::ItemStackSize;
+
+    FakePlayerInventory playerInv{};
+    playerInv.selectedSlot = 0;
+    playerInv.container = &container;
+
+    int fakeLevel = 77;
+    FakeLocalPlayer player{};
+    player.setLevel(&fakeLevel);
+    player.setInventory(&playerInv);
+
+    FakeShaderColor shaderColor{};
+    FakeScreenContext screenContext{};
+    screenContext.colorHolder = &shaderColor;
+
+    FakeUiRenderContext invCtx{};
+    invCtx.vtable = g_uiContextVtable.data();
+    invCtx.client = g_fakeClientInstance;
+    invCtx.screenContext = &screenContext;
+
+    FakeUiRenderContext hudCtx{};
+    hudCtx.vtable = g_uiContextVtable.data();
+    hudCtx.client = g_fakeClientInstance;
+    hudCtx.screenContext = &screenContext;
+
+    ItemHighlighterModule mod;
+    mod.enabled = true;
+    mod.onInit();
+
+    // Tick 1: baseline snapshot.
+    mod.onPlayerTick(&player);
+    assert(!mod.hasMarkedSlots());
+
+    // Simulate opening Survival Inventory where ContainerScreenControllerOpen
+    // NEVER fires! Even on an EMPTY slot control in Pocket UI, InventoryItemRenderer
+    // detects "#collection_name" = "combined_hotbar_and_inventory_items".
+    FakePropertyBag pocketBag{};
+    pocketBag.root.kind = FakeJsonValue::Object;
+    pocketBag.root.members["#collection_name"] =
+        FakeJsonValue{FakeJsonValue::String, "combined_hotbar_and_inventory_items", 0, {}};
+
+    FakeUIControl emptyInvSlotCtrl{};
+    emptyInvSlotCtrl.pos[0] = 100.0f;
+    emptyInvSlotCtrl.pos[1] = 100.0f;
+    emptyInvSlotCtrl.size[0] = 16.0f;
+    emptyInvSlotCtrl.size[1] = 16.0f;
+    emptyInvSlotCtrl.propertyBag = &pocketBag;
+
+    FakeInventoryItemRenderer emptyItemRenderer{}; // mItemCounter == nullptr!
+    inventoryItemRendererDetour(&emptyItemRenderer, &invCtx, g_fakeClientInstance, &emptyInvSlotCtrl, 0);
+    uiRenderContextFinishDetour(&invCtx);
+    assert(mod.isContainerOpen());
+
+    // Move cobble from slot 1 -> slot 15 and split half into slot 16 while inventory is open.
+    nowMs += 50ULL;
+    stacks[1].clear();
+    stacks[15].set(&cobbleCounter, 16);
+    stacks[16].set(&cobbleCounter, 16);
+    mod.onPlayerTick(&player);
+    assert(!mod.hasMarkedSlots()); // ZERO stars on moved/split items!
+
+    // Also test controller-driven shift-click (handleAutoPlace) and getSelectedSlotInfo
+    // without ScreenStateEvent(Opened): moving sword from slot 0 -> slot 20 must NOT mark!
+    int fakeInvController = 123;
+    handleAutoPlaceDetour(&fakeInvController, 64, "hotbar_items", 0);
+    nowMs += 50ULL;
+    stacks[0].clear();
+    stacks[20].set(&swordCounter, 1);
+    mod.onPlayerTick(&player);
+    assert(!mod.hasMarkedSlots());
+
+    // Close inventory via HUD-only frames fallback (simulating Dtor never firing either!).
+    FakeUIControl hotbarCtrl{};
+    hotbarCtrl.pos[0] = 110.0f;
+    hotbarCtrl.pos[1] = 218.0f;
+    hotbarCtrl.size[0] = 180.0f;
+    hotbarCtrl.size[1] = 20.0f;
+
+    nowMs += 300ULL;
+    for (int f = 0; f < ih::kHudOnlyFramesBeforeUiClose; ++f) {
+        hotBarSlotsRendererDetour(nullptr, &hudCtx, g_fakeClientInstance, &hotbarCtrl, 0);
+        uiRenderContextFinishDetour(&hudCtx);
+        nowMs += 16ULL;
+    }
+    assert(!mod.isContainerOpen());
+
+    // After grace window expires, a real ground pickup into slot 2 DOES get marked!
+    nowMs += ih::kContainerEditGraceMs + 50ULL;
+    stacks[2].set(&cobbleCounter, 4);
+    mod.onPlayerTick(&player);
+    assert(mod.hasMarkedSlots());
+
+    g_clockOverrideMs = nullptr;
 }
 
 void testConfigRoundTrip() {
@@ -653,6 +833,8 @@ int main() {
     testGeometryAndFallbackSlotResolver();
     testArm64BlDecoder();
     testEndToEndProductionRenderAndEvents();
+    testContainerActivityStateMachine();
+    testMovingItemsInInventoryNeverCreatesStars();
     testConfigRoundTrip();
     std::cout << "itemhighlighter_test passed\n";
     return 0;
