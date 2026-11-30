@@ -153,6 +153,9 @@ int s_viewportH = 0;
 
 // Cached expensive tick-thread queries.
 Clock::time_point s_lastClientTick{};
+const void* s_prevFeetPlayer = nullptr;
+bool s_hasPrevFeetY = false;
+float s_prevFeetY = 0.0f;
 Clock::time_point s_lastEntityScan{};
 Clock::time_point s_lastHighestScan{};
 int s_cachedHighestBx = 0x7FFFFFFF;
@@ -183,6 +186,32 @@ template <typename T>
 bool readField(const void* base, std::uintptr_t offset, T& out) noexcept {
     if (!isValidPtr(base)) return false;
     std::memcpy(&out, reinterpret_cast<const std::byte*>(base) + offset, sizeof(T));
+    return true;
+}
+
+// Reads the actor's exact feet position from AABBShapeComponent::mAABB.
+// On Bedrock, LocalPlayer's StateVectorComponent::mPosition.y is the eye/head
+// position (~feetY + 1.62 when standing, +1.27 sneaking, +0.4 swimming), whereas
+// AABB.min.y is always the exact feet Y matching vanilla Coordinates & Java F3.
+bool readActorFeetPosition(const void* actor, bedrocktools::sdk::Vec3& outFeet) noexcept {
+    constexpr std::size_t kAabbCompOffset =
+        off::Actor::mStateVectorComponent + off::BuiltInActorComponents::mAABBShapeComponent;
+    void* aabbComp = nullptr;
+    if (!readField(actor, kAabbCompOffset, aabbComp) || !isValidPtr(aabbComp)) return false;
+    bedrocktools::sdk::AABB box{};
+    if (!readField(aabbComp, off::AABBShapeComponent::mAABB, box)) return false;
+    if (!std::isfinite(box.min.x) || !std::isfinite(box.min.y) || !std::isfinite(box.min.z) ||
+        !std::isfinite(box.max.x) || !std::isfinite(box.max.y) || !std::isfinite(box.max.z)) {
+        return false;
+    }
+    if (!(box.max.x > box.min.x) || !(box.max.y > box.min.y) || !(box.max.z > box.min.z)) {
+        return false;
+    }
+    outFeet = bedrocktools::sdk::Vec3{
+        (box.min.x + box.max.x) * 0.5f,
+        box.min.y,
+        (box.min.z + box.max.z) * 0.5f
+    };
     return true;
 }
 
@@ -508,7 +537,13 @@ void handleLocalPlayerTick(const bedrocktools::events::LocalPlayerTickEvent& ev)
     snap.minecraftVersion = bedrocktools::core::gamehooks::gameVersion();
     if (snap.minecraftVersion.empty()) snap.minecraftVersion = "1.26.60";
 
-    // Position & velocity from StateVectorComponent.
+    // Position & velocity:
+    //   X/Z come directly from StateVectorComponent::mPosition (fallback AABB center).
+    //   Y comes from AABBShapeComponent::mAABB.min.y (exact feet Y, matching vanilla
+    //   Show Coordinates and Java/BetterF3 instead of Bedrock's eye-height mPosition.y).
+    bedrocktools::sdk::Vec3 aabbFeet{};
+    const bool hasAabbFeet = readActorFeetPosition(player, aabbFeet);
+
     void* stateVec = nullptr;
     if (readField(player, off::Actor::mStateVectorComponent, stateVec) && isValidPtr(stateVec)) {
         bedrocktools::sdk::Vec3 pos{};
@@ -517,7 +552,7 @@ void handleLocalPlayerTick(const bedrocktools::events::LocalPlayerTickEvent& ev)
             std::isfinite(pos.x) && std::isfinite(pos.y) && std::isfinite(pos.z)) {
             snap.hasPlayer = true;
             snap.posX = pos.x;
-            snap.posY = pos.y;
+            snap.posY = hasAabbFeet ? aabbFeet.y : pos.y;
             snap.posZ = pos.z;
             if (readField(stateVec, off::StateVectorComponent::mPreviousPosition, prev) &&
                 std::isfinite(prev.x) && std::isfinite(prev.y) && std::isfinite(prev.z)) {
@@ -526,6 +561,23 @@ void handleLocalPlayerTick(const bedrocktools::events::LocalPlayerTickEvent& ev)
                 snap.velZ = (pos.z - prev.z) * 20.0f;
             }
         }
+    }
+    if (!snap.hasPlayer && hasAabbFeet) {
+        snap.hasPlayer = true;
+        snap.posX = aabbFeet.x;
+        snap.posY = aabbFeet.y;
+        snap.posZ = aabbFeet.z;
+    }
+    if (hasAabbFeet) {
+        if (s_hasPrevFeetY && s_prevFeetPlayer == player) {
+            const float dy = aabbFeet.y - s_prevFeetY;
+            if (std::isfinite(dy) && std::fabs(dy) < 50.0f) {
+                snap.velY = dy * 20.0f;
+            }
+        }
+        s_prevFeetPlayer = player;
+        s_prevFeetY = aabbFeet.y;
+        s_hasPrevFeetY = true;
     }
 
     // Rotation (x = pitch, y = yaw).

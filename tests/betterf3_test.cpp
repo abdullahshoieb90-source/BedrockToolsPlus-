@@ -34,6 +34,7 @@ alignas(8) std::byte g_fakeLevelBuf[1024]{};
 alignas(8) std::byte g_fakeWeatherBuf[128]{};
 alignas(8) std::byte g_fakeDimensionBuf[512]{};
 alignas(8) std::byte g_fakeStateVecBuf[64]{};
+alignas(8) std::byte g_fakeAabbBuf[64]{};
 alignas(8) std::byte g_fakeRotBuf[32]{};
 alignas(8) std::byte g_fakePlayerBuf[0xC00]{};
 alignas(8) std::byte g_fakeTargetMobBuf[0xC00]{};
@@ -414,19 +415,26 @@ void testProductionModuleEndToEnd() {
     std::memcpy(g_fakeDimensionBuf + off::Dimension::mBlockSource, &bsPtr, sizeof(bsPtr));
     std::memcpy(g_fakeDimensionBuf + off::Dimension::mWeather, &weatherPtr, sizeof(weatherPtr));
 
-    // Player position (100.5, 65.0, -20.25), prev (100.25, 65.0, -20.25) -> vx = 5.0 m/s.
-    const bedrocktools::sdk::Vec3 pos{100.5f, 65.0f, -20.25f};
-    const bedrocktools::sdk::Vec3 prev{100.25f, 65.0f, -20.25f};
+    // Player StateVectorComponent holds eye-height Y (66.62 = feet 65.0 + 1.62),
+    // while AABBShapeComponent holds exact feet Y (min.y = 65.0).
+    const bedrocktools::sdk::Vec3 pos{100.5f, 66.62f, -20.25f};
+    const bedrocktools::sdk::Vec3 prev{100.25f, 66.62f, -20.25f};
     std::memcpy(g_fakeStateVecBuf + off::StateVectorComponent::mPosition, &pos, sizeof(pos));
     std::memcpy(g_fakeStateVecBuf + off::StateVectorComponent::mPreviousPosition, &prev, sizeof(prev));
+    std::memset(g_fakeAabbBuf, 0, sizeof(g_fakeAabbBuf));
+    const bedrocktools::sdk::AABB playerBox{{100.2f, 65.0f, -20.55f}, {100.8f, 66.8f, -19.95f}};
+    std::memcpy(g_fakeAabbBuf + off::AABBShapeComponent::mAABB, &playerBox, sizeof(playerBox));
     const bedrocktools::sdk::Vec2 rot{-15.0f, 180.0f}; // pitch -15, yaw 180 (North)
     std::memcpy(g_fakeRotBuf, &rot, sizeof(rot));
 
     void* svPtr = g_fakeStateVecBuf;
+    void* aabbPtr = g_fakeAabbBuf;
     void* rotPtr = g_fakeRotBuf;
     void* dimPtr = g_fakeDimensionBuf;
     void* lvlPtr = g_fakeLevelBuf;
     std::memcpy(g_fakePlayerBuf + off::Actor::mStateVectorComponent, &svPtr, sizeof(svPtr));
+    std::memcpy(g_fakePlayerBuf + off::Actor::mStateVectorComponent + off::BuiltInActorComponents::mAABBShapeComponent,
+                &aabbPtr, sizeof(aabbPtr));
     std::memcpy(g_fakePlayerBuf + off::Actor::mActorRotationComponent, &rotPtr, sizeof(rotPtr));
     std::memcpy(g_fakePlayerBuf + off::Actor::mDimension, &dimPtr, sizeof(dimPtr));
     std::memcpy(g_fakePlayerBuf + off::Actor::mLevel, &lvlPtr, sizeof(lvlPtr));
@@ -470,7 +478,19 @@ void testProductionModuleEndToEnd() {
     const auto snap = mod.currentSnapshot();
     assert(snap.hasPlayer);
     assert(near(snap.posX, 100.5f));
+    assert(near(snap.posY, 65.0f)); // exact feet Y from AABB.min.y, not eye height 66.62
+    assert(near(snap.posZ, -20.25f));
     assert(near(snap.velX, 5.0f));
+
+    // Sneaking drops StateVector eye Y by 0.35 while feet Y stays 65.0 -> posY stays 65.0 and velY == 0.
+    const bedrocktools::sdk::Vec3 sneakPos{100.5f, 66.27f, -20.25f};
+    const bedrocktools::sdk::AABB sneakBox{{100.2f, 65.0f, -20.55f}, {100.8f, 66.5f, -19.95f}};
+    std::memcpy(g_fakeStateVecBuf + off::StateVectorComponent::mPosition, &sneakPos, sizeof(sneakPos));
+    std::memcpy(g_fakeAabbBuf + off::AABBShapeComponent::mAABB, &sneakBox, sizeof(sneakBox));
+    bedrocktools::events::bus().publish(tickEv);
+    const auto sneakSnap = mod.currentSnapshot();
+    assert(near(sneakSnap.posY, 65.0f));
+    assert(near(sneakSnap.velY, 0.0f));
     assert(snap.biomeId == "savanna");
     assert(snap.hasLight && snap.lightLevel == 15);
     assert(snap.hasHighestBlock && snap.highestBlockY == 72);
