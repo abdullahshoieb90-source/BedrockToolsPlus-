@@ -158,6 +158,8 @@ enum class SignatureId : std::uint16_t {
     ContainerScreenControllerHandleSelectSlot,
     ContainerScreenControllerGetSelectedSlotInfo,
     InventoryItemRendererRenderInternal,
+    CameraPortalDistortionTick,
+    DimensionTransitionTickPortal,
     Count
 };
 

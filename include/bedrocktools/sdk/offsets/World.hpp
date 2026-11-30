@@ -107,6 +107,24 @@ inline constexpr std::size_t mAABB = 0;
 namespace Level {
 inline constexpr std::size_t mActorManager = 0x478;
 inline constexpr std::size_t mHitResultWrapper = 0x1D0;
+inline constexpr std::size_t mPortalForcer = 0x180;
+}
+
+namespace PortalForcer {
+inline constexpr std::size_t mLevel = 0x28;
+inline constexpr std::size_t mDimListHead = 0xA40;
+inline constexpr std::size_t mDimCount = 0xA48;
+inline constexpr std::size_t DimNodeNext = 0x00;
+inline constexpr std::size_t DimNodeDimId = 0x10;
+inline constexpr std::size_t DimNodeRecordHead = 0x28;
+inline constexpr std::size_t DimNodeRecordCount = 0x30;
+inline constexpr std::size_t RecordNext = 0x00;
+inline constexpr std::size_t RecordTpX = 0x10;
+inline constexpr std::size_t RecordTpY = 0x14;
+inline constexpr std::size_t RecordTpZ = 0x18;
+inline constexpr std::size_t RecordSpan = 0x1C;
+inline constexpr std::size_t RecordXInc = 0x20;
+inline constexpr std::size_t RecordZInc = 0x24;
 }
 
 namespace GameMode {

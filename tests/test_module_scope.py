@@ -21,7 +21,7 @@ class ModuleScopeTest(unittest.TestCase):
             "InventoryHudModule", "ArmorModule", "PaperDollModule",
             "JumpCircleModule", "DamageCircleModule", "HitRangeModule",
             "ProjectileTrajectoryModule", "AutoBowModule", "ItemHighlighterModule",
-            "BetterF3Module",
+            "BetterF3Module", "ImmersivePortalsModule",
         ])
 
     def test_only_plus_module_implementations_are_built(self):
@@ -38,7 +38,7 @@ class ModuleScopeTest(unittest.TestCase):
             "hud/betterf3.cpp", "visual/hitbox.cpp",
             "visual/blockoutline.cpp", "visual/wings.cpp", "visual/jumpcircle.cpp",
             "visual/damagecircle.cpp", "visual/hitrange.cpp", "visual/trajectory.cpp",
-            "visual/itemhighlighter.cpp",
+            "visual/itemhighlighter.cpp", "visual/immersiveportals.cpp",
         })
         self.assertFalse((ROOT / "src/launcher/OverlayBridge.cpp").exists())
         runtime = (ROOT / "src/core/Runtime.cpp").read_text()

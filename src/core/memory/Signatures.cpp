@@ -160,6 +160,8 @@ const std::array<SignatureDefinition, SignatureCount> definitions{{
     SignatureDefinition{SignatureId::ContainerScreenControllerHandleSelectSlot, "FD 7B BD A9 F6 57 01 A9 F4 4F 02 A9 FD 03 00 91 F3 03 00 AA 00 E0 31 91 F5 03 02 2A F6 03 01 AA ? ? ? ? 28 00 80 52 69 02 40 F9 E0 03 13 AA 68 AA 35 39 28 ED 40 F9 00 01 3F D6"},
     SignatureDefinition{SignatureId::ContainerScreenControllerGetSelectedSlotInfo, "FD 7B BD A9 F5 0B 00 F9 F4 4F 02 A9 FD 03 00 91 ? ? ? ? ? ? ? ? F4 03 00 AA 22 18 40 B9 ? ? ? ? 93 E2 31 91 F5 03 00 AA E0 03 13 AA ? ? ? ? ? ? ? ? E0 03 15 AA ? ? ? ? ? ? ? ? 88 A2 6F 39 89 FA 45 F9"},
     SignatureDefinition{SignatureId::InventoryItemRendererRenderInternal, "EC 0F 17 FC EB 2B 01 6D E9 23 02 6D FD 7B 03 A9 FC 6F 04 A9 FA 67 05 A9 F8 5F 06 A9 F6 57 07 A9 F4 4F 08 A9 FD C3 00 91 FF 03 06 D1 5A D0 3B D5"},
+    SignatureDefinition{SignatureId::CameraPortalDistortionTick, "FF 03 03 D1 EA 23 00 FD E9 23 05 6D FD 7B 06 A9 FC 6F 07 A9 FA 67 08 A9 F8 5F 09 A9 F6 57 0A A9 F4 4F 0B A9 FD 83 01 91 54 D0 3B D5 F3 03 00 AA"},
+    SignatureDefinition{SignatureId::DimensionTransitionTickPortal, "FF C3 02 D1 FD 7B 05 A9 FC 6F 06 A9 FA 67 07 A9 F8 5F 08 A9 F6 57 09 A9 F4 4F 0A A9 FD 43 01 91 48 D0 3B D5 F4 03 01 AA F3 03 00 AA E8 03 00 F9"},
 }};
 
 #ifdef BEDROCKTOOLS_TRAJECTORY_ONLY
@@ -242,6 +244,34 @@ bool shouldResolveSignature(SignatureId id) noexcept {
             return false;
     }
 }
+#elif defined(BEDROCKTOOLS_IMMERSIVEPORTALS_ONLY)
+bool shouldResolveSignature(SignatureId id) noexcept {
+    switch (id) {
+        case SignatureId::NormalTick:
+        case SignatureId::LevelDtor:
+        case SignatureId::ServerPlayerNormalTick:
+        case SignatureId::ServerPlayerDtor:
+        case SignatureId::LocalPlayerChangeDimension:
+        case SignatureId::ContainerScreenControllerOpen:
+        case SignatureId::ContainerScreenControllerDtor:
+        case SignatureId::ChatScreenOpen:
+        case SignatureId::ChatScreenDtor:
+        case SignatureId::RenderLevel:
+        case SignatureId::TessellatorBegin:
+        case SignatureId::TessellatorColor:
+        case SignatureId::TessellatorVertex:
+        case SignatureId::MeshHelpersRenderMeshImmediately:
+        case SignatureId::MeshHelpersRenderMeshImmediately2:
+        case SignatureId::RenderMaterialGroupCommon:
+        case SignatureId::BlockSourceGetBlock:
+        case SignatureId::BlockSourceGetBrightness:
+        case SignatureId::CameraPortalDistortionTick:
+        case SignatureId::DimensionTransitionTickPortal:
+            return true;
+        default:
+            return false;
+    }
+}
 #endif
 }
 
@@ -250,7 +280,7 @@ bool resolveAll(std::string_view libraryName) {
     std::vector<std::string> patterns;
     patterns.reserve(definitions.size());
     for (const auto& definition : definitions) {
-#if defined(BEDROCKTOOLS_TRAJECTORY_ONLY) || defined(BEDROCKTOOLS_ITEMHIGHLIGHTER_ONLY) || defined(BEDROCKTOOLS_BETTERF3_ONLY)
+#if defined(BEDROCKTOOLS_TRAJECTORY_ONLY) || defined(BEDROCKTOOLS_ITEMHIGHLIGHTER_ONLY) || defined(BEDROCKTOOLS_BETTERF3_ONLY) || defined(BEDROCKTOOLS_IMMERSIVEPORTALS_ONLY)
         if (!shouldResolveSignature(definition.id)) continue;
 #endif
         if (!definition.pattern.empty()) patterns.emplace_back(definition.pattern);
@@ -259,7 +289,7 @@ bool resolveAll(std::string_view libraryName) {
     addresses.fill(0);
     bool any = false;
     for (const auto& definition : definitions) {
-#if defined(BEDROCKTOOLS_TRAJECTORY_ONLY) || defined(BEDROCKTOOLS_ITEMHIGHLIGHTER_ONLY) || defined(BEDROCKTOOLS_BETTERF3_ONLY)
+#if defined(BEDROCKTOOLS_TRAJECTORY_ONLY) || defined(BEDROCKTOOLS_ITEMHIGHLIGHTER_ONLY) || defined(BEDROCKTOOLS_BETTERF3_ONLY) || defined(BEDROCKTOOLS_IMMERSIVEPORTALS_ONLY)
         if (!shouldResolveSignature(definition.id)) continue;
 #endif
         std::uintptr_t address = 0;

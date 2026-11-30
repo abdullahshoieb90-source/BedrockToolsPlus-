@@ -4,10 +4,10 @@
 #include "core/memory/Hooks.hpp"
 #include <bedrocktools/events/EventBus.hpp>
 #include <bedrocktools/memory/Signatures.hpp>
-#if !defined(BEDROCKTOOLS_TRAJECTORY_ONLY) && !defined(BEDROCKTOOLS_ITEMHIGHLIGHTER_ONLY)
+#if !defined(BEDROCKTOOLS_TRAJECTORY_ONLY) && !defined(BEDROCKTOOLS_ITEMHIGHLIGHTER_ONLY) && !defined(BEDROCKTOOLS_IMMERSIVEPORTALS_ONLY)
 #include <EGL/egl.h>
 #endif
-#if !defined(BEDROCKTOOLS_TRAJECTORY_ONLY) && !defined(BEDROCKTOOLS_ITEMHIGHLIGHTER_ONLY) && !defined(BEDROCKTOOLS_BETTERF3_ONLY)
+#if !defined(BEDROCKTOOLS_TRAJECTORY_ONLY) && !defined(BEDROCKTOOLS_ITEMHIGHLIGHTER_ONLY) && !defined(BEDROCKTOOLS_BETTERF3_ONLY) && !defined(BEDROCKTOOLS_IMMERSIVEPORTALS_ONLY)
 #include <bedrocktools/sdk/offsets/UI.hpp>
 #endif
 #include <array>
@@ -46,14 +46,14 @@ bool hookSignature(SignatureId id, void* detour, Function** original) {
     return true;
 }
 
-#ifndef BEDROCKTOOLS_TRAJECTORY_ONLY
+#if !defined(BEDROCKTOOLS_TRAJECTORY_ONLY) && !defined(BEDROCKTOOLS_IMMERSIVEPORTALS_ONLY)
 using ClientInstanceUpdateFn = void*(*)(void*, bool);
 using ContainerSlotSelectedFn = std::uint32_t(*)(void*, const std::string&, int);
 ClientInstanceUpdateFn clientUpdateOriginal = nullptr;
 ContainerSlotSelectedFn containerSlotSelectedOriginal = nullptr;
 #endif
 
-#if !defined(BEDROCKTOOLS_TRAJECTORY_ONLY) && !defined(BEDROCKTOOLS_ITEMHIGHLIGHTER_ONLY)
+#if !defined(BEDROCKTOOLS_TRAJECTORY_ONLY) && !defined(BEDROCKTOOLS_ITEMHIGHLIGHTER_ONLY) && !defined(BEDROCKTOOLS_IMMERSIVEPORTALS_ONLY)
 using VersionStringFn = std::string(*)(void*);
 using EglSwapBuffersFn = EGLBoolean(*)(EGLDisplay, EGLSurface);
 VersionStringFn versionOriginal = nullptr;
@@ -75,7 +75,7 @@ std::string versionDetour(void* self) {
 }
 #endif
 
-#if !defined(BEDROCKTOOLS_TRAJECTORY_ONLY) && !defined(BEDROCKTOOLS_ITEMHIGHLIGHTER_ONLY) && !defined(BEDROCKTOOLS_BETTERF3_ONLY)
+#if !defined(BEDROCKTOOLS_TRAJECTORY_ONLY) && !defined(BEDROCKTOOLS_ITEMHIGHLIGHTER_ONLY) && !defined(BEDROCKTOOLS_BETTERF3_ONLY) && !defined(BEDROCKTOOLS_IMMERSIVEPORTALS_ONLY)
 struct InteractionResultValue {
     std::uint8_t value;
 };
@@ -161,7 +161,7 @@ void tickDetour(void* actor) {
     bus().publish(event);
 }
 
-#if !defined(BEDROCKTOOLS_TRAJECTORY_ONLY) && !defined(BEDROCKTOOLS_ITEMHIGHLIGHTER_ONLY) && !defined(BEDROCKTOOLS_BETTERF3_ONLY)
+#if !defined(BEDROCKTOOLS_TRAJECTORY_ONLY) && !defined(BEDROCKTOOLS_ITEMHIGHLIGHTER_ONLY) && !defined(BEDROCKTOOLS_BETTERF3_ONLY) && !defined(BEDROCKTOOLS_IMMERSIVEPORTALS_ONLY)
 bool gameModeStartDestroyBlockDetour(void* gameMode, const void* position, std::uint8_t face, bool* destroyed) {
     GameModeActionScope scope{GameModeType::GameMode, gameMode};
     const bool result = gameModeStartDestroyBlockOriginal ? gameModeStartDestroyBlockOriginal(gameMode, position, face, destroyed) : false;
@@ -263,7 +263,7 @@ bool gameModeAttackDetour(void* gameMode, void* target, bool playPredictiveSound
 }
 #endif
 
-#ifndef BEDROCKTOOLS_TRAJECTORY_ONLY
+#if !defined(BEDROCKTOOLS_TRAJECTORY_ONLY) && !defined(BEDROCKTOOLS_IMMERSIVEPORTALS_ONLY)
 void* clientUpdateDetour(void* clientInstance, bool value) {
     if (clientInstance) currentClientInstance.store(clientInstance, std::memory_order_release);
     void* result = clientUpdateOriginal ? clientUpdateOriginal(clientInstance, value) : nullptr;
@@ -307,7 +307,7 @@ void* chatCloseDetour(void* a0, void* a1, void* a2, void* a3, void* a4, void* a5
     return chatCloseOriginal ? chatCloseOriginal(a0, a1, a2, a3, a4, a5, a6, a7) : nullptr;
 }
 
-#if !defined(BEDROCKTOOLS_TRAJECTORY_ONLY) && !defined(BEDROCKTOOLS_ITEMHIGHLIGHTER_ONLY)
+#if !defined(BEDROCKTOOLS_TRAJECTORY_ONLY) && !defined(BEDROCKTOOLS_ITEMHIGHLIGHTER_ONLY) && !defined(BEDROCKTOOLS_IMMERSIVEPORTALS_ONLY)
 EGLBoolean swapBuffersDetour(EGLDisplay display, EGLSurface surface) {
     if (eglGetCurrentContext() != EGL_NO_CONTEXT) {
         FrameEvent event;
@@ -341,7 +341,7 @@ bool install() {
     hookSignature(SignatureId::ContainerScreenControllerDtor, reinterpret_cast<void*>(containerCloseDetour), &containerCloseOriginal);
     hookSignature(SignatureId::ChatScreenOpen, reinterpret_cast<void*>(chatOpenDetour), &chatOpenOriginal);
     hookSignature(SignatureId::ChatScreenDtor, reinterpret_cast<void*>(chatCloseDetour), &chatCloseOriginal);
-#ifdef BEDROCKTOOLS_TRAJECTORY_ONLY
+#if defined(BEDROCKTOOLS_TRAJECTORY_ONLY) || defined(BEDROCKTOOLS_IMMERSIVEPORTALS_ONLY)
     installed = tickOriginal != nullptr;
 #elif defined(BEDROCKTOOLS_ITEMHIGHLIGHTER_ONLY)
     hookSignature(SignatureId::ClientInstanceUpdate, reinterpret_cast<void*>(clientUpdateDetour), &clientUpdateOriginal);
@@ -392,7 +392,7 @@ void* clientInstance() {
 }
 
 std::string gameVersion() {
-#if !defined(BEDROCKTOOLS_TRAJECTORY_ONLY) && !defined(BEDROCKTOOLS_ITEMHIGHLIGHTER_ONLY)
+#if !defined(BEDROCKTOOLS_TRAJECTORY_ONLY) && !defined(BEDROCKTOOLS_ITEMHIGHLIGHTER_ONLY) && !defined(BEDROCKTOOLS_IMMERSIVEPORTALS_ONLY)
     std::lock_guard lock(gameVersionMutex);
     return cachedGameVersion;
 #else

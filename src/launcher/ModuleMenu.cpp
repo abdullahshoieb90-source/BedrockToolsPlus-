@@ -213,6 +213,15 @@ void registerModulesWithLauncher() {
                     if (kLower.find("cps") != std::string::npos) {
                         minVal = 1;
                         maxVal = 30;
+                    } else if (kLower == "renderdepth") {
+                        minVal = 6;
+                        maxVal = 28;
+                    } else if (kLower == "portalrange") {
+                        minVal = 8;
+                        maxVal = 40;
+                    } else if (kLower == "maxportals") {
+                        minVal = 1;
+                        maxVal = 6;
                     } else if (kLower.find("time") != std::string::npos) {
                         maxVal = 24000;
                     } else if (kLower.find("red") != std::string::npos ||
@@ -278,6 +287,10 @@ void registerModulesWithLauncher() {
                     // BetterF3 slide-in/slide-out speed multiplier.
                     minVal = 0.2f;
                     maxVal = 3.0f;
+                } else if (kLower == "portalshimmer") {
+                    // Immersive Portals glass shimmer intensity (0 = crystal clear).
+                    minVal = 0.0f;
+                    maxVal = 0.4f;
                 } else if (kLower.find("scale") != std::string::npos) {
                     minVal = 0.1f;
                     maxVal = 5.0f;

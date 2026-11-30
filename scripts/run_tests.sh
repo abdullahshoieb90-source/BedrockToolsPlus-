@@ -45,7 +45,7 @@ for source in "${root}"/tests/*_test.cpp; do
             extra+=(-I "${root}/tests/fakepl" -I "${root}/tests/fakejson")
             extra_srcs+=("${root}/src/core/events/Events.cpp")
             ;;
-        blockoutline_test)
+        blockoutline_test|immersiveportals_test)
             # Includes the production renderer with host substitutes for the
             # preloader hook API and the small JSON surface used by configs.
             extra+=(-I "${root}/tests/fakepl" -I "${root}/tests/fakejson")
