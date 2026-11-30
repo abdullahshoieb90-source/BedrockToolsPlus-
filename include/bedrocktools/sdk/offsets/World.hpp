@@ -8,12 +8,18 @@ namespace bedrocktools::sdk::offsets {
 namespace Player {
 inline constexpr std::size_t mName = 0xB28;
 inline constexpr std::size_t mSkin = 0xA18;
-// Player-owned GameMode pointer on the supported 1.26.60 client. The two
-// older positions are kept as candidates for minor game patches; readers must
-// validate the pointed-to object's vtable before using any of them.
-inline constexpr std::size_t mGameMode = 0xAC8;
-inline constexpr std::size_t mGameModeLegacy = 0xAA0;
+// Player-owned GameMode pointer on the supported 1.26.60 client (verified from
+// Player::getGameMode @ 0x1020A1F8, Player::setPlayerGameType @ 0x101ED5F4,
+// and Player::~Player @ 0x101EE1C0). Older positions are kept as candidates for
+// minor game patches; readers must validate the pointed-to object before use.
+inline constexpr std::size_t mGameMode = 0xA08;
+inline constexpr std::size_t mGameModeLegacy = 0xAC8;
 inline constexpr std::size_t mGameModeAlt = 0xAB8;
+}
+
+namespace GameMode {
+// Back-pointer to the owning Player (verified from GameMode::useItem @ 0x100A0CEC).
+inline constexpr std::size_t mPlayer = 0x8;
 }
 
 namespace Mob {

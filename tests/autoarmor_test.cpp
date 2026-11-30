@@ -211,6 +211,7 @@ struct FakeFillingContainer {
 
 struct FakeGameMode {
     void* vtablePtr = nullptr;
+    void* ownerPlayer = nullptr; // +0x08 == off::GameMode::mPlayer
     void* vtable[24]{};
     FakeFillingContainer* armor = nullptr;
     FakeFillingContainer* inv = nullptr;
@@ -245,6 +246,7 @@ struct FakeGameMode {
         vtablePtr = vtable;
     }
 };
+static_assert(offsetof(FakeGameMode, ownerPlayer) == off::GameMode::mPlayer);
 
 struct FakePlayer {
     alignas(8) std::array<std::byte, 0xC00> bytes{};
@@ -267,6 +269,7 @@ struct FakePlayer {
         writeAt(bytes.data(), off::Player::mGameMode, static_cast<void*>(&gameMode));
         writeAt(invProxy.data(), off::Inventory::PlayerInventorySelectedSlot, std::int32_t{0});
         writeAt(invProxy.data(), off::Inventory::PlayerInventoryContainer, inv.ptr());
+        gameMode.ownerPlayer = bytes.data();
         gameMode.armor = &armor;
         gameMode.inv = &inv;
         gameMode.selectedSlotPtr = reinterpret_cast<int*>(
@@ -295,13 +298,29 @@ void* fakeArmorContainerOverride(void* player) {
     return nullptr;
 }
 
+struct alignas(8) FakeContainerMapNode {
+    void* next = nullptr;                   // +0x00
+    std::size_t hash = 0;                   // +0x08
+    LibcxxStringBox key;                    // +0x10 (24 bytes)
+    void* controllerPtr = nullptr;          // +0x28
+    void* controlBlock = nullptr;           // +0x30
+
+    FakeContainerMapNode(std::string_view name, void* ctrl) noexcept
+        : key(name), controllerPtr(ctrl) {}
+};
+static_assert(offsetof(FakeContainerMapNode, next) == off::Inventory::ContainerMapNodeNext);
+static_assert(offsetof(FakeContainerMapNode, key) == off::Inventory::ContainerMapNodeKey);
+static_assert(offsetof(FakeContainerMapNode, controllerPtr) == off::Inventory::ContainerMapNodeControllerPtr);
+
 // Fake ContainerManagerController + ContainerScreenController supporting both
 // Classic UI ("hotbar_items"+"inventory_items") and Pocket UI ("combined_hotbar_and_inventory_items")
-// AND simulating Bedrock's EMPTY_ITEM return for empty slots.
+// AND simulating Bedrock's EMPTY_ITEM return for empty slots and client mSimulation == nullptr.
 struct FakeContainerManager {
     alignas(8) std::array<std::byte, 0x100> bytes{};
     void* vtable[36]{};
-    int dummyNetManager = 1;
+    int dummyControllerToken = 1;
+    std::vector<std::string> ownedKeyStrings;
+    std::vector<FakeContainerMapNode> mapNodes;
     FakeItemStack emptySentinel{};
     FakeItemStack cursorSlot{};
     FakeFillingContainer* armor = nullptr;   // nullptr simulates Crafting Table / Chest!
@@ -313,6 +332,24 @@ struct FakeContainerManager {
     int swapCalls = 0;
     bool allowPlaceOne = true;
     bool allowSwap = true;
+
+    void populateContainersMap(std::initializer_list<const char*> collectionNames) {
+        ownedKeyStrings.clear();
+        mapNodes.clear();
+        ownedKeyStrings.reserve(collectionNames.size());
+        mapNodes.reserve(collectionNames.size());
+        for (const char* name : collectionNames) {
+            ownedKeyStrings.emplace_back(name);
+            mapNodes.emplace_back(ownedKeyStrings.back(), &dummyControllerToken);
+        }
+        for (std::size_t i = 0; i + 1 < mapNodes.size(); ++i) {
+            mapNodes[i].next = &mapNodes[i + 1];
+        }
+        void* first = mapNodes.empty() ? nullptr : static_cast<void*>(&mapNodes[0]);
+        const std::size_t count = mapNodes.size();
+        writeAt(bytes.data(), off::Inventory::ContainerManagerControllerContainersFirstNode, first);
+        writeAt(bytes.data(), off::Inventory::ContainerManagerControllerContainersSize, count);
+    }
 
     FakeItemStack* resolveSlot(const BedrockSlotData& slot) {
         const std::string name = decodeLibcxxBox(slot.collectionName);
@@ -390,7 +427,8 @@ struct FakeContainerManager {
         vtable[off::VTable::ContainerManagerControllerHandlePlaceOne] = reinterpret_cast<void*>(&handlePlaceOne);
         vtable[off::VTable::ContainerManagerControllerHandleSwap] = reinterpret_cast<void*>(&handleSwap);
         writeAt(bytes.data(), 0, static_cast<void*>(vtable));
-        writeAt(bytes.data(), off::Inventory::ContainerManagerControllerNetManager, static_cast<void*>(&dummyNetManager));
+        // Mirror real Bedrock 1.26.60.X Android client where mSimulation (+0x88) is nullptr.
+        writeAt(bytes.data(), off::Inventory::ContainerManagerControllerSimulation, static_cast<void*>(nullptr));
     }
 
     void* ptr() { return bytes.data(); }
@@ -804,8 +842,9 @@ void testConfigPersistenceAndMenuCallbacks() {
 
     nlohmann::json saved;
     mod.saveConfig(saved);
-    assert(saved["mode"].get<std::string>() == "Inventory Only,Smart,Inventory Only,Hotbar Only");
-    assert(saved["enchantPriority"].get<std::string>() == "Blast,Balanced,Protection,Blast,Fire,Projectile");
+    // LeviLauncher ConfigType::Radio requires numeric "<selectedIndex>,<opt0>,<opt1>,...".
+    assert(saved["mode"].get<std::string>() == "1,Smart,Inventory Only,Hotbar Only");
+    assert(saved["enchantPriority"].get<std::string>() == "2,Balanced,Protection,Blast,Fire,Projectile");
     assert(saved["equipDelayMs"].get<int>() == 250);
     assert(saved["minDurabilityPercent"].get<int>() == 15);
 
@@ -823,12 +862,232 @@ void testConfigPersistenceAndMenuCallbacks() {
     assert(cfg.equipWhileUsingItem);
     assert(!cfg.preferThorns);
 
+    // Verify numeric index radio updates (as sent by LeviLauncher) and legacy label configs.
+    assert(restored.onMenuConfigChanged("mode", "0"));
+    assert(restored.snapshotConfig().mode == aa::OperatingMode::Smart);
+    assert(restored.onMenuConfigChanged("mode", "2"));
+    assert(restored.snapshotConfig().mode == aa::OperatingMode::HotbarOnly);
+    assert(restored.onMenuConfigChanged("enchantPriority", "4"));
+    assert(restored.snapshotConfig().enchantPriority == aa::EnchantPriority::Projectile);
+
+    nlohmann::json legacy;
+    legacy["mode"] = "Inventory Only,Smart,Inventory Only,Hotbar Only";
+    legacy["enchantPriority"] = "Fire,Balanced,Protection,Blast,Fire,Projectile";
+    restored.loadConfig(legacy);
+    assert(restored.snapshotConfig().mode == aa::OperatingMode::InventoryOnly);
+    assert(restored.snapshotConfig().enchantPriority == aa::EnchantPriority::Fire);
+
     // Out-of-range clamp check.
     assert(restored.onMenuConfigChanged("equipDelayMs", "99999"));
     assert(restored.onMenuConfigChanged("minDurabilityPercent", "-20"));
     assert(restored.snapshotConfig().equipDelayMs == aa::kMaxEquipDelayMs);
     assert(restored.snapshotConfig().minDurabilityPercent == aa::kMinDurabilityPercentMin);
-    std::cout << "[PASS] Config persistence, clamping & ModMenu callbacks\n";
+    std::cout << "[PASS] Config persistence, Radio index encoding, clamping & ModMenu callbacks\n";
+}
+
+void testRealDeviceRegressions() {
+    g_stackRawNames.clear();
+    g_nowMs = 20000ULL;
+    AutoArmorModule::resetRuntimeForTest();
+    AutoArmorModule::setClockOverrideForTest(fakeClockMs);
+    AutoArmorModule::setArmorContainerOverrideForTest(fakeArmorContainerOverride);
+
+    FakeItemDef diamondHelm("diamond_helmet", 363);
+    FakeItemDef diamondChest("diamond_chestplate", 528);
+    FakeItemDef ironBoots("iron_boots", 195);
+    FakeItemDef skeletonSkull("skeleton_skull", 0);
+
+    // Regression 1A: Garbage pointer at stale legacy offset 0xAC8 must NEVER be dereferenced
+    // when valid GameMode lives at 1.26.60.X's 0xA08.
+    {
+        FakePlayer player{};
+        g_activeFakePlayer = &player;
+        writeAt(player.bytes.data(), off::Player::mGameModeLegacy,
+                reinterpret_cast<void*>(static_cast<std::uintptr_t>(0xDEAD0000ULL)));
+        player.setSelectedSlot(0);
+        setFakeStack(player.inv.slots[3], &diamondChest, "diamond_chestplate");
+
+        AutoArmorModule mod;
+        mod.enabled = true;
+        mod.onMenuConfigChanged("mode", "0"); // Smart
+        mod.onMenuConfigChanged("equipDelayMs", "0");
+
+        mod.onLocalPlayerTick(player.ptr());
+        assert(player.selectedSlot() == 3);
+        g_nowMs += 50ULL;
+        mod.onLocalPlayerTick(player.ptr());
+        assert(player.gameMode.useCalls == 1);
+        assert(player.selectedSlot() == 0);
+        assert(fakeGetRawNameId(player.armor.slots[1].bytes.data()) == "diamond_chestplate");
+    }
+
+    // Regression 1B: Shifted GameMode offset (e.g. 0xA30 on a future patch) is discovered via
+    // bounded scan with mPlayer back-pointer validation.
+    {
+        AutoArmorModule::resetRuntimeForTest();
+        FakePlayer player{};
+        g_activeFakePlayer = &player;
+        writeAt(player.bytes.data(), off::Player::mGameMode, static_cast<void*>(nullptr));
+        writeAt(player.bytes.data(), 0xA30, static_cast<void*>(&player.gameMode));
+        player.setSelectedSlot(1);
+        setFakeStack(player.inv.slots[4], &diamondHelm, "diamond_helmet");
+
+        AutoArmorModule mod;
+        mod.enabled = true;
+        mod.onMenuConfigChanged("equipDelayMs", "0");
+
+        mod.onLocalPlayerTick(player.ptr());
+        assert(player.selectedSlot() == 4);
+        g_nowMs += 50ULL;
+        mod.onLocalPlayerTick(player.ptr());
+        assert(player.gameMode.useCalls == 1);
+        assert(player.selectedSlot() == 1);
+        assert(fakeGetRawNameId(player.armor.slots[0].bytes.data()) == "diamond_helmet");
+    }
+
+    // Regression 1C: Invalid GameMode (mPlayer back-pointer mismatch) must NOT switch hotbar or call useItem.
+    {
+        AutoArmorModule::resetRuntimeForTest();
+        FakePlayer player{};
+        g_activeFakePlayer = &player;
+        player.gameMode.ownerPlayer = nullptr;
+        player.setSelectedSlot(2);
+        setFakeStack(player.inv.slots[5], &ironBoots, "iron_boots");
+
+        AutoArmorModule mod;
+        mod.enabled = true;
+        mod.onMenuConfigChanged("equipDelayMs", "0");
+
+        mod.onLocalPlayerTick(player.ptr());
+        assert(player.selectedSlot() == 2); // did NOT flicker hotbar!
+        assert(player.gameMode.useCalls == 0);
+    }
+
+    // Regression 2 + 3A: Inventory Only works with mSimulation == nullptr (+0x88) AND populated
+    // mContainers (+0x28); Crafting Table with ALL 4 armor slots EMPTY is rejected BEFORE any transfer!
+    {
+        AutoArmorModule::resetRuntimeForTest();
+        FakePlayer player{};
+        g_activeFakePlayer = &player;
+        setFakeStack(player.inv.slots[14], &diamondChest, "diamond_chestplate");
+
+        AutoArmorModule mod;
+        mod.enabled = true;
+        mod.onMenuConfigChanged("mode", "1"); // Inventory Only
+        mod.onMenuConfigChanged("equipDelayMs", "0");
+
+        // Crafting Table: all 4 armor slots empty, mContainers lacks "armor_items".
+        FakeContainerManager tableMgr{};
+        tableMgr.armor = nullptr;
+        tableMgr.inv = &player.inv;
+        tableMgr.pocketUi = true;
+        tableMgr.populateContainersMap({
+            "combined_hotbar_and_inventory_items",
+            "crafting_input_items",
+            "crafting_output_items",
+            "cursor_items",
+        });
+        FakeContainerScreenController tableScreen(&tableMgr);
+
+        g_nowMs += 100ULL;
+        mod.onContainerTick(tableScreen.ptr());
+        assert(tableMgr.placeOneCalls == 0 && tableMgr.takeAllCalls == 0 && tableMgr.swapCalls == 0);
+        mod.onContainerLeave(tableMgr.ptr());
+
+        // Real Player Inventory (Pocket UI): mSimulation == nullptr, mContainers HAS "armor_items",
+        // AND player is wearing a non-armor skeleton_skull in helmet slot!
+        setFakeStack(player.armor.slots[0], &skeletonSkull, "skeleton_skull");
+        FakeContainerManager invMgr{};
+        invMgr.armor = &player.armor;
+        invMgr.inv = &player.inv;
+        invMgr.pocketUi = true;
+        invMgr.populateContainersMap({
+            "armor_items",
+            "combined_hotbar_and_inventory_items",
+            "cursor_items",
+            "offhand_items",
+        });
+        FakeContainerScreenController invScreen(&invMgr);
+
+        g_nowMs += 100ULL;
+        mod.onContainerTick(invScreen.ptr());
+        assert(invMgr.placeOneCalls == 1);
+        assert(fakeGetRawNameId(player.armor.slots[1].bytes.data()) == "diamond_chestplate");
+        assert(fakeGetRawNameId(player.armor.slots[0].bytes.data()) == "skeleton_skull");
+        mod.onContainerLeave(invMgr.ptr());
+    }
+
+    // Regression 3B: Fallback Crafting Table check (without populated mContainers) must NOT false-reject
+    // Player Inventory when player wears a non-armor mob skull in helmet slot.
+    {
+        AutoArmorModule::resetRuntimeForTest();
+        FakePlayer player{};
+        g_activeFakePlayer = &player;
+        setFakeStack(player.armor.slots[0], &skeletonSkull, "skeleton_skull");
+        setFakeStack(player.inv.slots[12], &ironBoots, "iron_boots");
+
+        AutoArmorModule mod;
+        mod.enabled = true;
+        mod.onMenuConfigChanged("mode", "1");
+        mod.onMenuConfigChanged("equipDelayMs", "0");
+        mod.onLocalPlayerTick(player.ptr()); // track player
+
+        FakeContainerManager invMgr{};
+        invMgr.armor = &player.armor;
+        invMgr.inv = &player.inv;
+        invMgr.pocketUi = false;
+        FakeContainerScreenController invScreen(&invMgr);
+
+        g_nowMs += 100ULL;
+        mod.onContainerTick(invScreen.ptr());
+        assert(invMgr.placeOneCalls == 1);
+        assert(fakeGetRawNameId(player.armor.slots[3].bytes.data()) == "iron_boots");
+        mod.onContainerLeave(invScreen.ptr());
+    }
+
+    // Regression 5: Stale containerDepth from a missed close event auto-recovers once
+    // ContainerScreenController::tick() stops for >= 350ms, and switching InventoryOnly -> Smart
+    // immediately equips pre-existing hotbar armor.
+    {
+        AutoArmorModule::resetRuntimeForTest();
+        FakePlayer player{};
+        g_activeFakePlayer = &player;
+        player.setSelectedSlot(0);
+
+        AutoArmorModule mod;
+        mod.enabled = true;
+        mod.onMenuConfigChanged("mode", "1"); // Inventory Only
+        mod.onMenuConfigChanged("equipDelayMs", "0");
+
+        FakeContainerManager mgr{};
+        mgr.armor = &player.armor;
+        mgr.inv = &player.inv;
+        FakeContainerScreenController screen(&mgr);
+
+        // Simulate duplicate Open + tick on an empty inventory WITHOUT ever receiving Close/Leave!
+        mod.onScreenState(true, true, screen.ptr());
+        mod.onScreenState(true, true, screen.ptr());
+        mod.onContainerTick(screen.ptr());
+        assert(mod.isContainerOpen());
+
+        // Player now has armor sitting in hotbar slot 6, switches mode to Smart, and 400ms passes
+        // after container ticks stopped -> stale containerDepth auto-recovers and hotbar equips!
+        setFakeStack(player.inv.slots[6], &diamondHelm, "diamond_helmet");
+        mod.onMenuConfigChanged("mode", "0");
+        g_nowMs += 400ULL;
+        assert(!mod.isContainerOpen());
+
+        mod.onLocalPlayerTick(player.ptr());
+        assert(player.selectedSlot() == 6);
+        g_nowMs += 50ULL;
+        mod.onLocalPlayerTick(player.ptr());
+        assert(player.gameMode.useCalls == 1);
+        assert(player.selectedSlot() == 0);
+        assert(fakeGetRawNameId(player.armor.slots[0].bytes.data()) == "diamond_helmet");
+    }
+
+    g_activeFakePlayer = nullptr;
+    std::cout << "[PASS] Real-device regressions (GameMode @ 0xA08, mSimulation==null, Crafting Table mContainers, mob skull, stale screen recovery)\n";
 }
 
 } // namespace
@@ -841,6 +1100,7 @@ int main() {
     testHotbarTwoTickEquipAndRestore();
     testOpenInventoryPocketAndClassicUi();
     testConfigPersistenceAndMenuCallbacks();
+    testRealDeviceRegressions();
     std::cout << "ALL AUTO ARMOR TESTS PASSED\n";
     return 0;
 }

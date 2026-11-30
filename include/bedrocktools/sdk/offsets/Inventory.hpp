@@ -18,8 +18,18 @@ inline constexpr std::size_t ItemStackSize = 0x98;
 // Verified from ContainerScreenController::onLeave (0x9DD1158: ldr x0, [x0, #0xe80])
 // and ContainerScreenController::tick (0x9DD04B4: ldr x0, [x19, #0xe80]) on 1.26.60.X.
 inline constexpr std::size_t ContainerScreenControllerManager = 0xE80;
-// Verified from ContainerManagerController::handleSwap (0x101323DC: ldr x8, [x0, #0x88]).
-inline constexpr std::size_t ContainerManagerControllerNetManager = 0x88;
+// Verified from ContainerManagerController::_transfer (0x1012D4AC: add x0, x22, #0x28),
+// unordered_map::find (0x9107ED4), and closeContainers (0x10135B94: ldr x8, [x0, #0x40]):
+// libc++ std::unordered_map<std::string, std::shared_ptr<ContainerController>>.
+inline constexpr std::size_t ContainerManagerControllerContainersMap = 0x28;
+inline constexpr std::size_t ContainerManagerControllerContainersFirstNode = 0x38;
+inline constexpr std::size_t ContainerManagerControllerContainersSize = 0x40;
+inline constexpr std::size_t ContainerMapNodeNext = 0x0;
+inline constexpr std::size_t ContainerMapNodeKey = 0x10;
+inline constexpr std::size_t ContainerMapNodeControllerPtr = 0x28;
+// Verified from ContainerManagerController::handleSwap (0x101323DC: ldr x8, [x0, #0x88]):
+// std::unique_ptr<ContainerScreenSimulation> mSimulation (nullptr on 1.26.60.X client).
+inline constexpr std::size_t ContainerManagerControllerSimulation = 0x88;
 // Verified from ContainerManagerController::getTakeableItemStackBase (0x1012C714: ldr w19, [x1, #0x18]).
 inline constexpr std::size_t SlotDataCollectionIndex = 0x18;
 

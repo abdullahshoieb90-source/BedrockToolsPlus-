@@ -218,18 +218,31 @@ inline std::string_view modeLabel(OperatingMode mode) noexcept {
     }
 }
 
+inline std::string_view trimRadioToken(std::string_view raw) noexcept {
+    const std::size_t comma = raw.find(',');
+    std::string_view token = (comma == std::string_view::npos) ? raw : raw.substr(0, comma);
+    while (!token.empty() && (token.front() == ' ' || token.front() == '\t')) token.remove_prefix(1);
+    while (!token.empty() && (token.back() == ' ' || token.back() == '\t')) token.remove_suffix(1);
+    return token;
+}
+
+inline int safeOperatingModeIndex(OperatingMode mode) noexcept {
+    const int idx = static_cast<int>(mode);
+    return (idx >= 0 && idx <= 2) ? idx : 0;
+}
+
 inline std::string modeRadioValue(OperatingMode mode) {
-    return std::string(modeLabel(mode)) + ",Smart,Inventory Only,Hotbar Only";
+    // LeviLauncher ConfigType::Radio encodes "<selectedIndex>,<opt0>,<opt1>,...".
+    return std::to_string(safeOperatingModeIndex(mode)) + ",Smart,Inventory Only,Hotbar Only";
 }
 
 inline OperatingMode parseModeRadio(std::string_view raw, OperatingMode fallback = OperatingMode::Smart) noexcept {
-    const std::size_t comma = raw.find(',');
-    const std::string_view token = comma == std::string_view::npos ? raw : raw.substr(0, comma);
-    if (token == "Smart" || token == "smart" || token == "0") return OperatingMode::Smart;
-    if (token == "Inventory Only" || token == "inventory_only" || token == "Inventory" || token == "1") {
+    const std::string_view token = trimRadioToken(raw);
+    if (token == "0" || token == "Smart" || token == "smart") return OperatingMode::Smart;
+    if (token == "1" || token == "Inventory Only" || token == "inventory_only" || token == "Inventory") {
         return OperatingMode::InventoryOnly;
     }
-    if (token == "Hotbar Only" || token == "hotbar_only" || token == "Hotbar" || token == "2") {
+    if (token == "2" || token == "Hotbar Only" || token == "hotbar_only" || token == "Hotbar") {
         return OperatingMode::HotbarOnly;
     }
     return fallback;
@@ -246,20 +259,25 @@ inline std::string_view enchantPriorityLabel(EnchantPriority priority) noexcept 
     }
 }
 
+inline int safeEnchantPriorityIndex(EnchantPriority priority) noexcept {
+    const int idx = static_cast<int>(priority);
+    return (idx >= 0 && idx <= 4) ? idx : 0;
+}
+
 inline std::string enchantPriorityRadioValue(EnchantPriority priority) {
-    return std::string(enchantPriorityLabel(priority)) + ",Balanced,Protection,Blast,Fire,Projectile";
+    // LeviLauncher ConfigType::Radio encodes "<selectedIndex>,<opt0>,<opt1>,...".
+    return std::to_string(safeEnchantPriorityIndex(priority)) + ",Balanced,Protection,Blast,Fire,Projectile";
 }
 
 inline EnchantPriority parseEnchantPriorityRadio(
     std::string_view raw,
     EnchantPriority fallback = EnchantPriority::Balanced) noexcept {
-    const std::size_t comma = raw.find(',');
-    const std::string_view token = comma == std::string_view::npos ? raw : raw.substr(0, comma);
-    if (token == "Balanced" || token == "balanced" || token == "0") return EnchantPriority::Balanced;
-    if (token == "Protection" || token == "protection" || token == "1") return EnchantPriority::Protection;
-    if (token == "Blast" || token == "blast" || token == "2") return EnchantPriority::Blast;
-    if (token == "Fire" || token == "fire" || token == "3") return EnchantPriority::Fire;
-    if (token == "Projectile" || token == "projectile" || token == "4") return EnchantPriority::Projectile;
+    const std::string_view token = trimRadioToken(raw);
+    if (token == "0" || token == "Balanced" || token == "balanced") return EnchantPriority::Balanced;
+    if (token == "1" || token == "Protection" || token == "protection") return EnchantPriority::Protection;
+    if (token == "2" || token == "Blast" || token == "blast") return EnchantPriority::Blast;
+    if (token == "3" || token == "Fire" || token == "fire") return EnchantPriority::Fire;
+    if (token == "4" || token == "Projectile" || token == "projectile") return EnchantPriority::Projectile;
     return fallback;
 }
 
