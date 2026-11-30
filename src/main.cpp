@@ -31,6 +31,21 @@ public:
 };
 
 PL_REGISTER_MOD(ItemHighlighterMod, ItemHighlighterMod::instance())
+#elif defined(BEDROCKTOOLS_BETTERF3_ONLY)
+class BetterF3Mod {
+public:
+    static BetterF3Mod& instance() {
+        static BetterF3Mod mod;
+        return mod;
+    }
+
+    bool load(pl::mod::ModContext& context) { return bedrocktools::core::Runtime::get().load(context); }
+    bool enable(pl::mod::ModContext& context) { return bedrocktools::core::Runtime::get().enable(context); }
+    bool disable(pl::mod::ModContext& context) { return bedrocktools::core::Runtime::get().disable(context); }
+    bool unload(pl::mod::ModContext& context) { return bedrocktools::core::Runtime::get().unload(context); }
+};
+
+PL_REGISTER_MOD(BetterF3Mod, BetterF3Mod::instance())
 #else
 class BedrockToolsPlusMod {
 public:

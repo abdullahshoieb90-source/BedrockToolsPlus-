@@ -42,3 +42,9 @@ jobs:
           name: ItemHighlighter-levipack
           path: build/android/arm64-v8a/release/ItemHighlighter.levipack
           if-no-files-found: error
+
+      - uses: actions/upload-artifact@v5
+        with:
+          name: BetterF3-levipack
+          path: build/android/arm64-v8a/release/BetterF3.levipack
+          if-no-files-found: error
