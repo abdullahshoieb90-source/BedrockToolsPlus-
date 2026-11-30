@@ -594,8 +594,11 @@ void testProductionModuleEndToEnd() {
     assert(mod.onMenuConfigChanged("fontScale", "1.5"));
     assert(mod.onMenuConfigChanged("backgroundColor", "#112233"));
     assert(mod.onMenuConfigChanged("showSystem", "false"));
+    assert(mod.onMenuConfigChanged("nativeCoords", "Only On F3"));
+    assert(mod.nativeCoordsMode == b3::kNativeCoordsOnlyOnF3);
     nlohmann::json saved;
     mod.saveConfig(saved);
+    assert(saved["nativeCoords"].get<std::string>() == "1,Always Hide,Only On F3,Vanilla");
     mod.setMasterEnabled(false);
     assert(pl::modmenu::g_fakeSubmittedCommands.empty());
 
@@ -604,6 +607,276 @@ void testProductionModuleEndToEnd() {
     assert(near(restored.fontScale, 1.5f));
     assert(restored.backgroundColor == "#112233");
     assert(restored.showSystem == false);
+    assert(restored.nativeCoordsMode == b3::kNativeCoordsOnlyOnF3);
+}
+
+void testNativeCoordsLogicAndParsing() {
+    // Radio parsing & formatting.
+    assert(b3::nativeCoordsRadioValue(b3::kNativeCoordsAlwaysHide) == "0,Always Hide,Only On F3,Vanilla");
+    assert(b3::nativeCoordsRadioValue(b3::kNativeCoordsOnlyOnF3) == "1,Always Hide,Only On F3,Vanilla");
+    assert(b3::nativeCoordsRadioValue(b3::kNativeCoordsVanilla) == "2,Always Hide,Only On F3,Vanilla");
+    assert(b3::parseNativeCoordsRadio("0") == b3::kNativeCoordsAlwaysHide);
+    assert(b3::parseNativeCoordsRadio("1") == b3::kNativeCoordsOnlyOnF3);
+    assert(b3::parseNativeCoordsRadio("2") == b3::kNativeCoordsVanilla);
+    assert(b3::parseNativeCoordsRadio("Always Hide") == b3::kNativeCoordsAlwaysHide);
+    assert(b3::parseNativeCoordsRadio("Only On F3,Always Hide,Only On F3,Vanilla") == b3::kNativeCoordsOnlyOnF3);
+    assert(b3::parseNativeCoordsRadio("Vanilla") == b3::kNativeCoordsVanilla);
+    assert(b3::parseNativeCoordsRadio("bogus", b3::kNativeCoordsOnlyOnF3) == b3::kNativeCoordsOnlyOnF3);
+
+    // Suppression truth table.
+    assert(!b3::shouldSuppressNativeCoords(false, b3::kNativeCoordsAlwaysHide, false));
+    assert(!b3::shouldSuppressNativeCoords(false, b3::kNativeCoordsOnlyOnF3, false));
+    assert(b3::shouldSuppressNativeCoords(true, b3::kNativeCoordsAlwaysHide, false));
+    assert(b3::shouldSuppressNativeCoords(true, b3::kNativeCoordsAlwaysHide, true));
+    assert(b3::shouldSuppressNativeCoords(true, b3::kNativeCoordsOnlyOnF3, false));
+    assert(!b3::shouldSuppressNativeCoords(true, b3::kNativeCoordsOnlyOnF3, true));
+    assert(!b3::shouldSuppressNativeCoords(true, b3::kNativeCoordsVanilla, false));
+    assert(!b3::shouldSuppressNativeCoords(true, b3::kNativeCoordsVanilla, true));
+
+    // Multilingual + custom pack coordinate line parsing.
+    {
+        const auto p = b3::parseNativeCoordLine("Position: 100, 65, -21");
+        assert(p.valid && p.hasColon && p.hasKnownPrefix && p.x == 100 && p.y == 65 && p.z == -21);
+    }
+    {
+        // Arabic with BiDi LRM mark + Arabic-Indic digits + Arabic comma.
+        const std::string ar =
+            "\xD8\xA7\xD9\x84\xD9\x85\xD9\x88\xD9\x82\xD8\xB9: "
+            "\xE2\x80\x8E\xD9\xA1\xD9\xA0\xD9\xA0\xD8\x8C "
+            "\xD9\xA6\xD9\xA5\xD8\x8C "
+            "-\xD9\xA2\xD9\xA1";
+        const auto p = b3::parseNativeCoordLine(ar);
+        assert(p.valid && p.hasColon && p.hasKnownPrefix && p.x == 100 && p.y == 65 && p.z == -21);
+    }
+    {
+        // Chinese with full-width colon.
+        const auto p = b3::parseNativeCoordLine("\xE4\xBD\x8D\xE7\xBD\xAE\xEF\xBC\x9A-500, -64, 12345");
+        assert(p.valid && p.hasColon && p.hasKnownPrefix && p.x == -500 && p.y == -64 && p.z == 12345);
+    }
+    {
+        // Russian + Spanish + color-coded resource pack + Agent Pos second line.
+        assert(b3::parseNativeCoordLine("\xD0\x9F\xD0\xBE\xD0\xB7\xD0\xB8\xD1\x86\xD0\xB8\xD1\x8F: 10, 70, 20").hasKnownPrefix);
+        assert(b3::parseNativeCoordLine("Coordenadas: 10, 70, 20").hasKnownPrefix);
+        const auto colored = b3::parseNativeCoordLine("\xC2\xA7" "aPos: \xC2\xA7" "f100, 65, -21");
+        assert(colored.valid && colored.hasKnownPrefix && colored.x == 100 && colored.y == 65 && colored.z == -21);
+        const auto agent = b3::parseNativeCoordLine("Position: 100, 65, -21\nAgent Pos: 102, 65, -21");
+        assert(agent.valid && agent.x == 100 && agent.y == 65 && agent.z == -21);
+        const auto unicodeMinus = b3::parseNativeCoordLine("Position: \xE2\x88\x92" "12, 64, \xE2\x88\x92" "34");
+        assert(unicodeMinus.valid && unicodeMinus.x == -12 && unicodeMinus.y == 64 && unicodeMinus.z == -34);
+    }
+
+    // False-positive rejections (chat, Days Played, commands, copy-coords box, paragraphs).
+    assert(!b3::parseNativeCoordLine("Days played: 12").valid);
+    assert(!b3::parseNativeCoordLine("<Steve> 100, 65, -21").valid);
+    assert(!b3::parseNativeCoordLine("[VIP] Steve: 100, 65, -21").valid);
+    assert(!b3::parseNativeCoordLine("Teleported Steve to 100, 65, -21").valid);
+    assert(!b3::parseNativeCoordLine("100 65 -21").valid);
+    assert(!b3::parseNativeCoordLine("100, 65, -21 is my base").valid);
+    assert(!b3::parseNativeCoordLine("/tp 100 65 -21").valid);
+    assert(!b3::parseNativeCoordLine("Position: 1, 2, 3\nLine2: 4, 5, 6\nLine3: 7, 8, 9").valid);
+
+    // Matching context rules: live coords (even unknown prefix / right-side HUD), sticky rect (teleport), Frame-0 prefix (with notch padding).
+    b3::NativeCoordMatchContext liveCtx{};
+    liveCtx.hasPlayerPos = true;
+    liveCtx.playerBx = 100;
+    liveCtx.playerBy = 65;
+    liveCtx.playerBz = -21;
+
+    const b3::UiRect customRightRect{320.0f, 12.0f, 415.0f, 22.0f};
+    assert(b3::matchesNativeCoordsText("MyLoc: 101, 65, -20", customRightRect, liveCtx));
+    assert(!b3::matchesNativeCoordsText("MyLoc: 900, 65, -20", customRightRect, liveCtx));
+
+    // Sticky rect catches instant /tp jump before next tick updates live coords.
+    b3::NativeCoordMatchContext stickyCtx = liveCtx;
+    stickyCtx.hasStickyRect = true;
+    stickyCtx.stickyRect = b3::UiRect{3.0f, 52.0f, 95.0f, 62.0f};
+    assert(b3::matchesNativeCoordsText("Position: 5000, 70, -3000", b3::UiRect{3.0f, 52.0f, 110.0f, 62.0f}, stickyCtx));
+
+    // Frame-0 join fallback (before first tick) with Android camera-cutout safe-area padding (x0 = 48).
+    b3::NativeCoordMatchContext frame0Ctx{};
+    assert(b3::matchesNativeCoordsText("Position: 0, 64, 0", b3::UiRect{48.0f, 34.0f, 130.0f, 44.0f}, frame0Ctx));
+    assert(!b3::matchesNativeCoordsText("MyLoc: 0, 64, 0", b3::UiRect{48.0f, 34.0f, 130.0f, 44.0f}, frame0Ctx));
+
+    // Background rect matcher (textures/ui/Black = [textW + 6, textH + 2] around bottom_middle label).
+    const b3::UiRect txtRect{3.0f, 52.0f, 95.0f, 62.0f};
+    assert(b3::matchesNativeCoordBackground(b3::UiRect{0.0f, 50.0f, 98.0f, 62.0f}, txtRect));
+    // Digit count growth (+12px wider) still matched smoothly without flicker.
+    assert(b3::matchesNativeCoordBackground(b3::UiRect{0.0f, 50.0f, 110.0f, 62.0f}, txtRect));
+    // Days Played box directly below (y = 62..74) must NOT be suppressed!
+    assert(!b3::matchesNativeCoordBackground(b3::UiRect{0.0f, 62.0f, 92.0f, 74.0f}, txtRect));
+    // Paper doll above (y = 0..40) must NOT be suppressed!
+    assert(!b3::matchesNativeCoordBackground(b3::UiRect{0.0f, 0.0f, 30.0f, 40.0f}, txtRect));
+    // Full-screen overlay must NOT be suppressed!
+    assert(!b3::matchesNativeCoordBackground(b3::UiRect{0.0f, 0.0f, 480.0f, 270.0f}, txtRect));
+}
+
+void testNativeCoordsDetoursEndToEnd() {
+    // Reset native coord globals cleanly.
+    s_hasLiveBlockPos.store(false, std::memory_order_relaxed);
+    s_lastLivePosMs.store(0, std::memory_order_relaxed);
+    s_hasCoordRect.store(false, std::memory_order_relaxed);
+    s_lastRenderSuppressState.store(false, std::memory_order_relaxed);
+    s_meshInvalidateGen.store(0, std::memory_order_relaxed);
+    {
+        std::lock_guard lock(s_nativeCoordMutex);
+        s_coordRect = {};
+        s_coordRectSeenMs = 0;
+        s_lastBgSuppressedMs = 0;
+        s_lastDiscoveryResetMs = 0;
+        s_discoveryResetDoneForRect = false;
+        s_invalidatedContexts = {};
+        s_invalidatedCursor = 0;
+    }
+
+    static int g_drawText6Calls = 0;
+    static int g_drawText7Calls = 0;
+    static int g_drawImageCalls = 0;
+    static int g_screenViewCalls = 0;
+    static int g_removePersistentMeshesCalls = 0;
+    g_drawText6Calls = 0;
+    g_drawText7Calls = 0;
+    g_drawImageCalls = 0;
+    g_screenViewCalls = 0;
+    g_removePersistentMeshesCalls = 0;
+
+    s_drawText6Original = [](void*, void*, const UiRectArea*, std::uintptr_t, std::uintptr_t,
+                             std::uintptr_t, std::uintptr_t, std::uintptr_t, std::uintptr_t, float) {
+        ++g_drawText6Calls;
+    };
+    s_drawText7Original = [](void*, void*, const UiRectArea*, std::uintptr_t, std::uintptr_t,
+                             std::uintptr_t, std::uintptr_t, std::uintptr_t, std::uintptr_t, float) {
+        ++g_drawText7Calls;
+    };
+    s_drawImageOriginal = [](void*, const void*, const UiVec2*, const UiVec2*, const UiVec2*, const UiVec2*, bool) {
+        ++g_drawImageCalls;
+    };
+    s_screenViewRenderOriginal = [](void*, void*) {
+        ++g_screenViewCalls;
+    };
+
+    // Fake MinecraftUIRenderContext with verified vtable slots 9, 31, 32, 33.
+    static auto fakeNoop = +[](void*) {};
+    static auto fakeRemoveMeshes = +[](void*) { ++g_removePersistentMeshesCalls; };
+    std::array<void*, off::VTable::MinecraftUIRenderContextGetTexture + 1> fakeUiVtable{};
+    fakeUiVtable[off::VTable::MinecraftUIRenderContextDrawImage] = reinterpret_cast<void*>(fakeNoop);
+    fakeUiVtable[off::VTable::MinecraftUIRenderContextFinish] = reinterpret_cast<void*>(fakeNoop);
+    fakeUiVtable[off::VTable::MinecraftUIRenderContextRemovePersistentMeshes] = reinterpret_cast<void*>(fakeRemoveMeshes);
+    fakeUiVtable[off::VTable::MinecraftUIRenderContextGetTexture] = reinterpret_cast<void*>(fakeNoop);
+    struct FakeUiContext {
+        void** vtable;
+    } fakeUiCtx{fakeUiVtable.data()};
+
+    BetterF3Module mod;
+    mod.onInit();
+    mod.enableAnimations = false;
+    mod.autoStart = false; // Start with F3 closed (streaming/recording scenario!).
+    mod.setNativeCoordsMode(b3::kNativeCoordsOnlyOnF3);
+    mod.setMasterEnabled(true);
+    assert(mod.enabled && !mod.isOverlayOpen());
+    assert(mod.shouldSuppressNativeCoords());
+
+    // Even with F3 CLOSED, LocalPlayerTickEvent updates live feet block coords (100, 65, -21).
+    bedrocktools::events::LocalPlayerTickEvent tickEv{
+        reinterpret_cast<bedrocktools::sdk::Player*>(g_fakePlayerBuf)
+    };
+    bedrocktools::events::bus().publish(tickEv);
+    assert(s_hasLiveBlockPos.load());
+    assert(s_liveBx.load() == 100 && s_liveBy.load() == 65 && s_liveBz.load() == -21);
+
+    // 1. Slot 6 with libc++ std::string (Long > 22 bytes) + Color* in a4 -> SUPPRESSED!
+    alignas(8) std::byte longStr[24]{};
+    const std::string coordText = "Position: 100, 65, -21";
+    const std::uint64_t cap = 0x41ULL; // bit 0 = 1 -> long libc++ string
+    const std::size_t sz = coordText.size();
+    const char* dataPtr = coordText.c_str();
+    std::memcpy(longStr + 0, &cap, 8);
+    std::memcpy(longStr + 8, &sz, 8);
+    std::memcpy(longStr + 16, &dataPtr, 8);
+    float fakeColor[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+    const UiRectArea coordArea{3.0f, 95.0f, 52.0f, 62.0f}; // {x0, x1, y0, y1}
+
+    drawTextSlot6Detour(&fakeUiCtx, nullptr, &coordArea,
+                        reinterpret_cast<std::uintptr_t>(longStr),
+                        reinterpret_cast<std::uintptr_t>(fakeColor),
+                        0, 0, 0, 0, 1.0f);
+    assert(g_drawText6Calls == 0); // Suppressed!
+
+    // 2. Non-coordinate label ("Days played: 5") via slot 6 -> PASSED THROUGH!
+    alignas(8) std::byte daysStr[24]{};
+    writeLibcxxSso(daysStr, "Days played: 5");
+    const UiRectArea daysArea{3.0f, 80.0f, 64.0f, 74.0f};
+    drawTextSlot6Detour(&fakeUiCtx, nullptr, &daysArea,
+                        reinterpret_cast<std::uintptr_t>(daysStr),
+                        reinterpret_cast<std::uintptr_t>(fakeColor),
+                        0, 0, 0, 0, 1.0f);
+    assert(g_drawText6Calls == 1);
+
+    // 3. Slot 7 with std::string_view (data in a3, len in a4) in Arabic -> SUPPRESSED!
+    const std::string arCoord = "\xD8\xA7\xD9\x84\xD9\x85\xD9\x88\xD9\x82\xD8\xB9: 100, 65, -21";
+    drawTextSlot7Detour(&fakeUiCtx, nullptr, &coordArea,
+                        reinterpret_cast<std::uintptr_t>(arCoord.data()),
+                        static_cast<std::uintptr_t>(arCoord.size()),
+                        reinterpret_cast<std::uintptr_t>(fakeColor),
+                        0, 0, 0, 1.0f);
+    assert(g_drawText7Calls == 0);
+
+    // 4. ScreenView::render invalidates persistent meshes ONCE for discovery/toggle, NOT on steady repeat frames!
+    screenViewRenderDetour(nullptr, &fakeUiCtx);
+    assert(g_screenViewCalls == 1);
+    assert(g_removePersistentMeshesCalls == 1);
+    screenViewRenderDetour(nullptr, &fakeUiCtx);
+    assert(g_screenViewCalls == 2);
+    assert(g_removePersistentMeshesCalls == 1); // No thrashing!
+
+    // 5. drawImage suppresses player_position's dark backdrop [0, 50, 98x12] while passing Days Played [0, 62, 86x12]!
+    const UiVec2 coordBgPos{0.0f, 50.0f};
+    const UiVec2 coordBgSize{98.0f, 12.0f};
+    const UiVec2 uv0{0.0f, 0.0f};
+    const UiVec2 uv1{1.0f, 1.0f};
+    drawImageDetour(&fakeUiCtx, nullptr, &coordBgPos, &coordBgSize, &uv0, &uv1, false);
+    assert(g_drawImageCalls == 0); // Suppressed!
+
+    const UiVec2 daysBgPos{0.0f, 62.0f};
+    const UiVec2 daysBgSize{86.0f, 12.0f};
+    drawImageDetour(&fakeUiCtx, nullptr, &daysBgPos, &daysBgSize, &uv0, &uv1, false);
+    assert(g_drawImageCalls == 1); // Passed through!
+
+    // 6. Pressing F3 in OnlyOnF3 mode restores BOTH native coord text AND its backdrop + invalidates persistent meshes once!
+    assert(mod.onKeyEvent(b3::kAndroidKeyCodeF3, true));
+    assert(mod.isOverlayOpen());
+    assert(!mod.shouldSuppressNativeCoords());
+    screenViewRenderDetour(nullptr, &fakeUiCtx);
+    assert(g_removePersistentMeshesCalls == 2);
+
+    drawImageDetour(&fakeUiCtx, nullptr, &coordBgPos, &coordBgSize, &uv0, &uv1, false);
+    assert(g_drawImageCalls == 2); // Visible again!
+    drawTextSlot6Detour(&fakeUiCtx, nullptr, &coordArea,
+                        reinterpret_cast<std::uintptr_t>(longStr),
+                        reinterpret_cast<std::uintptr_t>(fakeColor),
+                        0, 0, 0, 0, 1.0f);
+    assert(g_drawText6Calls == 2); // Visible again!
+
+    // 7. Switching to AlwaysHide suppresses even while F3 is open (avoids overlap with Better F3 XYZ!).
+    mod.setNativeCoordsMode(b3::kNativeCoordsAlwaysHide);
+    assert(mod.shouldSuppressNativeCoords());
+    screenViewRenderDetour(nullptr, &fakeUiCtx);
+    assert(g_removePersistentMeshesCalls == 3);
+    drawTextSlot6Detour(&fakeUiCtx, nullptr, &coordArea,
+                        reinterpret_cast<std::uintptr_t>(longStr),
+                        reinterpret_cast<std::uintptr_t>(fakeColor),
+                        0, 0, 0, 0, 1.0f);
+    assert(g_drawText6Calls == 2); // Suppressed again!
+
+    // 8. Disabling BetterF3 module immediately restores vanilla native coordinates!
+    mod.setMasterEnabled(false);
+    assert(!mod.shouldSuppressNativeCoords());
+    screenViewRenderDetour(nullptr, &fakeUiCtx);
+    assert(g_removePersistentMeshesCalls == 4);
+    drawTextSlot6Detour(&fakeUiCtx, nullptr, &coordArea,
+                        reinterpret_cast<std::uintptr_t>(longStr),
+                        reinterpret_cast<std::uintptr_t>(fakeColor),
+                        0, 0, 0, 0, 1.0f);
+    assert(g_drawText6Calls == 3); // Vanilla restored!
 }
 
 } // namespace
@@ -615,6 +888,8 @@ int main() {
     testLineBuilderAndLayoutEngine();
     testLibcxxStringSafeReader();
     testProductionModuleEndToEnd();
+    testNativeCoordsLogicAndParsing();
+    testNativeCoordsDetoursEndToEnd();
     std::cout << "betterf3_test passed\n";
     return 0;
 }

@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -350,11 +351,476 @@ inline std::string formatBiomeId(std::string_view raw) {
 }
 
 // ---------------------------------------------------------------------------
+// Native Bedrock coordinates integration (hide forced server coordinates)
+// ---------------------------------------------------------------------------
+inline constexpr int kNativeCoordsAlwaysHide = 0; // Hide native coords whenever BetterF3 is enabled
+inline constexpr int kNativeCoordsOnlyOnF3   = 1; // Hide native coords when F3 is closed; show when F3 is open
+inline constexpr int kNativeCoordsVanilla    = 2; // Leave native coords untouched
+inline constexpr int kNativeCoordsModeCount  = 3;
+
+inline int safeNativeCoordsMode(int mode) noexcept {
+    return (mode >= 0 && mode < kNativeCoordsModeCount) ? mode : kNativeCoordsAlwaysHide;
+}
+
+inline std::string nativeCoordsRadioValue(int mode) {
+    // LeviLauncher ConfigType::Radio encodes "<selectedIndex>,<opt0>,<opt1>,...".
+    return std::to_string(safeNativeCoordsMode(mode)) + ",Always Hide,Only On F3,Vanilla";
+}
+
+inline int parseNativeCoordsRadio(std::string_view value, int fallback = kNativeCoordsAlwaysHide) noexcept {
+    const std::size_t comma = value.find(',');
+    std::string_view token = (comma == std::string_view::npos) ? value : value.substr(0, comma);
+    while (!token.empty() && (token.front() == ' ' || token.front() == '\t')) token.remove_prefix(1);
+    while (!token.empty() && (token.back() == ' ' || token.back() == '\t')) token.remove_suffix(1);
+    if (token == "0" || token == "Always Hide" || token == "always_hide" || token == "AlwaysHide") {
+        return kNativeCoordsAlwaysHide;
+    }
+    if (token == "1" || token == "Only On F3" || token == "only_on_f3" || token == "OnlyOnF3") {
+        return kNativeCoordsOnlyOnF3;
+    }
+    if (token == "2" || token == "Vanilla" || token == "vanilla") {
+        return kNativeCoordsVanilla;
+    }
+    return safeNativeCoordsMode(fallback);
+}
+
+inline bool shouldSuppressNativeCoords(bool moduleEnabled, int mode, bool f3OverlayVisible) noexcept {
+    if (!moduleEnabled) return false;
+    switch (safeNativeCoordsMode(mode)) {
+        case kNativeCoordsAlwaysHide: return true;
+        case kNativeCoordsOnlyOnF3:   return !f3OverlayVisible;
+        case kNativeCoordsVanilla:
+        default:                      return false;
+    }
+}
+
+struct UiRect {
+    float x0 = 0.0f;
+    float y0 = 0.0f;
+    float x1 = 0.0f;
+    float y1 = 0.0f;
+
+    float width() const noexcept { return x1 - x0; }
+    float height() const noexcept { return y1 - y0; }
+    bool valid() const noexcept {
+        return std::isfinite(x0) && std::isfinite(y0) &&
+               std::isfinite(x1) && std::isfinite(y1) &&
+               x1 > x0 && y1 > y0;
+    }
+};
+
+struct ParsedCoordLine {
+    bool valid = false;
+    bool hasColon = false;
+    bool hasKnownPrefix = false;
+    std::int64_t x = 0;
+    std::int64_t y = 0;
+    std::int64_t z = 0;
+};
+
+struct NativeCoordMatchContext {
+    bool hasPlayerPos = false;
+    int playerBx = 0;
+    int playerBy = 0;
+    int playerBz = 0;
+    bool hasStickyRect = false;
+    UiRect stickyRect{};
+    int coordTolerance = 5;
+};
+
+namespace detail {
+
+inline std::string stripFormattingAndBidiUtf8(std::string_view input) {
+    std::string out;
+    out.reserve(input.size());
+    const std::size_t n = input.size();
+    for (std::size_t i = 0; i < n; ) {
+        const auto b0 = static_cast<unsigned char>(input[i]);
+        // Minecraft UTF-8 section sign '§' (0xC2 0xA7) + format code.
+        if (b0 == 0xC2u && i + 1 < n && static_cast<unsigned char>(input[i + 1]) == 0xA7u) {
+            i += 2;
+            if (i < n) {
+                ++i;
+                while (i < n && (static_cast<unsigned char>(input[i]) & 0xC0u) == 0x80u) ++i;
+            }
+            continue;
+        }
+        // UTF-8 BOM (EF BB BF).
+        if (b0 == 0xEFu && i + 2 < n &&
+            static_cast<unsigned char>(input[i + 1]) == 0xBBu &&
+            static_cast<unsigned char>(input[i + 2]) == 0xBFu) {
+            i += 3;
+            continue;
+        }
+        // UTF-8 BiDi formatting marks (LRM/RLM U+200E..200F, LRE..RLO U+202A..202E, LRI..PDI U+2066..2069).
+        if (b0 == 0xE2u && i + 2 < n) {
+            const auto b1 = static_cast<unsigned char>(input[i + 1]);
+            const auto b2 = static_cast<unsigned char>(input[i + 2]);
+            if ((b1 == 0x80u && (b2 == 0x8Eu || b2 == 0x8Fu || (b2 >= 0xAAu && b2 <= 0xAEu))) ||
+                (b1 == 0x81u && (b2 >= 0xA6u && b2 <= 0xA9u))) {
+                i += 3;
+                continue;
+            }
+        }
+        out.push_back(static_cast<char>(b0));
+        ++i;
+    }
+    return out;
+}
+
+inline std::string_view trimAsciiSpaces(std::string_view s) noexcept {
+    while (!s.empty() && (s.front() == ' ' || s.front() == '\t' || s.front() == '\r')) s.remove_prefix(1);
+    while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '\r')) s.remove_suffix(1);
+    return s;
+}
+
+inline bool isKnownCoordPrefix(std::string_view rawPrefix) {
+    const std::string_view trimmed = trimAsciiSpaces(rawPrefix);
+    if (trimmed.empty() || trimmed.size() > 40) return false;
+
+    std::string lower;
+    lower.reserve(trimmed.size());
+    for (unsigned char c : trimmed) {
+        if (c >= 'A' && c <= 'Z') lower.push_back(static_cast<char>(c - 'A' + 'a'));
+        else lower.push_back(static_cast<char>(c));
+    }
+
+    static constexpr std::array<std::string_view, 30> kKnownPrefixes{{
+        "position",
+        "pos",
+        "xyz",
+        "coords",
+        "coordinates",
+        "agent pos",
+        "coordenadas",
+        "posici\xC3\xB3n",           // posición
+        "posici\xC3\xB3n de agent",  // posición de agent
+        "posi\xC3\xA7\xC3\xA3o",     // posição
+        "posizione",
+        "koordinaten",
+        "positie",
+        "pozycja",
+        "konum",
+        "sijainti",
+        "posisjon",
+        "sou\xC5\x99" "adnice",      // souřadnice
+        "poz\xC3\xAD" "ci\xC3\xB3",  // pozíció
+        "posisi",
+        "v\xE1\xBB\x8B tr\xC3\xAD",  // vị trí
+        "\xD0\xBF\xD0\xBE\xD0\xB7\xD0\xB8\xD1\x86\xD0\xB8\xD1\x8F", // позиция
+        "\xD0\x9F\xD0\xBE\xD0\xB7\xD0\xB8\xD1\x86\xD0\xB8\xD1\x8F", // Позиция
+        "\xD0\x9A\xD0\xBE\xD0\xBE\xD1\x80\xD0\xB4\xD0\xB8\xD0\xBD\xD0\xB0\xD1\x82\xD1\x8B", // Координаты
+        "\xD8\xA7\xD9\x84\xD9\x85\xD9\x88\xD9\x82\xD8\xB9",         // الموقع
+        "\xD8\xA7\xD9\x84\xD8\xA5\xD8\xAD\xD8\xAF\xD8\xA7\xD8\xAB\xD9\x8A\xD8\xA7\xD8\xAA", // الإحداثيات
+        "\xE4\xBD\x8D\xE7\xBD\xAE",                                 // 位置
+        "\xEC\x9C\x84\xEC\xB9\x98",                                 // 위치
+        "\xEC\xA2\x8C\xED\x91\x9C",                                 // 좌표
+        "\xCE\x98\xCE\xAD\xCF\x83\xCE\xB7",                         // Θέση
+    }};
+
+    for (const auto known : kKnownPrefixes) {
+        if (lower == known || trimmed == known) return true;
+    }
+    return false;
+}
+
+inline bool readUtf8Digit(std::string_view s, std::size_t& pos, int& outDigit) noexcept {
+    if (pos >= s.size()) return false;
+    const auto b0 = static_cast<unsigned char>(s[pos]);
+    if (b0 >= '0' && b0 <= '9') {
+        outDigit = static_cast<int>(b0 - '0');
+        ++pos;
+        return true;
+    }
+    // Arabic-Indic digits U+0660..U+0669 (D9 A0..A9).
+    if (b0 == 0xD9u && pos + 1 < s.size()) {
+        const auto b1 = static_cast<unsigned char>(s[pos + 1]);
+        if (b1 >= 0xA0u && b1 <= 0xA9u) {
+            outDigit = static_cast<int>(b1 - 0xA0u);
+            pos += 2;
+            return true;
+        }
+    }
+    // Extended Arabic-Indic digits U+06F0..U+06F9 (DB B0..B9).
+    if (b0 == 0xDBu && pos + 1 < s.size()) {
+        const auto b1 = static_cast<unsigned char>(s[pos + 1]);
+        if (b1 >= 0xB0u && b1 <= 0xB9u) {
+            outDigit = static_cast<int>(b1 - 0xB0u);
+            pos += 2;
+            return true;
+        }
+    }
+    // Full-width digits U+FF10..U+FF19 (EF BC 90..99).
+    if (b0 == 0xEFu && pos + 2 < s.size() && static_cast<unsigned char>(s[pos + 1]) == 0xBCu) {
+        const auto b2 = static_cast<unsigned char>(s[pos + 2]);
+        if (b2 >= 0x90u && b2 <= 0x99u) {
+            outDigit = static_cast<int>(b2 - 0x90u);
+            pos += 3;
+            return true;
+        }
+    }
+    return false;
+}
+
+inline bool consumeCoordSeparator(std::string_view s, std::size_t& pos, bool& sawComma) noexcept {
+    const std::size_t start = pos;
+    sawComma = false;
+    while (pos < s.size()) {
+        const auto b0 = static_cast<unsigned char>(s[pos]);
+        if (b0 == ' ' || b0 == '\t') {
+            ++pos;
+            continue;
+        }
+        if (b0 == ',') {
+            sawComma = true;
+            ++pos;
+            continue;
+        }
+        // Non-breaking space U+00A0 (C2 A0).
+        if (b0 == 0xC2u && pos + 1 < s.size() && static_cast<unsigned char>(s[pos + 1]) == 0xA0u) {
+            pos += 2;
+            continue;
+        }
+        // Arabic comma U+060C (D8 8C).
+        if (b0 == 0xD8u && pos + 1 < s.size() && static_cast<unsigned char>(s[pos + 1]) == 0x8Cu) {
+            sawComma = true;
+            pos += 2;
+            continue;
+        }
+        // Full-width comma U+FF0C (EF BC 8C).
+        if (b0 == 0xEFu && pos + 2 < s.size() &&
+            static_cast<unsigned char>(s[pos + 1]) == 0xBCu &&
+            static_cast<unsigned char>(s[pos + 2]) == 0x8Cu) {
+            sawComma = true;
+            pos += 3;
+            continue;
+        }
+        // Ideographic comma U+3001 (E3 80 81).
+        if (b0 == 0xE3u && pos + 2 < s.size() &&
+            static_cast<unsigned char>(s[pos + 1]) == 0x80u &&
+            static_cast<unsigned char>(s[pos + 2]) == 0x81u) {
+            sawComma = true;
+            pos += 3;
+            continue;
+        }
+        break;
+    }
+    return pos > start;
+}
+
+inline bool readSignedCoordInt(std::string_view s, std::size_t& pos, std::int64_t& outVal) noexcept {
+    if (pos >= s.size()) return false;
+    bool neg = false;
+    const auto b0 = static_cast<unsigned char>(s[pos]);
+    if (b0 == '-') {
+        neg = true;
+        ++pos;
+    } else if (b0 == '+') {
+        ++pos;
+    } else if (b0 == 0xE2u && pos + 2 < s.size() &&
+               static_cast<unsigned char>(s[pos + 1]) == 0x88u &&
+               static_cast<unsigned char>(s[pos + 2]) == 0x92u) {
+        // Unicode minus sign U+2212.
+        neg = true;
+        pos += 3;
+    }
+
+    int digit = 0;
+    if (!readUtf8Digit(s, pos, digit)) return false;
+    std::int64_t acc = digit;
+    int digits = 1;
+    while (readUtf8Digit(s, pos, digit)) {
+        ++digits;
+        if (digits > 9) return false;
+        acc = acc * 10 + digit;
+    }
+    if (neg) acc = -acc;
+    if (acc < -30000000LL || acc > 30000000LL) return false;
+    outVal = acc;
+    return true;
+}
+
+inline ParsedCoordLine parseSingleCoordLine(std::string_view line) {
+    ParsedCoordLine result{};
+    line = trimAsciiSpaces(line);
+    if (line.empty() || line.size() > 128) return result;
+
+    // Reject chat/command/bracketed markers outright.
+    for (char c : line) {
+        if (c == '<' || c == '>' || c == '[' || c == ']' || c == '/' || c == '{' || c == '}') {
+            return result;
+        }
+    }
+
+    // Locate the last ASCII ':' or full-width '：' (EF BC 9A).
+    std::size_t colonPos = std::string_view::npos;
+    std::size_t colonLen = 0;
+    for (std::size_t i = 0; i < line.size(); ++i) {
+        const auto b0 = static_cast<unsigned char>(line[i]);
+        if (b0 == ':') {
+            colonPos = i;
+            colonLen = 1;
+        } else if (b0 == 0xEFu && i + 2 < line.size() &&
+                   static_cast<unsigned char>(line[i + 1]) == 0xBCu &&
+                   static_cast<unsigned char>(line[i + 2]) == 0x9Au) {
+            colonPos = i;
+            colonLen = 3;
+            i += 2;
+        }
+    }
+
+    std::string_view tail = line;
+    if (colonPos != std::string_view::npos) {
+        const std::string_view prefix = trimAsciiSpaces(line.substr(0, colonPos));
+        if (prefix.empty() || prefix.size() > 40) return result;
+        int spaceCount = 0;
+        for (char c : prefix) {
+            if (c == ' ') ++spaceCount;
+        }
+        if (spaceCount > 3) return result;
+        result.hasColon = true;
+        result.hasKnownPrefix = isKnownCoordPrefix(prefix);
+        tail = trimAsciiSpaces(line.substr(colonPos + colonLen));
+    }
+
+    std::size_t pos = 0;
+    std::int64_t x = 0, y = 0, z = 0;
+    bool comma1 = false, comma2 = false;
+    if (!readSignedCoordInt(tail, pos, x)) return result;
+    if (!consumeCoordSeparator(tail, pos, comma1)) return result;
+    if (!readSignedCoordInt(tail, pos, y)) return result;
+    if (!consumeCoordSeparator(tail, pos, comma2)) return result;
+    if (!readSignedCoordInt(tail, pos, z)) return result;
+
+    // Only optional trailing whitespace is allowed after Z.
+    while (pos < tail.size() && (tail[pos] == ' ' || tail[pos] == '\t' || tail[pos] == '\r')) ++pos;
+    if (pos != tail.size()) return result;
+
+    // Without a colon prefix, require explicit comma separators to avoid matching
+    // arbitrary space-separated numbers (e.g. copy-coords boxes or chat scores).
+    if (!result.hasColon && (!comma1 || !comma2)) return result;
+
+    result.valid = true;
+    result.x = x;
+    result.y = y;
+    result.z = z;
+    return result;
+}
+
+} // namespace detail
+
+inline ParsedCoordLine parseNativeCoordLine(std::string_view rawUtf8) {
+    ParsedCoordLine invalid{};
+    if (rawUtf8.empty() || rawUtf8.size() > 192) return invalid;
+
+    const std::string cleaned = detail::stripFormattingAndBidiUtf8(rawUtf8);
+    if (cleaned.empty() || cleaned.size() > 160) return invalid;
+
+    // Vanilla player_position_text has 1 line ("Position: X, Y, Z") or at most
+    // 2 lines when an Education Agent is owned ("...\nAgent Pos: X, Y, Z").
+    std::string_view sv(cleaned);
+    std::string_view line1;
+    std::string_view line2;
+    int nonEmptyLines = 0;
+
+    std::size_t start = 0;
+    while (start <= sv.size()) {
+        const std::size_t nl = sv.find('\n', start);
+        const std::string_view seg = detail::trimAsciiSpaces(
+            nl == std::string_view::npos ? sv.substr(start) : sv.substr(start, nl - start));
+        if (!seg.empty()) {
+            ++nonEmptyLines;
+            if (nonEmptyLines == 1) line1 = seg;
+            else if (nonEmptyLines == 2) line2 = seg;
+            else return invalid; // 3+ lines -> not native coordinates
+        }
+        if (nl == std::string_view::npos) break;
+        start = nl + 1;
+    }
+
+    if (nonEmptyLines == 0) return invalid;
+    const ParsedCoordLine first = detail::parseSingleCoordLine(line1);
+    if (!first.valid) return invalid;
+
+    if (nonEmptyLines == 2) {
+        const ParsedCoordLine second = detail::parseSingleCoordLine(line2);
+        if (!second.valid) return invalid;
+    }
+    return first;
+}
+
+inline bool matchesNativeCoordsText(std::string_view rawUtf8,
+                                    const UiRect& textRect,
+                                    const NativeCoordMatchContext& ctx) {
+    if (!textRect.valid()) return false;
+    const float w = textRect.width();
+    const float h = textRect.height();
+    if (w < 6.0f || w > 300.0f || h < 4.0f || h > 40.0f) return false;
+
+    const ParsedCoordLine parsed = parseNativeCoordLine(rawUtf8);
+    if (!parsed.valid) return false;
+
+    // Rule 1: Live player block coordinates match (works in ANY language, ANY
+    // resource pack, and ANY HUD placement including notched phones).
+    if (ctx.hasPlayerPos) {
+        const std::int64_t tol = std::max(1, ctx.coordTolerance);
+        const std::int64_t dx = std::llabs(parsed.x - static_cast<std::int64_t>(ctx.playerBx));
+        const std::int64_t dy = std::llabs(parsed.y - static_cast<std::int64_t>(ctx.playerBy));
+        const std::int64_t dz = std::llabs(parsed.z - static_cast<std::int64_t>(ctx.playerBz));
+        if (dx <= tol && dy <= tol && dz <= tol) {
+            return true;
+        }
+    }
+
+    // Rule 2: Already-locked coordinate label position (covers 1-frame /tp or
+    // Nether portal jumps before LocalPlayerTickEvent refreshes live coords).
+    if (ctx.hasStickyRect && ctx.stickyRect.valid()) {
+        if (std::fabs(textRect.x0 - ctx.stickyRect.x0) <= 6.0f &&
+            std::fabs(textRect.y0 - ctx.stickyRect.y0) <= 6.0f) {
+            return true;
+        }
+    }
+
+    // Rule 3: Frame-0 server-join fallback before first LocalPlayerTickEvent
+    // (requires a known Mojang map.position prefix in the upper-left HUD zone,
+    // allowing up to 160 GUI units of safe-area / notch padding).
+    if (parsed.hasKnownPrefix &&
+        textRect.x0 >= -2.0f && textRect.x0 <= 160.0f &&
+        textRect.y0 >= -2.0f && textRect.y0 <= 160.0f) {
+        return true;
+    }
+
+    return false;
+}
+
+inline bool matchesNativeCoordBackground(const UiRect& imageRect, const UiRect& coordTextRect) noexcept {
+    if (!imageRect.valid() || !coordTextRect.valid()) return false;
+
+    const float imgW = imageRect.width();
+    const float imgH = imageRect.height();
+    const float txtW = coordTextRect.width();
+    const float txtH = coordTextRect.height();
+
+    if (imgW < 14.0f || imgW > 320.0f || imgH < 6.0f || imgH > 44.0f) return false;
+    // Vanilla hud_screen.json player_position: size = [textW + 6, textH + 2],
+    // text anchored bottom_middle -> imgX = txtX - 3, imgY = txtY - 2, imgY1 = txtY1.
+    if (imageRect.x0 < coordTextRect.x0 - 10.0f || imageRect.x0 > coordTextRect.x0 + 3.0f) return false;
+    if (imageRect.y0 < coordTextRect.y0 - 8.0f || imageRect.y0 > coordTextRect.y0 + 3.0f) return false;
+    if (imageRect.y1 < coordTextRect.y1 - 3.0f || imageRect.y1 > coordTextRect.y1 + 8.0f) return false;
+    if (imgH < txtH - 2.0f || imgH > txtH + 12.0f) return false;
+    // Allow horizontal width slack when coordinate digit counts change between frames.
+    if (imgW < txtW - 28.0f || imgW > txtW + 40.0f) return false;
+    if (imageRect.x1 < coordTextRect.x0 + 10.0f) return false;
+    return true;
+}
+
+// ---------------------------------------------------------------------------
 // Configuration & Snapshot structs
 // ---------------------------------------------------------------------------
 struct Config {
     bool autoStart = true;
     bool showF3Button = true;
+    int nativeCoordsMode = kNativeCoordsAlwaysHide;
     bool shadowText = true;
     bool spaceModules = true;
     bool enableAnimations = true;

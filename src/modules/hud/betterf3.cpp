@@ -20,7 +20,10 @@
 #include "core/memory/Hooks.hpp"
 #include "../misc/overlay_button_style.hpp"
 
+#include <pl/memory/Vtable.hpp>
+
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -56,6 +59,11 @@ constexpr std::uintptr_t kMaxValidPtr = 0x0001000000000000ULL;
 constexpr float kEntityScanRadius = 64.0f;
 constexpr std::size_t kMaxScannedActors = 512;
 constexpr float kServerFreshSeconds = 1.5f;
+constexpr const char* kMinecraftLibrary = "libminecraftpe.so";
+constexpr std::int64_t kLivePosFreshMs = 3000;
+constexpr std::int64_t kStickyRectFreshMs = 2000;
+constexpr std::int64_t kBgRectFreshMs = 750;
+constexpr std::int64_t kDiscoveryResetCooldownMs = 250;
 
 // Crisp 54x54 Minecraft keycap SVG for the optional floating F3 toggle button.
 constexpr const char* kF3ButtonSvg =
@@ -87,6 +95,19 @@ struct ActorVec {
     DistanceSortedActor* cap = nullptr;
 };
 
+struct UiVec2 {
+    float x;
+    float y;
+};
+
+// Matches Bedrock's RectangleArea layout (verified in huditems.cpp & itemhighlighter.cpp).
+struct UiRectArea {
+    float x0;
+    float x1;
+    float y0;
+    float y1;
+};
+
 using BlockSourceGetBiomeFn = const void* (*)(void* blockSource, const BlockPosI& pos);
 using BlockSourceGetBlockFn = const void* (*)(void* blockSource, const BlockPosI& pos);
 using BlockSourceGetBrightnessFn = float (*)(void* blockSource, const BlockPosI& pos);
@@ -102,6 +123,30 @@ using GetPerspectiveFn = int (*)(void* self);
 using RaknetUpdateFn = void (*)(void* raknetConnector);
 using SendToServerFn = void (*)(void* loopbackSender, void* packet);
 using ServerPlayerTickFn = void (*)(void* serverPlayer);
+
+// Universal ARM64 AAPCS64 signature covering both MinecraftUIRenderContext::drawText
+// overloads (slot 6: std::string&& [8 GP + s0] and slot 7: std::string_view [9 GP + s0]).
+// On ARM64, float alpha always occupies s0 independently of GP arguments x0..x7 / [sp+0].
+using UiDrawTextRawFn = void (*)(
+    void* context,
+    void* font,
+    const UiRectArea* rect,
+    std::uintptr_t a3,
+    std::uintptr_t a4,
+    std::uintptr_t a5,
+    std::uintptr_t a6,
+    std::uintptr_t a7,
+    std::uintptr_t stackArg0,
+    float alpha);
+using UiDrawImageFn = void (*)(
+    void* context,
+    const void* clientTexture,
+    const UiVec2* position,
+    const UiVec2* size,
+    const UiVec2* uv,
+    const UiVec2* uvSize,
+    bool colorCorrected);
+using ScreenViewRenderFn = void (*)(void* screenView, void* uiRenderContext);
 
 // Resolved non-hooked game helpers.
 BlockSourceGetBiomeFn s_getBiome = nullptr;
@@ -120,6 +165,38 @@ GetPerspectiveFn s_getPerspectiveOriginal = nullptr;
 RaknetUpdateFn s_raknetUpdateOriginal = nullptr;
 SendToServerFn s_sendToServerOriginal = nullptr;
 ServerPlayerTickFn s_serverPlayerTickOriginal = nullptr;
+
+// Native Bedrock coordinates suppression hooks.
+UiDrawTextRawFn s_drawText6Original = nullptr;
+UiDrawTextRawFn s_drawText7Original = nullptr;
+UiDrawImageFn s_drawImageOriginal = nullptr;
+ScreenViewRenderFn s_screenViewRenderOriginal = nullptr;
+
+// Live player feet block coordinates (updated every tick even when F3 is closed
+// so native coordinate suppression works in any language / custom resource pack).
+std::atomic<bool> s_hasLiveBlockPos{false};
+std::atomic<int> s_liveBx{0};
+std::atomic<int> s_liveBy{0};
+std::atomic<int> s_liveBz{0};
+std::atomic<std::int64_t> s_lastLivePosMs{0};
+
+// Native coordinate text/background tracking and persistent-mesh invalidation.
+struct InvalidatedUiContextEntry {
+    void* context = nullptr;
+    std::uint64_t gen = 0;
+};
+
+std::mutex s_nativeCoordMutex;
+std::atomic<bool> s_hasCoordRect{false};
+b3::UiRect s_coordRect{};
+std::int64_t s_coordRectSeenMs = 0;
+std::int64_t s_lastBgSuppressedMs = 0;
+std::int64_t s_lastDiscoveryResetMs = 0;
+bool s_discoveryResetDoneForRect = false;
+std::atomic<bool> s_lastRenderSuppressState{false};
+std::atomic<std::uint64_t> s_meshInvalidateGen{0};
+std::array<InvalidatedUiContextEntry, 4> s_invalidatedContexts{};
+std::size_t s_invalidatedCursor = 0;
 
 // Shared passive telemetry (updated from hooks / GL thread, read in snapshot).
 std::atomic<bool> s_hasFov{false};
@@ -256,6 +333,280 @@ std::string readLibcxxStringSafe(const void* strAddr, std::size_t maxLen = 96) {
         }
     }
     return out;
+}
+
+// Safely reads raw UTF-8 bytes from a libc++ std::string without stripping
+// non-ASCII scripts (Arabic, Chinese, Japanese, Russian, etc.).
+std::string readLibcxxUtf8Safe(const void* strAddr, std::size_t maxLen = 192) {
+    if (!isValidPtr(strAddr)) return {};
+    const auto* bytes = reinterpret_cast<const std::uint8_t*>(strAddr);
+    const std::uint8_t tag = bytes[0];
+    const char* dataPtr = nullptr;
+    std::size_t len = 0;
+
+    if ((tag & 1u) == 0u) {
+        len = static_cast<std::size_t>(tag >> 1);
+        if (len == 0 || len > 22) return {};
+        dataPtr = reinterpret_cast<const char*>(bytes + 1);
+    } else {
+        std::size_t sz = 0;
+        const char* ptr = nullptr;
+        std::memcpy(&sz, bytes + 8, sizeof(sz));
+        std::memcpy(&ptr, bytes + 16, sizeof(ptr));
+        if (sz == 0 || sz > maxLen || !isValidPtr(ptr)) return {};
+        len = sz;
+        dataPtr = ptr;
+    }
+
+    const std::size_t clamped = std::min(len, maxLen);
+    std::string out;
+    out.reserve(clamped);
+    for (std::size_t i = 0; i < clamped; ++i) {
+        if (dataPtr[i] == '\0') break;
+        out.push_back(dataPtr[i]);
+    }
+    return out;
+}
+
+// Auto-detects whether drawText received std::string_view (data, len in x3/x4)
+// or std::string&& (std::string* in x3, Color* in x4) and extracts raw UTF-8.
+std::string extractDrawTextUtf8(std::uintptr_t a3, std::uintptr_t a4, std::size_t maxLen = 192) {
+    if (a4 > 0 && a4 <= maxLen && isValidPtr(reinterpret_cast<const void*>(a3))) {
+        const auto* ptr = reinterpret_cast<const char*>(a3);
+        std::string out;
+        out.reserve(a4);
+        for (std::size_t i = 0; i < a4; ++i) {
+            if (ptr[i] == '\0') break;
+            out.push_back(ptr[i]);
+        }
+        return out;
+    }
+    if (a3 > 0 && a3 <= maxLen && isValidPtr(reinterpret_cast<const void*>(a4))) {
+        const auto* ptr = reinterpret_cast<const char*>(a4);
+        std::string out;
+        out.reserve(a3);
+        for (std::size_t i = 0; i < a3; ++i) {
+            if (ptr[i] == '\0') break;
+            out.push_back(ptr[i]);
+        }
+        return out;
+    }
+    if (isValidPtr(reinterpret_cast<const void*>(a3)) && isValidPtr(reinterpret_cast<const void*>(a4))) {
+        return readLibcxxUtf8Safe(reinterpret_cast<const void*>(a3), maxLen);
+    }
+    return {};
+}
+
+std::int64_t steadyNowMs() noexcept {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        Clock::now().time_since_epoch()).count();
+}
+
+void bumpNativeCoordsMeshGeneration() noexcept {
+    s_meshInvalidateGen.fetch_add(1, std::memory_order_acq_rel);
+}
+
+bool shouldSuppressNativeCoordsNow() noexcept {
+    return g_betterF3Mod && g_betterF3Mod->shouldSuppressNativeCoords();
+}
+
+void invokeRemovePersistentMeshes(void* uiRenderContext) {
+    if (!isValidPtr(uiRenderContext)) return;
+    void** vtable = nullptr;
+    if (!readField(uiRenderContext, 0, vtable) || !isValidPtr(vtable)) return;
+    // Bounds-guard: verify surrounding known MinecraftUIRenderContext slots (9, 31, 32, 33).
+    if (!isValidPtr(vtable[off::VTable::MinecraftUIRenderContextDrawImage]) ||
+        !isValidPtr(vtable[off::VTable::MinecraftUIRenderContextFinish]) ||
+        !isValidPtr(vtable[off::VTable::MinecraftUIRenderContextRemovePersistentMeshes]) ||
+        !isValidPtr(vtable[off::VTable::MinecraftUIRenderContextGetTexture])) {
+        return;
+    }
+    using RemovePersistentMeshesFn = void (*)(void*);
+    reinterpret_cast<RemovePersistentMeshesFn>(
+        vtable[off::VTable::MinecraftUIRenderContextRemovePersistentMeshes])(uiRenderContext);
+}
+
+void drawTextCommonDetour(
+    UiDrawTextRawFn original,
+    void* context,
+    void* font,
+    const UiRectArea* rect,
+    std::uintptr_t a3,
+    std::uintptr_t a4,
+    std::uintptr_t a5,
+    std::uintptr_t a6,
+    std::uintptr_t a7,
+    std::uintptr_t stackArg0,
+    float alpha) {
+    if (shouldSuppressNativeCoordsNow() && isValidPtr(rect)) {
+        UiRectArea area{};
+        std::memcpy(&area, rect, sizeof(area));
+        const b3::UiRect uiRect{area.x0, area.y0, area.x1, area.y1};
+        if (uiRect.valid() &&
+            uiRect.width() >= 6.0f && uiRect.width() <= 300.0f &&
+            uiRect.height() >= 4.0f && uiRect.height() <= 40.0f) {
+            const std::string utf8 = extractDrawTextUtf8(a3, a4);
+            if (utf8.size() >= 5 && utf8.size() <= 192) {
+                const std::int64_t nowMs = steadyNowMs();
+                b3::NativeCoordMatchContext matchCtx{};
+                const std::int64_t liveMs = s_lastLivePosMs.load(std::memory_order_relaxed);
+                if (s_hasLiveBlockPos.load(std::memory_order_relaxed) &&
+                    liveMs > 0 && (nowMs - liveMs) <= kLivePosFreshMs) {
+                    matchCtx.hasPlayerPos = true;
+                    matchCtx.playerBx = s_liveBx.load(std::memory_order_relaxed);
+                    matchCtx.playerBy = s_liveBy.load(std::memory_order_relaxed);
+                    matchCtx.playerBz = s_liveBz.load(std::memory_order_relaxed);
+                }
+                {
+                    std::lock_guard lock(s_nativeCoordMutex);
+                    if (s_hasCoordRect.load(std::memory_order_relaxed) &&
+                        s_coordRectSeenMs > 0 && (nowMs - s_coordRectSeenMs) <= kStickyRectFreshMs) {
+                        matchCtx.hasStickyRect = true;
+                        matchCtx.stickyRect = s_coordRect;
+                    }
+                }
+
+                if (b3::matchesNativeCoordsText(utf8, uiRect, matchCtx)) {
+                    bool needDiscoveryReset = false;
+                    {
+                        std::lock_guard lock(s_nativeCoordMutex);
+                        const bool hadRect = s_hasCoordRect.load(std::memory_order_relaxed);
+                        const bool moved = !hadRect ||
+                            std::fabs(uiRect.x0 - s_coordRect.x0) > 4.0f ||
+                            std::fabs(uiRect.y0 - s_coordRect.y0) > 4.0f;
+                        if (moved) {
+                            s_discoveryResetDoneForRect = false;
+                        }
+                        s_coordRect = uiRect;
+                        s_coordRectSeenMs = nowMs;
+                        s_hasCoordRect.store(true, std::memory_order_release);
+
+                        // If the background image was cached in a persistent sprite batch
+                        // before we discovered the coordinate rect, request a single mesh
+                        // reset so drawImage runs and suppresses the black backdrop too.
+                        const bool bgActive = (s_lastBgSuppressedMs > 0) &&
+                            ((nowMs - s_lastBgSuppressedMs) <= 150);
+                        if (!bgActive && !s_discoveryResetDoneForRect &&
+                            (nowMs - s_lastDiscoveryResetMs) >= kDiscoveryResetCooldownMs) {
+                            s_discoveryResetDoneForRect = true;
+                            s_lastDiscoveryResetMs = nowMs;
+                            needDiscoveryReset = true;
+                        }
+                    }
+                    if (needDiscoveryReset) {
+                        bumpNativeCoordsMeshGeneration();
+                    }
+                    return; // Suppress native coordinate label.
+                }
+            }
+        }
+    }
+
+    if (original) {
+        original(context, font, rect, a3, a4, a5, a6, a7, stackArg0, alpha);
+    }
+}
+
+void drawTextSlot6Detour(
+    void* context, void* font, const UiRectArea* rect,
+    std::uintptr_t a3, std::uintptr_t a4, std::uintptr_t a5,
+    std::uintptr_t a6, std::uintptr_t a7, std::uintptr_t stackArg0, float alpha) {
+    drawTextCommonDetour(s_drawText6Original, context, font, rect, a3, a4, a5, a6, a7, stackArg0, alpha);
+}
+
+void drawTextSlot7Detour(
+    void* context, void* font, const UiRectArea* rect,
+    std::uintptr_t a3, std::uintptr_t a4, std::uintptr_t a5,
+    std::uintptr_t a6, std::uintptr_t a7, std::uintptr_t stackArg0, float alpha) {
+    drawTextCommonDetour(s_drawText7Original, context, font, rect, a3, a4, a5, a6, a7, stackArg0, alpha);
+}
+
+void drawImageDetour(
+    void* context,
+    const void* clientTexture,
+    const UiVec2* position,
+    const UiVec2* size,
+    const UiVec2* uv,
+    const UiVec2* uvSize,
+    bool colorCorrected) {
+    if (shouldSuppressNativeCoordsNow() &&
+        s_hasCoordRect.load(std::memory_order_acquire) &&
+        isValidPtr(position) && isValidPtr(size)) {
+        UiVec2 pos{};
+        UiVec2 sz{};
+        std::memcpy(&pos, position, sizeof(pos));
+        std::memcpy(&sz, size, sizeof(sz));
+        if (std::isfinite(pos.x) && std::isfinite(pos.y) &&
+            std::isfinite(sz.x) && std::isfinite(sz.y) &&
+            sz.x >= 14.0f && sz.x <= 320.0f &&
+            sz.y >= 6.0f && sz.y <= 44.0f) {
+            const b3::UiRect imgRect{pos.x, pos.y, pos.x + sz.x, pos.y + sz.y};
+            const std::int64_t nowMs = steadyNowMs();
+            bool suppressBg = false;
+            {
+                std::lock_guard lock(s_nativeCoordMutex);
+                if (s_coordRectSeenMs > 0 && (nowMs - s_coordRectSeenMs) <= kBgRectFreshMs &&
+                    b3::matchesNativeCoordBackground(imgRect, s_coordRect)) {
+                    s_lastBgSuppressedMs = nowMs;
+                    suppressBg = true;
+                }
+            }
+            if (suppressBg) {
+                return; // Suppress native coordinate dark backdrop image.
+            }
+        }
+    }
+
+    if (s_drawImageOriginal) {
+        s_drawImageOriginal(context, clientTexture, position, size, uv, uvSize, colorCorrected);
+    }
+}
+
+void screenViewRenderDetour(void* screenView, void* uiRenderContext) {
+    const bool suppressNow = shouldSuppressNativeCoordsNow();
+    const bool prevSuppress = s_lastRenderSuppressState.exchange(suppressNow, std::memory_order_acq_rel);
+    if (suppressNow != prevSuppress) {
+        bumpNativeCoordsMeshGeneration();
+    }
+
+    const std::uint64_t gen = s_meshInvalidateGen.load(std::memory_order_acquire);
+    if (gen > 0 && isValidPtr(uiRenderContext)) {
+        bool alreadyHandled = false;
+        {
+            std::lock_guard lock(s_nativeCoordMutex);
+            for (auto& entry : s_invalidatedContexts) {
+                if (entry.context == uiRenderContext) {
+                    if (entry.gen == gen) {
+                        alreadyHandled = true;
+                    } else {
+                        entry.gen = gen;
+                    }
+                    break;
+                }
+            }
+            if (!alreadyHandled) {
+                bool found = false;
+                for (const auto& entry : s_invalidatedContexts) {
+                    if (entry.context == uiRenderContext && entry.gen == gen) {
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found) {
+                    s_invalidatedContexts[s_invalidatedCursor % s_invalidatedContexts.size()] =
+                        InvalidatedUiContextEntry{uiRenderContext, gen};
+                    ++s_invalidatedCursor;
+                }
+            }
+        }
+        if (!alreadyHandled) {
+            invokeRemovePersistentMeshes(uiRenderContext);
+        }
+    }
+
+    if (s_screenViewRenderOriginal) {
+        s_screenViewRenderOriginal(screenView, uiRenderContext);
+    }
 }
 
 // Strip Minecraft section color formatting (§x) for clean display in BetterF3.
@@ -496,9 +847,34 @@ void resolveGameFunctions() {
 
 void handleLocalPlayerTick(const bedrocktools::events::LocalPlayerTickEvent& ev) {
     if (!g_betterF3Mod || !g_betterF3Mod->enabled) return;
-    if (!g_betterF3Mod->isOverlayOpen()) return;
     auto* player = ev.player;
     if (!isValidPtr(player)) return;
+
+    // Lightweight feet-coordinate capture runs even when F3 is closed so
+    // native Bedrock coordinate suppression matches live (X, Y, Z) in any language.
+    bedrocktools::sdk::Vec3 aabbFeet{};
+    const bool hasAabbFeet = readActorFeetPosition(player, aabbFeet);
+    void* stateVec = nullptr;
+    bedrocktools::sdk::Vec3 statePos{};
+    bool hasStatePos = false;
+    if (readField(player, off::Actor::mStateVectorComponent, stateVec) && isValidPtr(stateVec)) {
+        if (readField(stateVec, off::StateVectorComponent::mPosition, statePos) &&
+            std::isfinite(statePos.x) && std::isfinite(statePos.y) && std::isfinite(statePos.z)) {
+            hasStatePos = true;
+        }
+    }
+    if (hasStatePos || hasAabbFeet) {
+        const float px = hasStatePos ? statePos.x : aabbFeet.x;
+        const float py = hasAabbFeet ? aabbFeet.y : statePos.y;
+        const float pz = hasStatePos ? statePos.z : aabbFeet.z;
+        s_liveBx.store(static_cast<int>(std::floor(px)), std::memory_order_relaxed);
+        s_liveBy.store(static_cast<int>(std::floor(py)), std::memory_order_relaxed);
+        s_liveBz.store(static_cast<int>(std::floor(pz)), std::memory_order_relaxed);
+        s_lastLivePosMs.store(steadyNowMs(), std::memory_order_relaxed);
+        s_hasLiveBlockPos.store(true, std::memory_order_release);
+    }
+
+    if (!g_betterF3Mod->isOverlayOpen()) return;
 
     resolveGameFunctions();
 
@@ -541,25 +917,17 @@ void handleLocalPlayerTick(const bedrocktools::events::LocalPlayerTickEvent& ev)
     //   X/Z come directly from StateVectorComponent::mPosition (fallback AABB center).
     //   Y comes from AABBShapeComponent::mAABB.min.y (exact feet Y, matching vanilla
     //   Show Coordinates and Java/BetterF3 instead of Bedrock's eye-height mPosition.y).
-    bedrocktools::sdk::Vec3 aabbFeet{};
-    const bool hasAabbFeet = readActorFeetPosition(player, aabbFeet);
-
-    void* stateVec = nullptr;
-    if (readField(player, off::Actor::mStateVectorComponent, stateVec) && isValidPtr(stateVec)) {
-        bedrocktools::sdk::Vec3 pos{};
+    if (hasStatePos) {
+        snap.hasPlayer = true;
+        snap.posX = statePos.x;
+        snap.posY = hasAabbFeet ? aabbFeet.y : statePos.y;
+        snap.posZ = statePos.z;
         bedrocktools::sdk::Vec3 prev{};
-        if (readField(stateVec, off::StateVectorComponent::mPosition, pos) &&
-            std::isfinite(pos.x) && std::isfinite(pos.y) && std::isfinite(pos.z)) {
-            snap.hasPlayer = true;
-            snap.posX = pos.x;
-            snap.posY = hasAabbFeet ? aabbFeet.y : pos.y;
-            snap.posZ = pos.z;
-            if (readField(stateVec, off::StateVectorComponent::mPreviousPosition, prev) &&
-                std::isfinite(prev.x) && std::isfinite(prev.y) && std::isfinite(prev.z)) {
-                snap.velX = (pos.x - prev.x) * 20.0f;
-                snap.velY = (pos.y - prev.y) * 20.0f;
-                snap.velZ = (pos.z - prev.z) * 20.0f;
-            }
+        if (readField(stateVec, off::StateVectorComponent::mPreviousPosition, prev) &&
+            std::isfinite(prev.x) && std::isfinite(prev.y) && std::isfinite(prev.z)) {
+            snap.velX = (statePos.x - prev.x) * 20.0f;
+            snap.velY = (statePos.y - prev.y) * 20.0f;
+            snap.velZ = (statePos.z - prev.z) * 20.0f;
         }
     }
     if (!snap.hasPlayer && hasAabbFeet) {
@@ -919,6 +1287,7 @@ void BetterF3Module::onInit() {
                     g_betterF3Mod->mContainerOpen.store(
                         ev.phase == bedrocktools::events::ScreenPhase::Opened,
                         std::memory_order_relaxed);
+                    bumpNativeCoordsMeshGeneration();
                 }
             });
     }
@@ -954,6 +1323,46 @@ void BetterF3Module::installNativeHooks() {
         bedrocktools::hooks::install(reinterpret_cast<void*>(addr),
                                      reinterpret_cast<void*>(&serverPlayerTickDetour),
                                      reinterpret_cast<void**>(&s_serverPlayerTickOriginal));
+    }
+
+    // Native Bedrock coordinates suppression hooks (24MinecraftUIRenderContext + ScreenView::render).
+    std::uintptr_t drawText6 = pl::memory::resolveVtableFunction(
+        "24MinecraftUIRenderContext",
+        off::VTable::MinecraftUIRenderContextDrawText,
+        kMinecraftLibrary);
+    if (!drawText6) {
+        drawText6 = bedrocktools::memory::resolve(SignatureId::MinecraftUIRenderContextDrawText);
+    }
+    if (drawText6) {
+        bedrocktools::hooks::install(reinterpret_cast<void*>(drawText6),
+                                     reinterpret_cast<void*>(&drawTextSlot6Detour),
+                                     reinterpret_cast<void**>(&s_drawText6Original));
+    }
+
+    const std::uintptr_t drawText7 = pl::memory::resolveVtableFunction(
+        "24MinecraftUIRenderContext",
+        off::VTable::MinecraftUIRenderContextDrawTextView,
+        kMinecraftLibrary);
+    if (drawText7 && drawText7 != drawText6) {
+        bedrocktools::hooks::install(reinterpret_cast<void*>(drawText7),
+                                     reinterpret_cast<void*>(&drawTextSlot7Detour),
+                                     reinterpret_cast<void**>(&s_drawText7Original));
+    }
+
+    const std::uintptr_t drawImage = pl::memory::resolveVtableFunction(
+        "24MinecraftUIRenderContext",
+        off::VTable::MinecraftUIRenderContextDrawImage,
+        kMinecraftLibrary);
+    if (drawImage) {
+        bedrocktools::hooks::install(reinterpret_cast<void*>(drawImage),
+                                     reinterpret_cast<void*>(&drawImageDetour),
+                                     reinterpret_cast<void**>(&s_drawImageOriginal));
+    }
+
+    if (const auto addr = bedrocktools::memory::resolve(SignatureId::ScreenViewRender)) {
+        bedrocktools::hooks::install(reinterpret_cast<void*>(addr),
+                                     reinterpret_cast<void*>(&screenViewRenderDetour),
+                                     reinterpret_cast<void**>(&s_screenViewRenderOriginal));
     }
 }
 
@@ -1018,14 +1427,17 @@ void BetterF3Module::onEnable() {
     registerMinecraftFont();
     if (!mButtonRegistered) registerOverlayButton();
     mOverlayOpen.store(autoStart, std::memory_order_relaxed);
+    mNativeCoordsMode.store(b3::safeNativeCoordsMode(nativeCoordsMode), std::memory_order_relaxed);
     mLastFrameTime = Clock::now();
     mFpsTracker.reset();
+    bumpNativeCoordsMeshGeneration();
 }
 
 void BetterF3Module::onDisable() {
     mOverlayOpen.store(false, std::memory_order_relaxed);
     mAnimator.progress = 0.0f;
     clearOverlay();
+    bumpNativeCoordsMeshGeneration();
 }
 
 bool BetterF3Module::onKeyEvent(int keyCode, bool down) {
@@ -1038,20 +1450,38 @@ bool BetterF3Module::onKeyEvent(int keyCode, bool down) {
 void BetterF3Module::toggleOverlay() {
     const bool next = !mOverlayOpen.load(std::memory_order_relaxed);
     mOverlayOpen.store(next, std::memory_order_relaxed);
+    bumpNativeCoordsMeshGeneration();
 }
 
 void BetterF3Module::setOverlayOpen(bool open) {
     mOverlayOpen.store(open, std::memory_order_relaxed);
+    bumpNativeCoordsMeshGeneration();
 }
 
 bool BetterF3Module::isOverlayOpen() const noexcept {
     return mOverlayOpen.load(std::memory_order_relaxed);
 }
 
+void BetterF3Module::setNativeCoordsMode(int mode) {
+    nativeCoordsMode = b3::safeNativeCoordsMode(mode);
+    mNativeCoordsMode.store(nativeCoordsMode, std::memory_order_relaxed);
+    bumpNativeCoordsMeshGeneration();
+}
+
+bool BetterF3Module::shouldSuppressNativeCoords() const noexcept {
+    const bool containerHidden = hideInContainer && mContainerOpen.load(std::memory_order_relaxed);
+    const bool overlayVisible = enabled && mOverlayOpen.load(std::memory_order_relaxed) && !containerHidden;
+    return b3::shouldSuppressNativeCoords(
+        enabled,
+        mNativeCoordsMode.load(std::memory_order_relaxed),
+        overlayVisible);
+}
+
 b3::Config BetterF3Module::buildConfig() const {
     b3::Config cfg{};
     cfg.autoStart = autoStart;
     cfg.showF3Button = showF3Button;
+    cfg.nativeCoordsMode = b3::safeNativeCoordsMode(nativeCoordsMode);
     cfg.shadowText = shadowText;
     cfg.spaceModules = spaceModules;
     cfg.enableAnimations = enableAnimations;
@@ -1251,6 +1681,9 @@ bool BetterF3Module::onMenuConfigChanged(std::string_view key, std::string_view 
         showF3Button = parseBoolString(value);
         registerOverlayButton();
         return true;
+    } else if (key == "nativeCoords") {
+        setNativeCoordsMode(b3::parseNativeCoordsRadio(value, nativeCoordsMode));
+        return true;
     } else if (key == "shadowText") {
         shadowText = parseBoolString(value);
         return true;
@@ -1274,6 +1707,7 @@ bool BetterF3Module::onMenuConfigChanged(std::string_view key, std::string_view 
         return true;
     } else if (key == "hideInContainer") {
         hideInContainer = parseBoolString(value);
+        bumpNativeCoordsMeshGeneration();
         return true;
     } else if (key == "memoryColorToggle") {
         memoryColorToggle = parseBoolString(value);
@@ -1313,6 +1747,7 @@ void BetterF3Module::saveConfig(nlohmann::json& j) {
     Module::saveConfig(j);
     j["autoStart"] = autoStart;
     j["showF3Button"] = showF3Button;
+    j["nativeCoords"] = b3::nativeCoordsRadioValue(nativeCoordsMode);
     j["shadowText"] = shadowText;
     j["spaceModules"] = spaceModules;
     j["enableAnimations"] = enableAnimations;
@@ -1349,6 +1784,13 @@ void BetterF3Module::loadConfig(const nlohmann::json& j) {
 
     loadBool("autoStart", autoStart);
     loadBool("showF3Button", showF3Button);
+    if (j.contains("nativeCoords")) {
+        if (j["nativeCoords"].is_string()) {
+            setNativeCoordsMode(b3::parseNativeCoordsRadio(j["nativeCoords"].get<std::string>(), nativeCoordsMode));
+        } else if (j["nativeCoords"].is_number_integer()) {
+            setNativeCoordsMode(j["nativeCoords"].get<int>());
+        }
+    }
     loadBool("shadowText", shadowText);
     loadBool("spaceModules", spaceModules);
     loadBool("enableAnimations", enableAnimations);
@@ -1372,4 +1814,5 @@ void BetterF3Module::loadConfig(const nlohmann::json& j) {
     loadBool("showTarget", showTarget);
 
     mOverlayOpen.store(autoStart, std::memory_order_relaxed);
+    bumpNativeCoordsMeshGeneration();
 }

@@ -239,6 +239,8 @@ bool shouldResolveSignature(SignatureId id) noexcept {
         case SignatureId::HitResultGetEntity:
         case SignatureId::ActorFetchNearbyActorsSorted:
         case SignatureId::ActorIsPlayer:
+        case SignatureId::MinecraftUIRenderContextDrawText:
+        case SignatureId::ScreenViewRender:
             return true;
         default:
             return false;

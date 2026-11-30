@@ -15,6 +15,7 @@ public:
     // General settings (exposed to LeviLauncher ModMenu).
     bool autoStart = true;
     bool showF3Button = true;
+    int nativeCoordsMode = bedrocktools::betterf3::kNativeCoordsAlwaysHide;
     bool shadowText = true;
     bool spaceModules = true;
     bool enableAnimations = true;
@@ -56,6 +57,10 @@ public:
     void setOverlayOpen(bool open);
     bool isOverlayOpen() const noexcept;
 
+    // Native Bedrock coordinates suppression (hides forced server coordinates).
+    void setNativeCoordsMode(int mode);
+    bool shouldSuppressNativeCoords() const noexcept;
+
     // Pure snapshot helper used both at runtime and in host tests.
     bedrocktools::betterf3::Config buildConfig() const;
     bedrocktools::betterf3::DebugSnapshot currentSnapshot() const;
@@ -75,6 +80,7 @@ private:
 
     std::atomic<bool> mOverlayOpen{true};
     std::atomic<bool> mContainerOpen{false};
+    std::atomic<int> mNativeCoordsMode{bedrocktools::betterf3::kNativeCoordsAlwaysHide};
     bool mFontRegistered = false;
     bool mButtonRegistered = false;
     bool mOverlayDrawn = false;
