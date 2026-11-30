@@ -222,6 +222,12 @@ void registerModulesWithLauncher() {
                     } else if (kLower == "maxportals") {
                         minVal = 1;
                         maxVal = 6;
+                    } else if (kLower == "equipdelayms") {
+                        minVal = 0;
+                        maxVal = 1000;
+                    } else if (kLower == "mindurabilitypercent") {
+                        minVal = 0;
+                        maxVal = 50;
                     } else if (kLower.find("time") != std::string::npos) {
                         maxVal = 24000;
                     } else if (kLower.find("red") != std::string::npos ||

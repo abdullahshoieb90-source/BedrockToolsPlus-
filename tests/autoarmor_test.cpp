@@ -1,0 +1,846 @@
+// Host end-to-end unit tests for AutoArmorModule (production autoarmor.cpp
+// + autoarmor_logic.hpp).
+// Build and run via ./scripts/run_tests.sh.
+
+#include "modules/misc/autoarmor.cpp"
+
+#include <bedrocktools/events/EventBus.hpp>
+#include <bedrocktools/events/LocalPlayerTickEvent.hpp>
+#include <bedrocktools/events/ScreenStateEvent.hpp>
+
+#include <array>
+#include <cassert>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <iostream>
+#include <map>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace {
+
+// Decode our LibcxxStringBox the exact same way libminecraftpe.so libc++ does!
+std::string decodeLibcxxBox(const LibcxxStringBox& box) {
+    if ((box.raw[0] & 1u) == 0u) {
+        const std::size_t len = static_cast<std::size_t>(box.raw[0] >> 1);
+        return std::string(reinterpret_cast<const char*>(box.raw + 1), len);
+    }
+    std::uint64_t sizeWord = 0;
+    std::uint64_t ptrWord = 0;
+    std::memcpy(&sizeWord, box.raw + 8, sizeof(sizeWord));
+    std::memcpy(&ptrWord, box.raw + 16, sizeof(ptrWord));
+    return std::string(reinterpret_cast<const char*>(static_cast<std::uintptr_t>(ptrWord)),
+                       static_cast<std::size_t>(sizeWord));
+}
+
+template <typename T>
+void writeAt(std::byte* buf, std::size_t offset, const T& value) {
+    std::memcpy(buf + offset, &value, sizeof(T));
+}
+
+// ---------------------------------------------------------------------------
+// Fake Bedrock Item, NBT, ItemStack, Container, Player, GameMode, and
+// ContainerScreenController / ContainerManagerController fixtures
+// ---------------------------------------------------------------------------
+struct FakeNbtNode {
+    alignas(8) std::array<std::byte, 0x70> bytes{};
+
+    void setByte(std::int8_t v) {
+        writeAt(bytes.data(), off::ShulkerPreview::NbtNodeType, std::uint32_t{1});
+        writeAt(bytes.data(), off::ShulkerPreview::NbtNodeNumericValue, v);
+    }
+    void setShort(std::int16_t v) {
+        writeAt(bytes.data(), off::ShulkerPreview::NbtNodeType, std::uint32_t{2});
+        writeAt(bytes.data(), off::ShulkerPreview::NbtNodeNumericValue, v);
+    }
+    void setInt(std::int32_t v) {
+        writeAt(bytes.data(), off::ShulkerPreview::NbtNodeType, std::uint32_t{3});
+        writeAt(bytes.data(), off::ShulkerPreview::NbtNodeNumericValue, v);
+    }
+    void setList(const std::vector<void*>& ptrs) {
+        writeAt(bytes.data(), off::ShulkerPreview::NbtNodeType, std::uint32_t{9});
+        const auto begin = reinterpret_cast<std::uintptr_t>(ptrs.data());
+        const auto end = reinterpret_cast<std::uintptr_t>(ptrs.data() + ptrs.size());
+        writeAt(bytes.data(), off::ShulkerPreview::NbtNodeNumericValue, begin);
+        writeAt(bytes.data(), off::ShulkerPreview::NbtNodeNumericValue + sizeof(void*), end);
+    }
+    void* ptr() { return bytes.data(); }
+};
+
+std::unordered_map<const void*, std::unordered_map<std::string, void*>> g_nbtTrees;
+std::unordered_map<const void*, std::string> g_stackRawNames;
+std::uint64_t g_nowMs = 1000ULL;
+
+std::uint64_t fakeClockMs() { return g_nowMs; }
+
+void* fakeNbtTreeFind(void* treeRoot, const NbtTreeKey* key) {
+    auto it = g_nbtTrees.find(treeRoot);
+    if (it == g_nbtTrees.end() || !key || !key->data) {
+        return static_cast<std::byte*>(treeRoot) - off::ShulkerPreview::CompoundTagTreeRoot +
+               off::ShulkerPreview::CompoundTagTreeEnd;
+    }
+    std::string k(key->data, key->len);
+    auto entry = it->second.find(k);
+    if (entry == it->second.end()) {
+        return static_cast<std::byte*>(treeRoot) - off::ShulkerPreview::CompoundTagTreeRoot +
+               off::ShulkerPreview::CompoundTagTreeEnd;
+    }
+    return entry->second;
+}
+
+std::string fakeGetRawNameId(void* stack) {
+    auto it = g_stackRawNames.find(stack);
+    return it == g_stackRawNames.end() ? std::string{} : it->second;
+}
+
+struct FakeStackNbt {
+    alignas(8) std::array<std::byte, 0x30> rootCompound{};
+    FakeNbtNode damageNode{};
+    FakeNbtNode enchListNode{};
+    std::vector<std::array<std::byte, 0x30>> entryCompounds{};
+    std::vector<FakeNbtNode> idNodes{};
+    std::vector<FakeNbtNode> lvlNodes{};
+    std::vector<void*> entryPtrs{};
+
+    void build(int damage, const std::vector<std::pair<int, int>>& enchants) {
+        auto& rootMap = g_nbtTrees[rootCompound.data() + off::ShulkerPreview::CompoundTagTreeRoot];
+        rootMap.clear();
+        if (damage > 0) {
+            damageNode.setInt(damage);
+            rootMap["Damage"] = damageNode.ptr();
+        }
+        entryCompounds.clear();
+        idNodes.clear();
+        lvlNodes.clear();
+        entryPtrs.clear();
+        if (!enchants.empty()) {
+            entryCompounds.resize(enchants.size());
+            idNodes.resize(enchants.size());
+            lvlNodes.resize(enchants.size());
+            entryPtrs.reserve(enchants.size());
+            for (std::size_t i = 0; i < enchants.size(); ++i) {
+                idNodes[i].setShort(static_cast<std::int16_t>(enchants[i].first));
+                lvlNodes[i].setShort(static_cast<std::int16_t>(enchants[i].second));
+                auto& entryMap = g_nbtTrees[entryCompounds[i].data() + off::ShulkerPreview::CompoundTagTreeRoot];
+                entryMap.clear();
+                entryMap["id"] = idNodes[i].ptr();
+                entryMap["lvl"] = lvlNodes[i].ptr();
+                entryPtrs.push_back(entryCompounds[i].data());
+            }
+            enchListNode.setList(entryPtrs);
+            rootMap["ench"] = enchListNode.ptr();
+        }
+    }
+};
+
+struct alignas(8) FakeItemStack {
+    std::array<std::byte, off::Inventory::ItemStackSize> bytes{};
+
+    void clear() {
+        bytes.fill(std::byte{0});
+        g_stackRawNames.erase(bytes.data());
+    }
+};
+
+struct FakeItemDef {
+    void* vtablePtr = nullptr; // offset 0: Item's vtable pointer!
+    void* vtable[48]{};
+    short maxDamage = 0;
+    std::string descriptionId{};
+    void* selfPtr = nullptr;   // acts as SharedCounter<Item> pointing to `this`!
+
+    static const std::string& getDescId(const void* self) {
+        return static_cast<const FakeItemDef*>(self)->descriptionId;
+    }
+    static short getMaxDmg(void* self) {
+        return static_cast<FakeItemDef*>(self)->maxDamage;
+    }
+
+    FakeItemDef(const char* rawName, short maxDmg)
+        : maxDamage(maxDmg), descriptionId(std::string("item.") + rawName + ".name") {
+        vtable[off::Inventory::ItemGetDescriptionIdVtableIndex] = reinterpret_cast<void*>(&getDescId);
+        vtable[off::VTable::ItemGetMaxDamage] = reinterpret_cast<void*>(&getMaxDmg);
+        vtablePtr = vtable;
+        selfPtr = this;
+    }
+};
+
+void setFakeStack(
+    FakeItemStack& slot,
+    FakeItemDef* item,
+    const std::string& rawName,
+    std::uint8_t count = 1,
+    FakeStackNbt* nbt = nullptr) {
+    slot.clear();
+    if (!item || count == 0) return;
+    writeAt(slot.bytes.data(), off::Inventory::ItemStackItemCounter, &item->selfPtr);
+    writeAt(slot.bytes.data(), off::Inventory::ItemStackCount, count);
+    writeAt(slot.bytes.data(), off::Inventory::ItemStackValid, std::uint8_t{1});
+    if (nbt) {
+        writeAt(slot.bytes.data(), off::ShulkerPreview::ItemStackBaseUserData, nbt->rootCompound.data());
+    }
+    g_stackRawNames[slot.bytes.data()] = rawName;
+}
+
+void swapFakeStacks(FakeItemStack& a, FakeItemStack& b) {
+    std::string nameA = g_stackRawNames.count(a.bytes.data()) ? g_stackRawNames[a.bytes.data()] : std::string{};
+    std::string nameB = g_stackRawNames.count(b.bytes.data()) ? g_stackRawNames[b.bytes.data()] : std::string{};
+    std::swap(a.bytes, b.bytes);
+    if (nameB.empty()) g_stackRawNames.erase(a.bytes.data());
+    else g_stackRawNames[a.bytes.data()] = nameB;
+    if (nameA.empty()) g_stackRawNames.erase(b.bytes.data());
+    else g_stackRawNames[b.bytes.data()] = nameA;
+}
+
+struct FakeFillingContainer {
+    alignas(8) std::array<std::byte, 0x180> bytes{};
+    std::vector<FakeItemStack> slots;
+
+    explicit FakeFillingContainer(std::size_t n) : slots(n) {
+        const auto begin = reinterpret_cast<std::uintptr_t>(slots.data());
+        const auto end = reinterpret_cast<std::uintptr_t>(slots.data() + slots.size());
+        writeAt(bytes.data(), off::Inventory::FillingContainerItems, begin);
+        writeAt(bytes.data(), off::Inventory::FillingContainerItems + sizeof(void*), end);
+    }
+
+    void* ptr() { return bytes.data(); }
+};
+
+struct FakeGameMode {
+    void* vtablePtr = nullptr;
+    void* vtable[24]{};
+    FakeFillingContainer* armor = nullptr;
+    FakeFillingContainer* inv = nullptr;
+    int* selectedSlotPtr = nullptr;
+    bool succeed = true;
+    int useCalls = 0;
+    int lastUsedSlot = -1;
+    std::uint32_t lastHand = 99;
+
+    static bool useItemFn(void* self, void* itemStack, std::uint32_t handSlot) {
+        auto* gm = static_cast<FakeGameMode*>(self);
+        ++gm->useCalls;
+        gm->lastHand = handSlot;
+        gm->lastUsedSlot = gm->selectedSlotPtr ? *gm->selectedSlotPtr : -1;
+        if (!gm->succeed || !gm->inv || !gm->armor) return false;
+        // Locate stack in hotbar and swap with its armor slot (simulating HumanoidArmorItem::use).
+        for (std::size_t i = 0; i < aa::kHotbarSlotCount && i < gm->inv->slots.size(); ++i) {
+            if (gm->inv->slots[i].bytes.data() == itemStack) {
+                const auto name = fakeGetRawNameId(itemStack);
+                const auto piece = aa::classifyArmorItem(name);
+                if (!piece.isWearableArmor()) return false;
+                const auto armorIdx = static_cast<std::size_t>(piece.slot);
+                swapFakeStacks(gm->inv->slots[i], gm->armor->slots[armorIdx]);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    FakeGameMode() {
+        vtable[off::VTable::GameModeUseItem] = reinterpret_cast<void*>(&useItemFn);
+        vtablePtr = vtable;
+    }
+};
+
+struct FakePlayer {
+    alignas(8) std::array<std::byte, 0xC00> bytes{};
+    void* vtable[160]{};
+    alignas(8) std::array<std::byte, 0x100> invProxy{};
+    FakeFillingContainer inv{36};
+    FakeFillingContainer armor{4};
+    FakeGameMode gameMode{};
+    int useDuration = 0;
+
+    static int getUseDuration(void* self) {
+        return static_cast<FakePlayer*>(self)->useDuration;
+    }
+
+    FakePlayer() {
+        vtable[off::VTable::PlayerGetItemUseDuration] = reinterpret_cast<void*>(&getUseDuration);
+        writeAt(bytes.data(), 0, static_cast<void*>(vtable));
+        writeAt(bytes.data(), off::Actor::mRemoved, std::uint8_t{0});
+        writeAt(bytes.data(), off::Inventory::PlayerInventory, static_cast<void*>(invProxy.data()));
+        writeAt(bytes.data(), off::Player::mGameMode, static_cast<void*>(&gameMode));
+        writeAt(invProxy.data(), off::Inventory::PlayerInventorySelectedSlot, std::int32_t{0});
+        writeAt(invProxy.data(), off::Inventory::PlayerInventoryContainer, inv.ptr());
+        gameMode.armor = &armor;
+        gameMode.inv = &inv;
+        gameMode.selectedSlotPtr = reinterpret_cast<int*>(
+            invProxy.data() + off::Inventory::PlayerInventorySelectedSlot);
+    }
+
+    int selectedSlot() const {
+        std::int32_t s = 0;
+        std::memcpy(&s, invProxy.data() + off::Inventory::PlayerInventorySelectedSlot, sizeof(s));
+        return static_cast<int>(s);
+    }
+
+    void setSelectedSlot(int s) {
+        const std::int32_t v = static_cast<std::int32_t>(s);
+        writeAt(invProxy.data(), off::Inventory::PlayerInventorySelectedSlot, v);
+    }
+
+    void* ptr() { return bytes.data(); }
+};
+
+FakePlayer* g_activeFakePlayer = nullptr;
+void* fakeArmorContainerOverride(void* player) {
+    if (g_activeFakePlayer && player == g_activeFakePlayer->ptr()) {
+        return g_activeFakePlayer->armor.ptr();
+    }
+    return nullptr;
+}
+
+// Fake ContainerManagerController + ContainerScreenController supporting both
+// Classic UI ("hotbar_items"+"inventory_items") and Pocket UI ("combined_hotbar_and_inventory_items")
+// AND simulating Bedrock's EMPTY_ITEM return for empty slots.
+struct FakeContainerManager {
+    alignas(8) std::array<std::byte, 0x100> bytes{};
+    void* vtable[36]{};
+    int dummyNetManager = 1;
+    FakeItemStack emptySentinel{};
+    FakeItemStack cursorSlot{};
+    FakeFillingContainer* armor = nullptr;   // nullptr simulates Crafting Table / Chest!
+    FakeFillingContainer* inv = nullptr;
+    bool pocketUi = false;
+    bool returnEmptySentinelForEmptySlots = true; // stress-test Bedrock's empty-slot behavior!
+    int placeOneCalls = 0;
+    int takeAllCalls = 0;
+    int swapCalls = 0;
+    bool allowPlaceOne = true;
+    bool allowSwap = true;
+
+    FakeItemStack* resolveSlot(const BedrockSlotData& slot) {
+        const std::string name = decodeLibcxxBox(slot.collectionName);
+        const int idx = slot.collectionIndex;
+        if (name == "armor_items") {
+            if (!armor || idx < 0 || idx >= 4) return nullptr;
+            return &armor->slots[static_cast<std::size_t>(idx)];
+        }
+        if (name == "cursor_items") {
+            return idx == 0 ? &cursorSlot : nullptr;
+        }
+        if (pocketUi) {
+            if (name == "combined_hotbar_and_inventory_items" && inv && idx >= 0 && idx < 36) {
+                return &inv->slots[static_cast<std::size_t>(idx)];
+            }
+            return nullptr;
+        } else {
+            if (name == "hotbar_items" && inv && idx >= 0 && idx < 9) {
+                return &inv->slots[static_cast<std::size_t>(idx)];
+            }
+            if (name == "inventory_items" && inv && idx >= 0 && idx < 27) {
+                return &inv->slots[static_cast<std::size_t>(9 + idx)];
+            }
+            return nullptr;
+        }
+    }
+
+    static const void* getTakeable(void* self, const BedrockSlotData& slot) {
+        auto* mgr = static_cast<FakeContainerManager*>(self);
+        FakeItemStack* found = mgr->resolveSlot(slot);
+        if (!found) return mgr->emptySentinel.bytes.data();
+        if (mgr->returnEmptySentinelForEmptySlots) {
+            std::uint8_t count = 0;
+            std::memcpy(&count, found->bytes.data() + off::Inventory::ItemStackCount, 1);
+            if (count == 0) return mgr->emptySentinel.bytes.data();
+        }
+        return found->bytes.data();
+    }
+
+    static bool handlePlaceOne(void* self, const BedrockSlotData& src, const BedrockSlotData& dst) {
+        auto* mgr = static_cast<FakeContainerManager*>(self);
+        ++mgr->placeOneCalls;
+        if (!mgr->allowPlaceOne) return false;
+        FakeItemStack* s = mgr->resolveSlot(src);
+        FakeItemStack* d = mgr->resolveSlot(dst);
+        if (!s || !d) return false;
+        swapFakeStacks(*s, *d);
+        return true;
+    }
+
+    static bool handleTakeAll(void* self, const BedrockSlotData& dst, const BedrockSlotData& src) {
+        auto* mgr = static_cast<FakeContainerManager*>(self);
+        ++mgr->takeAllCalls;
+        FakeItemStack* s = mgr->resolveSlot(src);
+        FakeItemStack* d = mgr->resolveSlot(dst);
+        if (!s || !d) return false;
+        swapFakeStacks(*s, *d);
+        return true;
+    }
+
+    static bool handleSwap(void* self, const BedrockSlotData& slotA, const BedrockSlotData& slotB) {
+        auto* mgr = static_cast<FakeContainerManager*>(self);
+        ++mgr->swapCalls;
+        if (!mgr->allowSwap) return false;
+        FakeItemStack* a = mgr->resolveSlot(slotA);
+        FakeItemStack* b = mgr->resolveSlot(slotB);
+        if (!a || !b) return false;
+        swapFakeStacks(*a, *b);
+        return true;
+    }
+
+    FakeContainerManager() {
+        vtable[off::VTable::ContainerManagerControllerGetTakeableItemStackBase] = reinterpret_cast<void*>(&getTakeable);
+        vtable[off::VTable::ContainerManagerControllerHandleTakeAll] = reinterpret_cast<void*>(&handleTakeAll);
+        vtable[off::VTable::ContainerManagerControllerHandlePlaceOne] = reinterpret_cast<void*>(&handlePlaceOne);
+        vtable[off::VTable::ContainerManagerControllerHandleSwap] = reinterpret_cast<void*>(&handleSwap);
+        writeAt(bytes.data(), 0, static_cast<void*>(vtable));
+        writeAt(bytes.data(), off::Inventory::ContainerManagerControllerNetManager, static_cast<void*>(&dummyNetManager));
+    }
+
+    void* ptr() { return bytes.data(); }
+};
+
+struct FakeContainerScreenController {
+    alignas(8) std::array<std::byte, 0xF00> bytes{};
+
+    explicit FakeContainerScreenController(FakeContainerManager* mgr) {
+        writeAt(bytes.data(), off::Inventory::ContainerScreenControllerManager, mgr ? mgr->ptr() : nullptr);
+    }
+
+    void* ptr() { return bytes.data(); }
+};
+
+} // namespace
+
+// Host stubs for bedrocktools::memory::resolve and bedrocktools::hooks.
+namespace bedrocktools::memory {
+std::uintptr_t resolve(SignatureId id) {
+    switch (id) {
+        case SignatureId::NbtTreeFind:
+            return reinterpret_cast<std::uintptr_t>(&fakeNbtTreeFind);
+        case SignatureId::ItemStackBaseGetRawNameId:
+            return reinterpret_cast<std::uintptr_t>(&fakeGetRawNameId);
+        default:
+            return 0;
+    }
+}
+} // namespace bedrocktools::memory
+
+// ---------------------------------------------------------------------------
+// Test cases
+// ---------------------------------------------------------------------------
+namespace {
+
+void testLibcxxStringBoxAbi() {
+    LibcxxStringBox shortBox("armor_items");
+    assert((shortBox.raw[0] & 1u) == 0u);
+    assert(decodeLibcxxBox(shortBox) == "armor_items");
+
+    LibcxxStringBox classicInv("inventory_items");
+    assert((classicInv.raw[0] & 1u) == 0u);
+    assert(decodeLibcxxBox(classicInv) == "inventory_items");
+
+    LibcxxStringBox longPocket("combined_hotbar_and_inventory_items");
+    assert((longPocket.raw[0] & 1u) == 1u);
+    assert(decodeLibcxxBox(longPocket) == "combined_hotbar_and_inventory_items");
+    std::cout << "[PASS] LibcxxStringBox ABI (SSO + Long)\n";
+}
+
+void testClassificationAndTierOrdering() {
+    aa::Config cfg{};
+
+    // Verify all 1.26.60.X armor materials including Copper Armor & Turtle Shell.
+    const auto leatherC = aa::classifyArmorItem("leather_chestplate");
+    const auto copperC = aa::classifyArmorItem("minecraft:copper_chestplate");
+    const auto goldC = aa::classifyArmorItem("golden_chestplate");
+    const auto chainC = aa::classifyArmorItem("chainmail_chestplate");
+    const auto ironC = aa::classifyArmorItem("iron_chestplate");
+    const auto diamondC = aa::classifyArmorItem("diamond_chestplate");
+    const auto netheriteC = aa::classifyArmorItem("netherite_chestplate");
+
+    assert(leatherC.isWearableArmor() && leatherC.slot == aa::ArmorSlot::Chestplate);
+    assert(copperC.isWearableArmor() && copperC.tier == aa::ArmorTier::Copper && copperC.defense == 4);
+    assert(goldC.isWearableArmor() && goldC.defense == 5);
+    assert(chainC.isWearableArmor() && chainC.defense == 5);
+    assert(ironC.isWearableArmor() && ironC.defense == 6);
+    assert(diamondC.isWearableArmor() && diamondC.defense == 8 && diamondC.toughness == 2.0);
+    assert(netheriteC.isWearableArmor() && netheriteC.defense == 8 && netheriteC.toughness == 3.0);
+
+    assert(aa::scoreArmorPiece(leatherC, cfg) < aa::scoreArmorPiece(copperC, cfg));
+    assert(aa::scoreArmorPiece(copperC, cfg) < aa::scoreArmorPiece(goldC, cfg));
+    assert(aa::scoreArmorPiece(goldC, cfg) < aa::scoreArmorPiece(chainC, cfg));
+    assert(aa::scoreArmorPiece(chainC, cfg) < aa::scoreArmorPiece(ironC, cfg));
+    assert(aa::scoreArmorPiece(ironC, cfg) < aa::scoreArmorPiece(diamondC, cfg));
+    assert(aa::scoreArmorPiece(diamondC, cfg) < aa::scoreArmorPiece(netheriteC, cfg));
+
+    // Helmets: Leather < Gold < Copper < Chain < Iron < Turtle < Diamond < Netherite.
+    const auto goldH = aa::classifyArmorItem("gold_helmet");
+    const auto copperH = aa::classifyArmorItem("copper_helmet");
+    const auto ironH = aa::classifyArmorItem("iron_helmet");
+    const auto turtleH = aa::classifyArmorItem("turtle_helmet");
+    const auto diamondH = aa::classifyArmorItem("diamond_helmet");
+    assert(aa::scoreArmorPiece(goldH, cfg) < aa::scoreArmorPiece(copperH, cfg));
+    assert(aa::scoreArmorPiece(copperH, cfg) < aa::scoreArmorPiece(ironH, cfg));
+    assert(aa::scoreArmorPiece(ironH, cfg) < aa::scoreArmorPiece(turtleH, cfg));
+    assert(aa::scoreArmorPiece(turtleH, cfg) < aa::scoreArmorPiece(diamondH, cfg));
+
+    // Special items: Elytra & Carved Pumpkin are NOT auto-equipped as armor.
+    const auto elytra = aa::classifyArmorItem("elytra");
+    const auto pumpkin = aa::classifyArmorItem("carved_pumpkin");
+    const auto sword = aa::classifyArmorItem("netherite_sword");
+    assert(elytra.isElytra() && !elytra.isWearableArmor());
+    assert(pumpkin.isCarvedPumpkin() && !pumpkin.isWearableArmor());
+    assert(!sword.valid);
+    std::cout << "[PASS] Classification & 1.26.60.X tier ordering (incl. Copper & Turtle)\n";
+}
+
+void testEnchantmentsAndPriorityPresets() {
+    aa::Config balanced{};
+    auto ironProt4 = aa::classifyArmorItem("iron_chestplate");
+    ironProt4.enchants.applyEnchant(aa::kEnchantProtection, 4);
+    ironProt4.enchants.applyEnchant(aa::kEnchantUnbreaking, 3);
+    ironProt4.enchants.applyEnchant(aa::kEnchantMending, 1);
+
+    auto diamondPlain = aa::classifyArmorItem("diamond_chestplate");
+    auto diamondProt2 = aa::classifyArmorItem("diamond_chestplate");
+    diamondProt2.enchants.applyEnchant(aa::kEnchantProtection, 2);
+
+    // God-enchanted Iron outperforms plain Diamond, while Prot II Diamond wins back.
+    assert(aa::scoreArmorPiece(ironProt4, balanced) > aa::scoreArmorPiece(diamondPlain, balanced));
+    assert(aa::scoreArmorPiece(diamondProt2, balanced) > aa::scoreArmorPiece(ironProt4, balanced));
+
+    // Blast Priority preset (Crystal PvP): Blast Prot IV beats Prot IV.
+    aa::Config blastCfg{};
+    blastCfg.enchantPriority = aa::EnchantPriority::Blast;
+    auto netheriteProt4 = aa::classifyArmorItem("netherite_leggings");
+    netheriteProt4.enchants.applyEnchant(aa::kEnchantProtection, 4);
+    auto netheriteBlast4 = aa::classifyArmorItem("netherite_leggings");
+    netheriteBlast4.enchants.applyEnchant(aa::kEnchantBlastProtection, 4);
+    assert(aa::scoreArmorPiece(netheriteProt4, balanced) > aa::scoreArmorPiece(netheriteBlast4, balanced));
+    assert(aa::scoreArmorPiece(netheriteBlast4, blastCfg) > aa::scoreArmorPiece(netheriteProt4, blastCfg));
+
+    // Fire Priority preset (Nether): Fire Prot IV beats Prot IV.
+    aa::Config fireCfg{};
+    fireCfg.enchantPriority = aa::EnchantPriority::Fire;
+    auto netheriteFire4 = aa::classifyArmorItem("netherite_boots");
+    netheriteFire4.enchants.applyEnchant(aa::kEnchantFireProtection, 4);
+    auto netheriteBootsProt4 = aa::classifyArmorItem("netherite_boots");
+    netheriteBootsProt4.enchants.applyEnchant(aa::kEnchantProtection, 4);
+    assert(aa::scoreArmorPiece(netheriteFire4, fireCfg) > aa::scoreArmorPiece(netheriteBootsProt4, fireCfg));
+
+    // Prefer Thorns OFF ignores Thorns weight.
+    aa::Config noThorns{};
+    noThorns.preferThorns = false;
+    auto dPlain = aa::classifyArmorItem("diamond_helmet");
+    auto dThorns = aa::classifyArmorItem("diamond_helmet");
+    dThorns.enchants.applyEnchant(aa::kEnchantThorns, 3);
+    assert(aa::scoreArmorPiece(dThorns, balanced) > aa::scoreArmorPiece(dPlain, balanced));
+    assert(std::abs(aa::scoreArmorPiece(dThorns, noThorns) - aa::scoreArmorPiece(dPlain, noThorns)) < 1e-6);
+
+    std::cout << "[PASS] Enchantment scoring & priority presets\n";
+}
+
+void testSafetyGuardsAndDurabilityRescue() {
+    aa::Config cfg{};
+    std::array<aa::ArmorPiece, aa::kArmorSlotCount> equipped{};
+    std::array<aa::ArmorPiece, aa::kTotalInventorySlots> inv{};
+
+    // 1. Elytra & Carved Pumpkin protection.
+    equipped[1] = aa::classifyArmorItem("elytra");
+    equipped[0] = aa::classifyArmorItem("carved_pumpkin");
+    inv[0] = aa::classifyArmorItem("netherite_chestplate");
+    inv[1] = aa::classifyArmorItem("netherite_helmet");
+    auto act = aa::selectBestAction(equipped, inv, 36, cfg);
+    assert(!act.valid);
+
+    // Turning off keepElytra lets Netherite chestplate replace Elytra.
+    cfg.keepElytra = false;
+    act = aa::selectBestAction(equipped, inv, 36, cfg);
+    assert(act.valid && act.targetArmorSlot == aa::ArmorSlot::Chestplate && act.sourceInventorySlot == 0);
+    cfg.keepElytra = true;
+
+    // 2. Curse of Binding on equipped slot MUST NEVER be swapped out (even with avoidCurseOfBinding=false).
+    equipped[0] = aa::classifyArmorItem("leather_helmet");
+    equipped[0].enchants.applyEnchant(aa::kEnchantCurseOfBinding, 1);
+    cfg.avoidCurseOfBinding = false;
+    act = aa::selectBestAction(equipped, inv, 36, cfg);
+    assert(!act.valid);
+
+    // 3. Curse of Binding on candidate is skipped when avoidCurseOfBinding=true.
+    equipped[0] = aa::ArmorPiece{};
+    inv[1] = aa::classifyArmorItem("netherite_helmet");
+    inv[1].enchants.applyEnchant(aa::kEnchantCurseOfBinding, 1);
+    cfg.avoidCurseOfBinding = true;
+    act = aa::selectBestAction(equipped, inv, 36, cfg);
+    assert(!act.valid);
+
+    // 4. Low-durability Mending rescue!
+    // Equipped Netherite Prot IV Chestplate at 5% durability + backup Iron Chestplate at 100% -> RESCUE SWAP!
+    cfg.minDurabilityPercent = 10;
+    equipped[1] = aa::classifyArmorItem("netherite_chestplate");
+    equipped[1].enchants.applyEnchant(aa::kEnchantProtection, 4);
+    equipped[1].enchants.applyEnchant(aa::kEnchantMending, 1);
+    equipped[1].damage = 570; // 22/592 = 3.7% < 10%
+    inv[0] = aa::classifyArmorItem("iron_chestplate");
+    inv[1] = aa::ArmorPiece{};
+    act = aa::selectBestAction(equipped, inv, 36, cfg);
+    assert(act.valid && act.isDurabilityRescue && act.targetArmorSlot == aa::ArmorSlot::Chestplate);
+
+    // Candidate below threshold is NOT equipped.
+    inv[0].damage = 230; // 10/240 = 4.1% < 10%
+    act = aa::selectBestAction(equipped, inv, 36, cfg);
+    assert(!act.valid);
+
+    std::cout << "[PASS] Elytra/Pumpkin/Curse-of-Binding guards & durability rescue\n";
+}
+
+void testHotbarTwoTickEquipAndRestore() {
+    AutoArmorModule::resetRuntimeForTest();
+    AutoArmorModule::setClockOverrideForTest(&fakeClockMs);
+    AutoArmorModule::setArmorContainerOverrideForTest(&fakeArmorContainerOverride);
+    g_nbtTrees.clear();
+    g_stackRawNames.clear();
+    g_nowMs = 1000ULL;
+
+    FakePlayer player{};
+    g_activeFakePlayer = &player;
+
+    FakeItemDef swordItem("diamond_sword", 1561);
+    FakeItemDef ironChest("iron_chestplate", 240);
+    FakeItemDef diamondChest("diamond_chestplate", 528);
+    FakeItemDef netheriteHelm("netherite_helmet", 407);
+
+    // Player holds Diamond Sword in slot 0, wears Iron Chestplate, picks up Diamond Chestplate in slot 4
+    // and Netherite Helmet in slot 6.
+    setFakeStack(player.inv.slots[0], &swordItem, "diamond_sword");
+    setFakeStack(player.inv.slots[4], &diamondChest, "diamond_chestplate");
+    setFakeStack(player.inv.slots[6], &netheriteHelm, "netherite_helmet");
+    setFakeStack(player.armor.slots[1], &ironChest, "iron_chestplate");
+    player.setSelectedSlot(0);
+
+    AutoArmorModule mod;
+    mod.setMasterEnabled(true);
+    mod.equipDelayMs = 150;
+    mod.onInit();
+
+    // Tick 1: Empty helmet slot has highest priority over chestplate upgrade -> switches mSelected to slot 6!
+    mod.onLocalPlayerTick(player.ptr());
+    assert(player.selectedSlot() == 6);
+    assert(player.gameMode.useCalls == 0); // waits 1 tick for MobEquipmentPacket sync!
+
+    // Tick 2 (50ms later): calls GameMode::useItem(slot 6, Mainhand) AND restores mSelected back to 0 (sword)!
+    g_nowMs += 50ULL;
+    mod.onLocalPlayerTick(player.ptr());
+    assert(player.gameMode.useCalls == 1);
+    assert(player.gameMode.lastUsedSlot == 6);
+    assert(player.gameMode.lastHand == 0u);
+    assert(player.selectedSlot() == 0);
+    assert(fakeGetRawNameId(player.armor.slots[0].bytes.data()) == "netherite_helmet");
+    assert(mod.equipCount() == 1);
+
+    // Tick 3 (50ms later): still within 150ms equipDelayMs -> must wait!
+    g_nowMs += 50ULL;
+    mod.onLocalPlayerTick(player.ptr());
+    assert(player.selectedSlot() == 0);
+    assert(player.gameMode.useCalls == 1);
+
+    // Tick 4 (+150ms): upgrades Iron Chestplate -> Diamond Chestplate (slot 4)!
+    g_nowMs += 150ULL;
+    mod.onLocalPlayerTick(player.ptr());
+    assert(player.selectedSlot() == 4);
+    g_nowMs += 50ULL;
+    mod.onLocalPlayerTick(player.ptr());
+    assert(player.gameMode.useCalls == 2);
+    assert(player.selectedSlot() == 0);
+    assert(fakeGetRawNameId(player.armor.slots[1].bytes.data()) == "diamond_chestplate");
+    assert(fakeGetRawNameId(player.inv.slots[4].bytes.data()) == "iron_chestplate"); // swapped cleanly!
+
+    // While using an item (e.g. drawing bow / eating food), AutoArmor pauses hotbar swaps!
+    FakeItemDef diamondBoots("diamond_boots", 429);
+    setFakeStack(player.inv.slots[7], &diamondBoots, "diamond_boots");
+    player.useDuration = 12;
+    g_nowMs += 300ULL;
+    mod.onLocalPlayerTick(player.ptr());
+    assert(player.selectedSlot() == 0);
+    assert(player.gameMode.useCalls == 2);
+
+    // Finish eating -> equips boots cleanly!
+    player.useDuration = 0;
+    mod.onLocalPlayerTick(player.ptr());
+    assert(player.selectedSlot() == 7);
+    g_nowMs += 50ULL;
+    mod.onLocalPlayerTick(player.ptr());
+    assert(player.gameMode.useCalls == 3);
+    assert(fakeGetRawNameId(player.armor.slots[3].bytes.data()) == "diamond_boots");
+
+    // Manual scroll interruption: if user scrolls away during WaitingSelectSync, do NOT force slot back!
+    FakeItemDef diamondLegs("diamond_leggings", 495);
+    setFakeStack(player.inv.slots[8], &diamondLegs, "diamond_leggings");
+    g_nowMs += 300ULL;
+    mod.onLocalPlayerTick(player.ptr());
+    assert(player.selectedSlot() == 8);
+    player.setSelectedSlot(2); // user manually scrolled to slot 2!
+    g_nowMs += 50ULL;
+    mod.onLocalPlayerTick(player.ptr());
+    assert(player.selectedSlot() == 2); // respected user!
+    assert(player.gameMode.useCalls == 3);
+
+    g_activeFakePlayer = nullptr;
+    std::cout << "[PASS] Hotbar 2-tick equip, restore, delay, use-item pause & manual scroll respect\n";
+}
+
+void testOpenInventoryPocketAndClassicUi() {
+    AutoArmorModule::resetRuntimeForTest();
+    AutoArmorModule::setClockOverrideForTest(&fakeClockMs);
+    AutoArmorModule::setArmorContainerOverrideForTest(&fakeArmorContainerOverride);
+    g_nbtTrees.clear();
+    g_stackRawNames.clear();
+    g_nowMs = 5000ULL;
+
+    FakePlayer player{};
+    g_activeFakePlayer = &player;
+
+    FakeItemDef copperHelm("copper_helmet", 121);
+    FakeItemDef ironChest("iron_chestplate", 240);
+    FakeItemDef diamondChest("diamond_chestplate", 528);
+    FakeItemDef netheriteLegs("netherite_leggings", 555);
+    FakeItemDef diamondBoots("diamond_boots", 429);
+    FakeItemDef apple("apple", 0);
+
+    // Test 1: Pocket UI ("combined_hotbar_and_inventory_items") with ALL 4 armor slots empty
+    // AND hotbar slot 0 empty (verifies empty-slot EMPTY_ITEM sentinel handling!).
+    setFakeStack(player.inv.slots[15], &copperHelm, "copper_helmet");
+    setFakeStack(player.inv.slots[22], &ironChest, "iron_chestplate");
+    setFakeStack(player.inv.slots[30], &netheriteLegs, "netherite_leggings");
+
+    FakeContainerManager pocketMgr{};
+    pocketMgr.armor = &player.armor;
+    pocketMgr.inv = &player.inv;
+    pocketMgr.pocketUi = true;
+    pocketMgr.returnEmptySentinelForEmptySlots = true;
+    FakeContainerScreenController pocketScreen(&pocketMgr);
+
+    AutoArmorModule mod;
+    mod.setMasterEnabled(true);
+    mod.equipDelayMs = 100;
+    mod.onInit();
+
+    // First tick with item on cursor -> must pause!
+    setFakeStack(pocketMgr.cursorSlot, &apple, "apple");
+    mod.onContainerTick(pocketScreen.ptr());
+    assert(pocketMgr.placeOneCalls == 0 && pocketMgr.swapCalls == 0);
+    pocketMgr.cursorSlot.clear();
+
+    // Empty slots filled in priority order: Netherite Leggings (highest score) -> Iron Chestplate -> Copper Helmet.
+    mod.onContainerTick(pocketScreen.ptr());
+    assert(pocketMgr.placeOneCalls == 1);
+    assert(fakeGetRawNameId(player.armor.slots[2].bytes.data()) == "netherite_leggings");
+
+    g_nowMs += 100ULL;
+    mod.onContainerTick(pocketScreen.ptr());
+    assert(pocketMgr.placeOneCalls == 2);
+    assert(fakeGetRawNameId(player.armor.slots[1].bytes.data()) == "iron_chestplate");
+
+    g_nowMs += 100ULL;
+    mod.onContainerTick(pocketScreen.ptr());
+    assert(pocketMgr.placeOneCalls == 3);
+    assert(fakeGetRawNameId(player.armor.slots[0].bytes.data()) == "copper_helmet");
+
+    // Now put Prot IV Diamond Chestplate in main inventory slot 19 -> must atomic-swap via handleSwap!
+    FakeStackNbt prot4Nbt{};
+    prot4Nbt.build(0, {{aa::kEnchantProtection, 4}, {aa::kEnchantMending, 1}});
+    setFakeStack(player.inv.slots[19], &diamondChest, "diamond_chestplate", 1, &prot4Nbt);
+    g_nowMs += 100ULL;
+    mod.onContainerTick(pocketScreen.ptr());
+    assert(pocketMgr.swapCalls == 1);
+    assert(fakeGetRawNameId(player.armor.slots[1].bytes.data()) == "diamond_chestplate");
+    assert(fakeGetRawNameId(player.inv.slots[19].bytes.data()) == "iron_chestplate");
+
+    // Leave Pocket screen -> open Classic UI screen ("hotbar_items" + "inventory_items") with Boots in slot 25!
+    mod.onContainerLeave(pocketScreen.ptr());
+    assert(!mod.isContainerOpen());
+
+    setFakeStack(player.inv.slots[25], &diamondBoots, "diamond_boots");
+    FakeContainerManager classicMgr{};
+    classicMgr.armor = &player.armor;
+    classicMgr.inv = &player.inv;
+    classicMgr.pocketUi = false;
+    FakeContainerScreenController classicScreen(&classicMgr);
+
+    g_nowMs += 200ULL;
+    mod.onContainerTick(classicScreen.ptr());
+    assert(classicMgr.placeOneCalls == 1);
+    assert(fakeGetRawNameId(player.armor.slots[3].bytes.data()) == "diamond_boots");
+    mod.onContainerLeave(classicScreen.ptr());
+
+    // Test 2: Crafting Table (armor == nullptr, player already wears armor) -> rejected immediately with ZERO swap calls!
+    FakeContainerManager tableMgr{};
+    tableMgr.armor = nullptr;
+    tableMgr.inv = &player.inv;
+    tableMgr.pocketUi = false;
+    FakeContainerScreenController tableScreen(&tableMgr);
+
+    // Track player so cross-check knows player wears armor.
+    mod.onLocalPlayerTick(player.ptr());
+    g_nowMs += 200ULL;
+    mod.onContainerTick(tableScreen.ptr());
+    assert(tableMgr.placeOneCalls == 0 && tableMgr.swapCalls == 0);
+    g_nowMs += 200ULL;
+    mod.onContainerTick(tableScreen.ptr()); // still rejected!
+    assert(tableMgr.placeOneCalls == 0 && tableMgr.swapCalls == 0);
+
+    g_activeFakePlayer = nullptr;
+    std::cout << "[PASS] Open-inventory Pocket UI, Classic UI, cursor pause & Crafting Table rejection\n";
+}
+
+void testConfigPersistenceAndMenuCallbacks() {
+    AutoArmorModule mod;
+    assert(mod.onMenuConfigChanged("mode", "Inventory Only"));
+    assert(mod.onMenuConfigChanged("equipDelayMs", "250"));
+    assert(mod.onMenuConfigChanged("minDurabilityPercent", "15"));
+    assert(mod.onMenuConfigChanged("enchantPriority", "Blast"));
+    assert(mod.onMenuConfigChanged("keepElytra", "false"));
+    assert(mod.onMenuConfigChanged("keepCarvedPumpkin", "false"));
+    assert(mod.onMenuConfigChanged("avoidCurseOfBinding", "false"));
+    assert(mod.onMenuConfigChanged("restoreHotbarSlot", "false"));
+    assert(mod.onMenuConfigChanged("equipWhileUsingItem", "true"));
+    assert(mod.onMenuConfigChanged("preferThorns", "false"));
+
+    nlohmann::json saved;
+    mod.saveConfig(saved);
+    assert(saved["mode"].get<std::string>() == "Inventory Only,Smart,Inventory Only,Hotbar Only");
+    assert(saved["enchantPriority"].get<std::string>() == "Blast,Balanced,Protection,Blast,Fire,Projectile");
+    assert(saved["equipDelayMs"].get<int>() == 250);
+    assert(saved["minDurabilityPercent"].get<int>() == 15);
+
+    AutoArmorModule restored;
+    restored.loadConfig(saved);
+    const auto cfg = restored.snapshotConfig();
+    assert(cfg.mode == aa::OperatingMode::InventoryOnly);
+    assert(cfg.equipDelayMs == 250);
+    assert(cfg.minDurabilityPercent == 15);
+    assert(cfg.enchantPriority == aa::EnchantPriority::Blast);
+    assert(!cfg.keepElytra);
+    assert(!cfg.keepCarvedPumpkin);
+    assert(!cfg.avoidCurseOfBinding);
+    assert(!cfg.restoreHotbarSlot);
+    assert(cfg.equipWhileUsingItem);
+    assert(!cfg.preferThorns);
+
+    // Out-of-range clamp check.
+    assert(restored.onMenuConfigChanged("equipDelayMs", "99999"));
+    assert(restored.onMenuConfigChanged("minDurabilityPercent", "-20"));
+    assert(restored.snapshotConfig().equipDelayMs == aa::kMaxEquipDelayMs);
+    assert(restored.snapshotConfig().minDurabilityPercent == aa::kMinDurabilityPercentMin);
+    std::cout << "[PASS] Config persistence, clamping & ModMenu callbacks\n";
+}
+
+} // namespace
+
+int main() {
+    testLibcxxStringBoxAbi();
+    testClassificationAndTierOrdering();
+    testEnchantmentsAndPriorityPresets();
+    testSafetyGuardsAndDurabilityRescue();
+    testHotbarTwoTickEquipAndRestore();
+    testOpenInventoryPocketAndClassicUi();
+    testConfigPersistenceAndMenuCallbacks();
+    std::cout << "ALL AUTO ARMOR TESTS PASSED\n";
+    return 0;
+}

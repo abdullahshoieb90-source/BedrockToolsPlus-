@@ -1,0 +1,63 @@
+#pragma once
+
+#include "modules/Module.hpp"
+#include "modules/misc/autoarmor_logic.hpp"
+
+#include <atomic>
+#include <cstdint>
+#include <mutex>
+#include <string>
+
+class AutoArmorModule : public Module {
+public:
+    // User-configurable settings (exposed in LeviLauncher ModMenu).
+    int mode = static_cast<int>(bedrocktools::autoarmor::OperatingMode::Smart);
+    int equipDelayMs = bedrocktools::autoarmor::kDefaultEquipDelayMs;
+    int minDurabilityPercent = bedrocktools::autoarmor::kDefaultMinDurabilityPercent;
+    int enchantPriority = static_cast<int>(bedrocktools::autoarmor::EnchantPriority::Balanced);
+    bool keepElytra = true;
+    bool keepCarvedPumpkin = true;
+    bool avoidCurseOfBinding = true;
+    bool restoreHotbarSlot = true;
+    bool equipWhileUsingItem = false;
+    bool preferThorns = true;
+
+    AutoArmorModule();
+    ~AutoArmorModule() override;
+
+    void onInit() override;
+    void onEnable() override;
+    void onDisable() override;
+    bool onMenuConfigChanged(std::string_view key, std::string_view value) override;
+    void saveConfig(nlohmann::json& j) override;
+    void loadConfig(const nlohmann::json& j) override;
+
+    bedrocktools::autoarmor::Config snapshotConfig() const;
+
+    // Runtime entry points (public for deterministic host testing).
+    void onLocalPlayerTick(void* localPlayer);
+    void onContainerTick(void* screenController);
+    void onContainerLeave(void* screenController);
+    void onScreenState(bool isContainer, bool opened, void* controller);
+
+    bool isContainerOpen() const noexcept;
+    bool isChatOpen() const noexcept;
+    std::uint64_t equipCount() const noexcept;
+
+    // Test seams (unused in production Android builds).
+    using ClockFn = std::uint64_t (*)();
+    using ArmorContainerFn = void* (*)(void* localPlayer);
+    static void setClockOverrideForTest(ClockFn fn) noexcept;
+    static void setArmorContainerOverrideForTest(ArmorContainerFn fn) noexcept;
+    static void resetRuntimeForTest() noexcept;
+
+private:
+    void installNativeHooks();
+    void resetRuntimeState();
+
+    mutable std::mutex m_configMutex;
+    std::atomic<bool> m_initialized{false};
+    std::atomic<std::uint64_t> m_equipCount{0};
+};
+
+extern AutoArmorModule* g_autoArmorMod;

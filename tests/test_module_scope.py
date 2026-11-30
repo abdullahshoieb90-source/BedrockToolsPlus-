@@ -21,7 +21,7 @@ class ModuleScopeTest(unittest.TestCase):
             "InventoryHudModule", "ArmorModule", "PaperDollModule",
             "JumpCircleModule", "DamageCircleModule", "HitRangeModule",
             "ProjectileTrajectoryModule", "AutoBowModule", "ItemHighlighterModule",
-            "BetterF3Module", "ImmersivePortalsModule",
+            "BetterF3Module", "ImmersivePortalsModule", "AutoArmorModule",
         ])
 
     def test_only_plus_module_implementations_are_built(self):
@@ -32,7 +32,8 @@ class ModuleScopeTest(unittest.TestCase):
         }
         self.assertEqual(actual, {
             "ModuleRegistry.cpp", "misc/hitsound.cpp", "misc/commentkey.cpp",
-            "misc/commandhotkey.cpp", "misc/autobow.cpp", "hud/effectdisplay.cpp",
+            "misc/commandhotkey.cpp", "misc/autobow.cpp", "misc/autoarmor.cpp",
+            "hud/effectdisplay.cpp",
             "hud/crosshair.cpp", "hud/huditems.cpp",
             "hud/inventoryhud.cpp", "hud/armorhud.cpp", "hud/paperdoll.cpp",
             "hud/betterf3.cpp", "visual/hitbox.cpp",
@@ -91,6 +92,46 @@ class ModuleScopeTest(unittest.TestCase):
             self.assertEqual(pkg_manifest["name"], "Better F3")
             self.assertEqual(pkg_manifest["version"], "1.0.1")
             self.assertEqual(pkg_manifest["entry"], "libBetterF3.so")
+
+    def test_autoarmor_standalone_package_version(self):
+        import subprocess
+        import tempfile
+        import zipfile
+
+        xmake = (ROOT / "xmake.lua").read_text()
+        match = re.search(r'target\("AutoArmor"\).*?os\.vrunv\(python\.program, args\)', xmake, re.S)
+        self.assertIsNotNone(match)
+        self.assertIn('table.insert(args, "--version")', match.group(0))
+        self.assertIn('table.insert(args, "1.0.0")', match.group(0))
+        self.assertIn('table.insert(args, "libAutoArmor.so")', match.group(0))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            fake_lib = tmp_path / "libAutoArmor.so"
+            fake_lib.write_bytes(b"ELF")
+            out_pack = tmp_path / "AutoArmor.levipack"
+            subprocess.run(
+                [
+                    "python3",
+                    str(ROOT / "scripts/package_levipack.py"),
+                    "--library", str(fake_lib),
+                    "--icon", str(ROOT / "assets/bedrocktoolsplus.png"),
+                    "--version-header", str(ROOT / "include/bedrocktools/Version.hpp"),
+                    "--name", "Auto Armor",
+                    "--version", "1.0.0",
+                    "--description", "Automatically equips and upgrades the best armor from your hotbar and inventory (Singleplayer & Multiplayer).",
+                    "--entry", "libAutoArmor.so",
+                    "--output", str(out_pack),
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            with zipfile.ZipFile(out_pack, "r") as zf:
+                pkg_manifest = json.loads(zf.read("manifest.json"))
+            self.assertEqual(pkg_manifest["name"], "Auto Armor")
+            self.assertEqual(pkg_manifest["version"], "1.0.0")
+            self.assertEqual(pkg_manifest["entry"], "libAutoArmor.so")
 
 
 if __name__ == "__main__":

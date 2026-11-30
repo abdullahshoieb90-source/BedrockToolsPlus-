@@ -54,3 +54,9 @@ jobs:
           name: ImmersivePortals-levipack
           path: build/android/arm64-v8a/release/ImmersivePortals.levipack
           if-no-files-found: error
+
+      - uses: actions/upload-artifact@v5
+        with:
+          name: AutoArmor-levipack
+          path: build/android/arm64-v8a/release/AutoArmor.levipack
+          if-no-files-found: error

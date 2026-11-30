@@ -4,6 +4,7 @@
 
 #include <bedrocktools/memory/Signatures.hpp>
 #include <bedrocktools/sdk/input/MoveInput.hpp>
+#include <bedrocktools/sdk/world/EquipmentComponent.hpp>
 #include <pl/ModMenu.hpp>
 #include <pl/memory/Vtable.hpp>
 
@@ -12,15 +13,6 @@
 #include <cmath>
 #include <mutex>
 #include <string_view>
-
-// entt resolves components by their (pretty-function derived) type name, so
-// this must be spelled exactly like the game's component and live at global
-// scope; wrapping it in a namespace would silently make tryGetComponent fail.
-struct ActorEquipmentComponent {
-    void* hand;
-    void* armorContainer;
-};
-static_assert(sizeof(ActorEquipmentComponent) == 0x10);
 
 namespace bedrocktools::huditems {
 namespace {
