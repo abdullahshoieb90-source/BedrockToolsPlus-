@@ -34,6 +34,6 @@ public:
     void saveConfig(nlohmann::json& j) override;
 
 private:
-    void installHooks();
-    bool m_hooksInstalled = false;
+    void installCoreHooks();
+    void installRenderHook();
 };

@@ -99,8 +99,7 @@ using RenderLevelFn = void (*)(void*, void*, void*);
 using ServerPlayerNormalTickFn = void (*)(void*);
 using ServerPlayerDtorFn = void* (*)(void*);
 using LevelDtorFn = void* (*)(void*);
-using LocalPlayerChangeDimensionFn = void (*)(void*, int);
-using CameraPortalDistortionTickFn = void (*)(void*);
+using CameraPortalDistortionTickFn = void (*)(void*, void*, void*, void*);
 using DimensionTransitionTickPortalFn = void (*)(void*, void*);
 
 using BlockSourceGetBlockFn = const void* (*)(void* blockSource, const BlockPosI& pos);
@@ -139,9 +138,12 @@ RenderLevelFn s_renderLevelOriginal = nullptr;
 ServerPlayerNormalTickFn s_serverPlayerNormalTickOriginal = nullptr;
 ServerPlayerDtorFn s_serverPlayerDtorOriginal = nullptr;
 LevelDtorFn s_levelDtorOriginal = nullptr;
-LocalPlayerChangeDimensionFn s_changeDimOriginal = nullptr;
 CameraPortalDistortionTickFn s_cameraDistortionOriginal = nullptr;
 DimensionTransitionTickPortalFn s_portalTransitionOriginal = nullptr;
+
+// Hook install guards (process-wide, so hooks are never double-installed).
+bool s_coreHooksInstalled = false;
+bool s_renderHookInstalled = false;
 
 // Render materials.
 std::uintptr_t s_renderMaterialGroup = 0;
@@ -281,15 +283,32 @@ std::string_view readBlockFullName(const void* blockPtr) noexcept {
     if (!readField(blockPtr, off::Block::mBlockType, blockType) || !isValidPtr(blockType)) {
         return {};
     }
-    const auto* nameStr = reinterpret_cast<const std::string*>(
+    const auto* strAddr = reinterpret_cast<const std::uint8_t*>(
         reinterpret_cast<std::uintptr_t>(blockType) +
         off::BlockType::mNameInfo +
         off::NameInfo::mFullName +
         off::HashedString::mString);
-    if (!isValidPtr(nameStr)) return {};
+    if (!isValidPtr(strAddr)) return {};
+#ifdef __ANDROID__
+    // Safely decode Bedrock's libc++ std::string (SSO / heap) without allocating.
+    const std::uint8_t tag = strAddr[0];
+    if ((tag & 1u) == 0u) {
+        const std::size_t len = static_cast<std::size_t>(tag >> 1);
+        if (len == 0 || len > 22) return {};
+        return std::string_view(reinterpret_cast<const char*>(strAddr + 1), len);
+    }
+    std::size_t sz = 0;
+    const char* ptr = nullptr;
+    std::memcpy(&sz, strAddr + 8, sizeof(sz));
+    std::memcpy(&ptr, strAddr + 16, sizeof(ptr));
+    if (sz == 0 || sz > 160 || !isValidPtr(ptr)) return {};
+    return std::string_view(ptr, sz);
+#else
+    const auto* nameStr = reinterpret_cast<const std::string*>(strAddr);
     const std::size_t len = nameStr->size();
     if (len == 0 || len > 160) return {};
     return std::string_view(*nameStr);
+#endif
 }
 
 std::uint8_t readBlockLightEmission(const void* blockPtr) noexcept {
@@ -604,9 +623,24 @@ void scanAndRebuildPortalsOnServerTick(void* serverPlayer) {
     std::shared_ptr<void> destDimOwner = acquireDestinationDimension(
         serverLevel, destDimId, playerCloseToPortal);
     void* destRegion = nullptr;
-    if (destDimOwner) {
-        readField(destDimOwner.get(), off::Dimension::mBlockSource, destRegion);
-        if (!isValidPtr(destRegion)) destRegion = nullptr;
+    if (destDimOwner && isValidPtr(destDimOwner.get())) {
+        // Structural verification: Dimension::mLevel (+0xA0) must point back to
+        // this ServerLevel*, and Dimension::mBlockSource (+0xD0) must report
+        // destDimId. If either invariant fails, fall back cleanly to the 3D
+        // atmospheric backdrop without touching foreign memory.
+        void* destBackLevel = nullptr;
+        if (readField(destDimOwner.get(), off::Dimension::mLevel, destBackLevel) &&
+            untagAddress(destBackLevel) == untagAddress(serverLevel)) {
+            void* candidateRegion = nullptr;
+            if (readField(destDimOwner.get(), off::Dimension::mBlockSource, candidateRegion) &&
+                isValidPtr(candidateRegion)) {
+                auto* candidateBs =
+                    reinterpret_cast<bedrocktools::sdk::BlockSource*>(candidateRegion);
+                if (candidateBs->dimensionId() == destDimId) {
+                    destRegion = candidateRegion;
+                }
+            }
+        }
     }
 
     // 3. Read known destination portals from ServerLevel::mPortalForcer.
@@ -985,22 +1019,11 @@ void* levelDtorHook(void* level) {
     return s_levelDtorOriginal ? s_levelDtorOriginal(level) : level;
 }
 
-void localPlayerChangeDimensionHook(void* localPlayer, int dimensionId) {
-    s_lastDimChangeNs.store(Clock::now().time_since_epoch().count(), std::memory_order_release);
-    s_portalBoostAccum.store(0, std::memory_order_release);
-    s_playerInsidePortal.store(false, std::memory_order_release);
-    {
-        std::lock_guard<std::mutex> lock(s_snapshotMutex);
-        s_snapshot.reset();
-    }
-    if (s_changeDimOriginal) s_changeDimOriginal(localPlayer, dimensionId);
-}
-
-void cameraPortalDistortionTickHook(void* system) {
+void cameraPortalDistortionTickHook(void* system, void* registry, void* a2, void* a3) {
     if (g_module && g_module->enabled && g_module->disablePortalWobble) {
         return;
     }
-    if (s_cameraDistortionOriginal) s_cameraDistortionOriginal(system);
+    if (s_cameraDistortionOriginal) s_cameraDistortionOriginal(system, registry, a2, a3);
 }
 
 void dimensionTransitionTickPortalHook(void* view, void* execCtx) {
@@ -1097,21 +1120,16 @@ void ImmersivePortalsModule::onInit() {
         }
     }
 
-    // Install lifecycle hooks early so singleplayer tracking is accurate even
-    // if the user enables the module after entering a world.
-    installHooks();
+    // Install tick/lifecycle hooks once at init (before world threads spawn)
+    // so toggling the module in-game never hot-patches running server/ECS code.
+    installCoreHooks();
+    if (enabled) installRenderHook();
 }
 
-void ImmersivePortalsModule::installHooks() {
-    if (m_hooksInstalled) return;
+void ImmersivePortalsModule::installCoreHooks() {
+    if (s_coreHooksInstalled) return;
     using bedrocktools::memory::resolve;
 
-    if (const std::uintptr_t addr = resolve(SignatureId::RenderLevel)) {
-        bedrocktools::hooks::install(
-            reinterpret_cast<void*>(addr),
-            reinterpret_cast<void*>(&renderLevelHook),
-            reinterpret_cast<void**>(&s_renderLevelOriginal));
-    }
     if (const std::uintptr_t addr = resolve(SignatureId::ServerPlayerNormalTick)) {
         bedrocktools::hooks::install(
             reinterpret_cast<void*>(addr),
@@ -1130,12 +1148,6 @@ void ImmersivePortalsModule::installHooks() {
             reinterpret_cast<void*>(&levelDtorHook),
             reinterpret_cast<void**>(&s_levelDtorOriginal));
     }
-    if (const std::uintptr_t addr = resolve(SignatureId::LocalPlayerChangeDimension)) {
-        bedrocktools::hooks::install(
-            reinterpret_cast<void*>(addr),
-            reinterpret_cast<void*>(&localPlayerChangeDimensionHook),
-            reinterpret_cast<void**>(&s_changeDimOriginal));
-    }
     if (const std::uintptr_t addr = resolve(SignatureId::CameraPortalDistortionTick)) {
         bedrocktools::hooks::install(
             reinterpret_cast<void*>(addr),
@@ -1149,11 +1161,26 @@ void ImmersivePortalsModule::installHooks() {
             reinterpret_cast<void**>(&s_portalTransitionOriginal));
     }
 
-    m_hooksInstalled = true;
+    s_coreHooksInstalled = true;
+}
+
+void ImmersivePortalsModule::installRenderHook() {
+    if (s_renderHookInstalled) return;
+    using bedrocktools::memory::resolve;
+
+    if (const std::uintptr_t addr = resolve(SignatureId::RenderLevel)) {
+        bedrocktools::hooks::install(
+            reinterpret_cast<void*>(addr),
+            reinterpret_cast<void*>(&renderLevelHook),
+            reinterpret_cast<void**>(&s_renderLevelOriginal));
+    }
+
+    s_renderHookInstalled = true;
 }
 
 void ImmersivePortalsModule::onEnable() {
-    installHooks();
+    installCoreHooks();
+    installRenderHook();
     s_lastServerScan = Clock::time_point{};
 }
 

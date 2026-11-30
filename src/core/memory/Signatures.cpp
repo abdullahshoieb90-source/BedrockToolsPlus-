@@ -251,7 +251,6 @@ bool shouldResolveSignature(SignatureId id) noexcept {
         case SignatureId::LevelDtor:
         case SignatureId::ServerPlayerNormalTick:
         case SignatureId::ServerPlayerDtor:
-        case SignatureId::LocalPlayerChangeDimension:
         case SignatureId::ContainerScreenControllerOpen:
         case SignatureId::ContainerScreenControllerDtor:
         case SignatureId::ChatScreenOpen:

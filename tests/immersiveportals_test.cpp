@@ -118,13 +118,19 @@ int g_origRenderLevelCalls = 0;
 int g_origServerTickCalls = 0;
 int g_origDistortionCalls = 0;
 int g_origPortalTransitionCalls = 0;
+void* g_lastDistortionArgs[4]{nullptr, nullptr, nullptr, nullptr};
 
 void origRenderLevel(void*, void*, void*) { ++g_origRenderLevelCalls; }
 void origServerTick(void*) { ++g_origServerTickCalls; }
 void* origServerDtor(void* p) { return p; }
 void* origLevelDtor(void* p) { return p; }
-void origChangeDim(void*, int) {}
-void origCameraDistortion(void*) { ++g_origDistortionCalls; }
+void origCameraDistortion(void* a0, void* a1, void* a2, void* a3) {
+    ++g_origDistortionCalls;
+    g_lastDistortionArgs[0] = a0;
+    g_lastDistortionArgs[1] = a1;
+    g_lastDistortionArgs[2] = a2;
+    g_lastDistortionArgs[3] = a3;
+}
 void origPortalTransition(void*, void*) { ++g_origPortalTransitionCalls; }
 
 struct InstalledHook {
@@ -167,7 +173,6 @@ std::uintptr_t resolve(SignatureId id) {
         case SignatureId::ServerPlayerNormalTick: return reinterpret_cast<std::uintptr_t>(&origServerTick);
         case SignatureId::ServerPlayerDtor: return reinterpret_cast<std::uintptr_t>(&origServerDtor);
         case SignatureId::LevelDtor: return reinterpret_cast<std::uintptr_t>(&origLevelDtor);
-        case SignatureId::LocalPlayerChangeDimension: return reinterpret_cast<std::uintptr_t>(&origChangeDim);
         case SignatureId::CameraPortalDistortionTick: return reinterpret_cast<std::uintptr_t>(&origCameraDistortion);
         case SignatureId::DimensionTransitionTickPortal: return reinterpret_cast<std::uintptr_t>(&origPortalTransition);
         default: return 0;
@@ -436,13 +441,21 @@ static void testEndToEndProductionModule() {
     FakeBlockSourceObject owRegion{g_blockSourceVtable, ip::kDimensionOverworld, &owBlocks, 0.95f};
     FakeBlockSourceObject netherRegion{g_blockSourceVtable, ip::kDimensionNether, &netherBlocks, 0.70f};
 
-    // Fake Overworld & Nether Dimension objects (Dimension::mBlockSource = 0xD0).
+    alignas(8) std::byte fakeLevelBuf[0x500]{};
+    void** lvlVptr = g_fakeLevelVtable;
+    std::memcpy(fakeLevelBuf, &lvlVptr, sizeof(lvlVptr));
+    void* levelPtr = fakeLevelBuf;
+
+    // Fake Overworld & Nether Dimension objects (mLevel = 0xA0, mBlockSource = 0xD0).
     alignas(8) std::byte owDimBuf[256]{};
     void* owRegionPtr = &owRegion;
+    std::memcpy(owDimBuf + off::Dimension::mLevel, &levelPtr, sizeof(levelPtr));
     std::memcpy(owDimBuf + off::Dimension::mBlockSource, &owRegionPtr, sizeof(owRegionPtr));
 
     auto netherDimStorage = std::make_shared<std::array<std::byte, 256>>();
     void* netherRegionPtr = &netherRegion;
+    std::memcpy(netherDimStorage->data() + off::Dimension::mLevel,
+                &levelPtr, sizeof(levelPtr));
     std::memcpy(netherDimStorage->data() + off::Dimension::mBlockSource,
                 &netherRegionPtr, sizeof(netherRegionPtr));
     g_fakeNetherDimShared = netherDimStorage;
@@ -463,12 +476,7 @@ static void testEndToEndProductionModule() {
     std::memcpy(dimNode + off::PortalForcer::DimNodeDimId, &netherDimId, sizeof(netherDimId));
     std::memcpy(dimNode + off::PortalForcer::DimNodeRecordHead, &recHead, sizeof(recHead));
 
-    alignas(8) std::byte fakeLevelBuf[0x500]{};
-    void** lvlVptr = g_fakeLevelVtable;
-    std::memcpy(fakeLevelBuf, &lvlVptr, sizeof(lvlVptr));
-
     alignas(8) std::byte portalForcerBuf[0xB00]{};
-    void* levelPtr = fakeLevelBuf;
     void* dimHead = dimNode;
     std::memcpy(portalForcerBuf + off::PortalForcer::mLevel, &levelPtr, sizeof(levelPtr));
     std::memcpy(portalForcerBuf + off::PortalForcer::mDimListHead, &dimHead, sizeof(dimHead));
@@ -488,7 +496,7 @@ static void testEndToEndProductionModule() {
     std::memcpy(serverPlayerBuf + off::Actor::mDimension, &owDimPtr, sizeof(owDimPtr));
     std::memcpy(serverPlayerBuf + off::Actor::mStateVectorComponent, &svPtr, sizeof(svPtr));
 
-    // Initialize & enable module.
+    // Initialize module while disabled.
     ImmersivePortalsModule mod;
     mod.onInit();
     // Bind host original trampolines since fakepl's Hook.hpp leaves them null.
@@ -496,10 +504,23 @@ static void testEndToEndProductionModule() {
     s_serverPlayerNormalTickOriginal = &origServerTick;
     s_serverPlayerDtorOriginal = &origServerDtor;
     s_levelDtorOriginal = &origLevelDtor;
-    s_changeDimOriginal = &origChangeDim;
     s_cameraDistortionOriginal = &origCameraDistortion;
     s_portalTransitionOriginal = &origPortalTransition;
     s_renderMaterialGroup = reinterpret_cast<std::uintptr_t>(&g_fakeMatGroup);
+
+    // Regression test: while disabled, CameraPortalDistortionTick MUST preserve
+    // all argument registers (especially x1 = EntityRegistry&) when forwarding!
+    {
+        int tok0 = 1, tok1 = 2, tok2 = 3, tok3 = 4;
+        g_origDistortionCalls = 0;
+        cameraPortalDistortionTickHook(&tok0, &tok1, &tok2, &tok3);
+        assert(g_origDistortionCalls == 1);
+        assert(g_lastDistortionArgs[0] == &tok0);
+        assert(g_lastDistortionArgs[1] == &tok1);
+        assert(g_lastDistortionArgs[2] == &tok2);
+        assert(g_lastDistortionArgs[3] == &tok3);
+    }
+
     mod.setMasterEnabled(true);
     assert(mod.enabled);
 
@@ -554,14 +575,21 @@ static void testEndToEndProductionModule() {
         assert(v.y >= 63.99f && v.y <= 67.01f);
     }
 
-    // 3. Purple wobble suppression hook: blocked when enabled, runs when toggled off.
-    g_origDistortionCalls = 0;
-    cameraPortalDistortionTickHook(nullptr);
-    assert(g_origDistortionCalls == 0);
-    mod.disablePortalWobble = false;
-    cameraPortalDistortionTickHook(nullptr);
-    assert(g_origDistortionCalls == 1);
-    mod.disablePortalWobble = true;
+    // 3. Purple wobble suppression hook: blocked when enabled, forwards all args when toggled off.
+    {
+        int tok0 = 10, tok1 = 20, tok2 = 30, tok3 = 40;
+        g_origDistortionCalls = 0;
+        cameraPortalDistortionTickHook(&tok0, &tok1, &tok2, &tok3);
+        assert(g_origDistortionCalls == 0);
+        mod.disablePortalWobble = false;
+        cameraPortalDistortionTickHook(&tok0, &tok1, &tok2, &tok3);
+        assert(g_origDistortionCalls == 1);
+        assert(g_lastDistortionArgs[0] == &tok0);
+        assert(g_lastDistortionArgs[1] == &tok1);
+        assert(g_lastDistortionArgs[2] == &tok2);
+        assert(g_lastDistortionArgs[3] == &tok3);
+        mod.disablePortalWobble = true;
+    }
 
     // 4. Instant portal crossing hook: moves player into portal block and verifies
     //    boost caps safely at 78 ticks so vanilla executes tick 80 cleanly once!
@@ -577,12 +605,36 @@ static void testEndToEndProductionModule() {
     // 4 boosted ticks reach 78, ticks 5 & 6 run 1 vanilla call each -> total 80 calls!
     assert(g_origPortalTransitionCalls == 80);
 
-    // After dimension change, 3-second cooldown suppresses boost cleanly.
-    localPlayerChangeDimensionHook(nullptr, ip::kDimensionNether);
-    s_playerInsidePortal.store(true);
+    // After arriving in the Nether (detected cleanly on ServerPlayerNormalTick),
+    // the 3-second cooldown suppresses boost so arriving inside the destination
+    // portal never bounces the player straight back.
+    void* netherDimPtr = netherDimStorage->data();
+    bedrocktools::sdk::Vec3 inNetherPortalPos{2.5f, 64.5f, 1.5f};
+    std::memcpy(serverPlayerBuf + off::Actor::mDimension, &netherDimPtr, sizeof(netherDimPtr));
+    std::memcpy(stateVecBuf + off::StateVectorComponent::mPosition,
+                &inNetherPortalPos, sizeof(inNetherPortalPos));
+    serverPlayerNormalTickHook(serverPlayerBuf);
+    assert(s_playerInsidePortal.load());
     g_origPortalTransitionCalls = 0;
     dimensionTransitionTickPortalHook(nullptr, nullptr);
     assert(g_origPortalTransitionCalls == 1); // Vanilla only during cooldown!
+
+    // Restore player back to Overworld and verify structural validation rejects
+    // a corrupt destination Dimension* whose mLevel does not match ServerLevel*.
+    void* wrongLevelPtr = portalForcerBuf;
+    std::memcpy(netherDimStorage->data() + off::Dimension::mLevel,
+                &wrongLevelPtr, sizeof(wrongLevelPtr));
+    std::memcpy(serverPlayerBuf + off::Actor::mDimension, &owDimPtr, sizeof(owDimPtr));
+    std::memcpy(stateVecBuf + off::StateVectorComponent::mPosition, &playerPos, sizeof(playerPos));
+    s_lastServerScan = Clock::time_point{};
+    serverPlayerNormalTickHook(serverPlayerBuf);
+    {
+        std::lock_guard<std::mutex> lock(s_snapshotMutex);
+        assert(s_snapshot != nullptr);
+        assert(s_snapshot->portals.size() == 1);
+        assert(!s_snapshot->portals[0].hasRealDestinationBlocks);
+        assert(s_snapshot->portals[0].frontQuads.empty());
+    }
 
     // 5. Config save/load round-trip & clamping.
     mod.renderDepth = 999;

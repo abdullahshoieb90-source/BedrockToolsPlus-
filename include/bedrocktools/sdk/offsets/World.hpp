@@ -159,6 +159,7 @@ inline constexpr std::size_t mHitResult = 0;
 }
 
 namespace Dimension {
+inline constexpr std::size_t mLevel = 0xA0;
 inline constexpr std::size_t mBlockSource = 208;
 inline constexpr std::size_t mWeather = 0x1B8;
 }
