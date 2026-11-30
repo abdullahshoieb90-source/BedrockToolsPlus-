@@ -163,6 +163,9 @@ inline constexpr std::size_t mHitResult = 0;
 namespace Dimension {
 inline constexpr std::size_t mLevel = 0xA0;
 inline constexpr std::size_t mBlockSource = 208;
+// Verified from OverworldDimension/NetherDimension/TheEndDimension vtable[4]
+// (getDimensionId @ 0x10B3F808: ldr w0, [x0, #0x170]; ret).
+inline constexpr std::size_t mId = 0x170;
 inline constexpr std::size_t mWeather = 0x1B8;
 }
 

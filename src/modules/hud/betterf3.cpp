@@ -100,6 +100,24 @@ struct UiVec2 {
     float y;
 };
 
+struct UiImageInfo {
+    UiVec2 position;
+    UiVec2 size;
+    UiVec2 uv;
+    UiVec2 uvSize;
+};
+static_assert(sizeof(UiImageInfo) == 32);
+
+// Prefix of Bedrock's NinesliceInfo (pure POD floats at +0x00..+0x7F):
+// mTopLeft (+0x00), mTopRight (+0x20), mBottomLeft (+0x40), mBottomRight (+0x60).
+struct UiNinesliceHead {
+    UiImageInfo topLeft;
+    UiImageInfo topRight;
+    UiImageInfo bottomLeft;
+    UiImageInfo bottomRight;
+};
+static_assert(sizeof(UiNinesliceHead) == 128);
+
 // Matches Bedrock's RectangleArea layout (verified in huditems.cpp & itemhighlighter.cpp).
 struct UiRectArea {
     float x0;
@@ -146,6 +164,10 @@ using UiDrawImageFn = void (*)(
     const UiVec2* uv,
     const UiVec2* uvSize,
     bool colorCorrected);
+using UiDrawNinesliceFn = void (*)(
+    void* context,
+    const void* clientTexture,
+    const UiNinesliceHead* info);
 using ScreenViewRenderFn = void (*)(void* screenView, void* uiRenderContext);
 
 // Resolved non-hooked game helpers.
@@ -170,6 +192,7 @@ ServerPlayerTickFn s_serverPlayerTickOriginal = nullptr;
 UiDrawTextRawFn s_drawText6Original = nullptr;
 UiDrawTextRawFn s_drawText7Original = nullptr;
 UiDrawImageFn s_drawImageOriginal = nullptr;
+UiDrawNinesliceFn s_drawNinesliceOriginal = nullptr;
 ScreenViewRenderFn s_screenViewRenderOriginal = nullptr;
 
 // Live player feet block coordinates (updated every tick even when F3 is closed
@@ -414,8 +437,9 @@ void invokeRemovePersistentMeshes(void* uiRenderContext) {
     if (!isValidPtr(uiRenderContext)) return;
     void** vtable = nullptr;
     if (!readField(uiRenderContext, 0, vtable) || !isValidPtr(vtable)) return;
-    // Bounds-guard: verify surrounding known MinecraftUIRenderContext slots (9, 31, 32, 33).
+    // Bounds-guard: verify surrounding known MinecraftUIRenderContext slots (9, 10, 31, 32, 33).
     if (!isValidPtr(vtable[off::VTable::MinecraftUIRenderContextDrawImage]) ||
+        !isValidPtr(vtable[off::VTable::MinecraftUIRenderContextDrawNineslice]) ||
         !isValidPtr(vtable[off::VTable::MinecraftUIRenderContextFinish]) ||
         !isValidPtr(vtable[off::VTable::MinecraftUIRenderContextRemovePersistentMeshes]) ||
         !isValidPtr(vtable[off::VTable::MinecraftUIRenderContextGetTexture])) {
@@ -424,6 +448,61 @@ void invokeRemovePersistentMeshes(void* uiRenderContext) {
     using RemovePersistentMeshesFn = void (*)(void*);
     reinterpret_cast<RemovePersistentMeshesFn>(
         vtable[off::VTable::MinecraftUIRenderContextRemovePersistentMeshes])(uiRenderContext);
+}
+
+bool extractNinesliceBounds(const UiNinesliceHead& ns, b3::UiRect& outRect) noexcept {
+    const UiImageInfo corners[4] = {ns.topLeft, ns.topRight, ns.bottomLeft, ns.bottomRight};
+    float minX = 1e9f;
+    float minY = 1e9f;
+    float maxX = -1e9f;
+    float maxY = -1e9f;
+    for (const auto& c : corners) {
+        if (!std::isfinite(c.position.x) || !std::isfinite(c.position.y) ||
+            !std::isfinite(c.size.x) || !std::isfinite(c.size.y)) {
+            return false;
+        }
+        if (c.size.x < 0.0f || c.size.y < 0.0f) return false;
+        minX = std::min(minX, c.position.x);
+        minY = std::min(minY, c.position.y);
+        maxX = std::max(maxX, c.position.x + c.size.x);
+        maxY = std::max(maxY, c.position.y + c.size.y);
+    }
+    outRect = b3::UiRect{minX, minY, maxX, maxY};
+    return outRect.valid();
+}
+
+bool shouldSuppressCoordBackdropRect(const b3::UiRect& imgRect) {
+    if (!shouldSuppressNativeCoordsNow() ||
+        !s_hasCoordRect.load(std::memory_order_acquire) ||
+        !imgRect.valid()) {
+        return false;
+    }
+
+    const float w = imgRect.width();
+    const float h = imgRect.height();
+    if (w < 14.0f || w > 320.0f || h < 6.0f || h > 44.0f) return false;
+
+    const std::int64_t nowMs = steadyNowMs();
+    const std::int64_t liveMs = s_lastLivePosMs.load(std::memory_order_relaxed);
+    const bool livePosFresh = s_hasLiveBlockPos.load(std::memory_order_relaxed) &&
+                              liveMs > 0 && (nowMs - liveMs) <= kLivePosFreshMs;
+
+    std::lock_guard lock(s_nativeCoordMutex);
+    const bool rectFresh = s_coordRectSeenMs > 0 && (nowMs - s_coordRectSeenMs) <= kBgRectFreshMs;
+    if (!livePosFresh && !rectFresh) {
+        // Player left the world (no tick updates and rect expired) — clear cached
+        // HUD coord rect so main menu / title UI is never touched.
+        s_hasCoordRect.store(false, std::memory_order_release);
+        s_coordRectSeenMs = 0;
+        s_discoveryResetDoneForRect = false;
+        return false;
+    }
+
+    if (b3::matchesNativeCoordBackground(imgRect, s_coordRect)) {
+        s_lastBgSuppressedMs = nowMs;
+        return true;
+    }
+    return false;
 }
 
 void drawTextCommonDetour(
@@ -537,22 +616,10 @@ void drawImageDetour(
         std::memcpy(&pos, position, sizeof(pos));
         std::memcpy(&sz, size, sizeof(sz));
         if (std::isfinite(pos.x) && std::isfinite(pos.y) &&
-            std::isfinite(sz.x) && std::isfinite(sz.y) &&
-            sz.x >= 14.0f && sz.x <= 320.0f &&
-            sz.y >= 6.0f && sz.y <= 44.0f) {
+            std::isfinite(sz.x) && std::isfinite(sz.y)) {
             const b3::UiRect imgRect{pos.x, pos.y, pos.x + sz.x, pos.y + sz.y};
-            const std::int64_t nowMs = steadyNowMs();
-            bool suppressBg = false;
-            {
-                std::lock_guard lock(s_nativeCoordMutex);
-                if (s_coordRectSeenMs > 0 && (nowMs - s_coordRectSeenMs) <= kBgRectFreshMs &&
-                    b3::matchesNativeCoordBackground(imgRect, s_coordRect)) {
-                    s_lastBgSuppressedMs = nowMs;
-                    suppressBg = true;
-                }
-            }
-            if (suppressBg) {
-                return; // Suppress native coordinate dark backdrop image.
+            if (shouldSuppressCoordBackdropRect(imgRect)) {
+                return; // Suppress native coordinate dark backdrop image (non-nineslice packs).
             }
         }
     }
@@ -562,10 +629,35 @@ void drawImageDetour(
     }
 }
 
+void drawNinesliceDetour(
+    void* context,
+    const void* clientTexture,
+    const UiNinesliceHead* info) {
+    if (shouldSuppressNativeCoordsNow() &&
+        s_hasCoordRect.load(std::memory_order_acquire) &&
+        isValidPtr(info)) {
+        UiNinesliceHead head{};
+        std::memcpy(&head, info, sizeof(head));
+        b3::UiRect bounds{};
+        if (extractNinesliceBounds(head, bounds) && shouldSuppressCoordBackdropRect(bounds)) {
+            return; // Suppress vanilla textures/ui/Black nineslice backdrop.
+        }
+    }
+
+    if (s_drawNinesliceOriginal) {
+        s_drawNinesliceOriginal(context, clientTexture, info);
+    }
+}
+
 void screenViewRenderDetour(void* screenView, void* uiRenderContext) {
     const bool suppressNow = shouldSuppressNativeCoordsNow();
     const bool prevSuppress = s_lastRenderSuppressState.exchange(suppressNow, std::memory_order_acq_rel);
     if (suppressNow != prevSuppress) {
+        if (suppressNow) {
+            std::lock_guard lock(s_nativeCoordMutex);
+            s_discoveryResetDoneForRect = false;
+            s_lastDiscoveryResetMs = 0;
+        }
         bumpNativeCoordsMeshGeneration();
     }
 
@@ -961,7 +1053,16 @@ void handleLocalPlayerTick(const bedrocktools::events::LocalPlayerTickEvent& ev)
     // Dimension, BlockSource, Weather.
     void* dimension = nullptr;
     void* blockSource = nullptr;
+    bool hasDimId = false;
     if (readField(player, off::Actor::mDimension, dimension) && isValidPtr(dimension)) {
+        // Direct binary-verified Dimension::mId (+0x170, proven by
+        // OverworldDimension/NetherDimension/TheEndDimension::getDimensionId).
+        int dimId = -1;
+        if (readField(dimension, off::Dimension::mId, dimId) && dimId >= 0 && dimId <= 16) {
+            snap.dimensionId = dimId;
+            hasDimId = true;
+        }
+
         readField(dimension, off::Dimension::mBlockSource, blockSource);
 
         void* weather = nullptr;
@@ -994,7 +1095,7 @@ void handleLocalPlayerTick(const bedrocktools::events::LocalPlayerTickEvent& ev)
         }
     }
 
-    if (isValidPtr(blockSource)) {
+    if (!hasDimId && isValidPtr(blockSource)) {
         auto* bs = reinterpret_cast<bedrocktools::sdk::BlockSource*>(blockSource);
         const int dimId = bs->dimensionId();
         if (dimId >= 0 && dimId <= 16) snap.dimensionId = dimId;
@@ -1357,6 +1458,16 @@ void BetterF3Module::installNativeHooks() {
         bedrocktools::hooks::install(reinterpret_cast<void*>(drawImage),
                                      reinterpret_cast<void*>(&drawImageDetour),
                                      reinterpret_cast<void**>(&s_drawImageOriginal));
+    }
+
+    const std::uintptr_t drawNineslice = pl::memory::resolveVtableFunction(
+        "24MinecraftUIRenderContext",
+        off::VTable::MinecraftUIRenderContextDrawNineslice,
+        kMinecraftLibrary);
+    if (drawNineslice) {
+        bedrocktools::hooks::install(reinterpret_cast<void*>(drawNineslice),
+                                     reinterpret_cast<void*>(&drawNinesliceDetour),
+                                     reinterpret_cast<void**>(&s_drawNinesliceOriginal));
     }
 
     if (const auto addr = bedrocktools::memory::resolve(SignatureId::ScreenViewRender)) {

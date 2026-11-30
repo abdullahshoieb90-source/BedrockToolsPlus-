@@ -808,8 +808,10 @@ inline bool matchesNativeCoordBackground(const UiRect& imageRect, const UiRect& 
     if (imageRect.y0 < coordTextRect.y0 - 8.0f || imageRect.y0 > coordTextRect.y0 + 3.0f) return false;
     if (imageRect.y1 < coordTextRect.y1 - 3.0f || imageRect.y1 > coordTextRect.y1 + 8.0f) return false;
     if (imgH < txtH - 2.0f || imgH > txtH + 12.0f) return false;
-    // Allow horizontal width slack when coordinate digit counts change between frames.
-    if (imgW < txtW - 28.0f || imgW > txtW + 40.0f) return false;
+    // Allow generous horizontal width slack when coordinate digit counts jump
+    // (e.g. teleporting from 5-digit to 1-digit coords) while staying strictly
+    // locked to the coordinate horizontal band so Days Played / Paper Doll never match.
+    if (imgW < std::max(14.0f, txtW - 60.0f) || imgW > txtW + 80.0f) return false;
     if (imageRect.x1 < coordTextRect.x0 + 10.0f) return false;
     return true;
 }

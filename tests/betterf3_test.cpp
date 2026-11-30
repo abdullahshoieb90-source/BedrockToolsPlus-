@@ -379,7 +379,7 @@ void testProductionModuleEndToEnd() {
     std::memset(g_fakeHealthAttrBuf, 0, sizeof(g_fakeHealthAttrBuf));
     std::memset(g_fakeBlockSourceBuf, 0, sizeof(g_fakeBlockSourceBuf));
 
-    // Set up BlockSource vtable slot 18 (getDimensionId).
+    // Set up BlockSource vtable slot 19 (Itanium ARM64 IConstBlockSource::getDimensionId).
     g_fakeBsVtable[off::VTable::BlockSource_getDimensionId] = reinterpret_cast<void*>(&fakeGetDimId);
     void* bsVtablePtr = g_fakeBsVtable;
     std::memcpy(g_fakeBlockSourceBuf, &bsVtablePtr, sizeof(bsVtablePtr));
@@ -409,10 +409,12 @@ void testProductionModuleEndToEnd() {
     const float rain = 0.75f;
     std::memcpy(g_fakeWeatherBuf + off::Weather::mRainLevel, &rain, sizeof(rain));
 
-    // Dimension -> BlockSource & Weather.
+    // Dimension -> BlockSource, Dimension::mId (+0x170), & Weather.
     void* bsPtr = g_fakeBlockSourceBuf;
     void* weatherPtr = g_fakeWeatherBuf;
+    const int overworldDimId = 0;
     std::memcpy(g_fakeDimensionBuf + off::Dimension::mBlockSource, &bsPtr, sizeof(bsPtr));
+    std::memcpy(g_fakeDimensionBuf + off::Dimension::mId, &overworldDimId, sizeof(overworldDimId));
     std::memcpy(g_fakeDimensionBuf + off::Dimension::mWeather, &weatherPtr, sizeof(weatherPtr));
 
     // Player StateVectorComponent holds eye-height Y (66.62 = feet 65.0 + 1.62),
@@ -502,6 +504,33 @@ void testProductionModuleEndToEnd() {
     assert(snap.hasRenderDistance && snap.renderDistanceChunks == 16);
     assert(snap.hasPerspective && snap.perspective == 1);
     assert(snap.hasPing && snap.pingMs == 37);
+    assert(snap.dimensionId == 0);
+
+    // Dimension readout regression test: Nether (Dimension::mId = 1) & The End (2)
+    // must report minecraft:the_nether / minecraft:the_end (not stuck on overworld!).
+    {
+        const int netherId = 1;
+        g_fakeDimId = 1;
+        std::memcpy(g_fakeDimensionBuf + off::Dimension::mId, &netherId, sizeof(netherId));
+        bedrocktools::events::bus().publish(tickEv);
+        const auto netherSnap = mod.currentSnapshot();
+        assert(netherSnap.dimensionId == 1);
+        assert(std::string_view(b3::dimensionName(netherSnap.dimensionId)) == "minecraft:the_nether");
+
+        // Also test BlockSource::dimensionId() fallback (vtable slot 19) when Dimension::mId is invalid.
+        const int invalidId = -1;
+        g_fakeDimId = 2; // The End
+        std::memcpy(g_fakeDimensionBuf + off::Dimension::mId, &invalidId, sizeof(invalidId));
+        bedrocktools::events::bus().publish(tickEv);
+        const auto endSnap = mod.currentSnapshot();
+        assert(endSnap.dimensionId == 2);
+        assert(std::string_view(b3::dimensionName(endSnap.dimensionId)) == "minecraft:the_end");
+
+        // Restore Overworld for subsequent tests.
+        const int owId = 0;
+        g_fakeDimId = 0;
+        std::memcpy(g_fakeDimensionBuf + off::Dimension::mId, &owId, sizeof(owId));
+    }
     assert(snap.isIntegratedServer);
 
     // Render frame -> emits DrawCommands!
@@ -731,11 +760,13 @@ void testNativeCoordsDetoursEndToEnd() {
     static int g_drawText6Calls = 0;
     static int g_drawText7Calls = 0;
     static int g_drawImageCalls = 0;
+    static int g_drawNinesliceCalls = 0;
     static int g_screenViewCalls = 0;
     static int g_removePersistentMeshesCalls = 0;
     g_drawText6Calls = 0;
     g_drawText7Calls = 0;
     g_drawImageCalls = 0;
+    g_drawNinesliceCalls = 0;
     g_screenViewCalls = 0;
     g_removePersistentMeshesCalls = 0;
 
@@ -750,15 +781,29 @@ void testNativeCoordsDetoursEndToEnd() {
     s_drawImageOriginal = [](void*, const void*, const UiVec2*, const UiVec2*, const UiVec2*, const UiVec2*, bool) {
         ++g_drawImageCalls;
     };
+    s_drawNinesliceOriginal = [](void*, const void*, const UiNinesliceHead*) {
+        ++g_drawNinesliceCalls;
+    };
     s_screenViewRenderOriginal = [](void*, void*) {
         ++g_screenViewCalls;
     };
 
-    // Fake MinecraftUIRenderContext with verified vtable slots 9, 31, 32, 33.
+    // Helper constructing a vanilla Black.json (nineslice_size = 1) NinesliceInfo prefix for [x, y, w, h].
+    auto makeBlackNineslice = [](float x, float y, float w, float h) {
+        UiNinesliceHead ns{};
+        ns.topLeft = {{x, y}, {1.0f, 1.0f}, {0.0f, 0.0f}, {0.5f, 0.5f}};
+        ns.topRight = {{x + w - 1.0f, y}, {1.0f, 1.0f}, {0.5f, 0.0f}, {0.5f, 0.5f}};
+        ns.bottomLeft = {{x, y + h - 1.0f}, {1.0f, 1.0f}, {0.0f, 0.5f}, {0.5f, 0.5f}};
+        ns.bottomRight = {{x + w - 1.0f, y + h - 1.0f}, {1.0f, 1.0f}, {0.5f, 0.5f}, {0.5f, 0.5f}};
+        return ns;
+    };
+
+    // Fake MinecraftUIRenderContext with verified vtable slots 9, 10, 31, 32, 33.
     static auto fakeNoop = +[](void*) {};
     static auto fakeRemoveMeshes = +[](void*) { ++g_removePersistentMeshesCalls; };
     std::array<void*, off::VTable::MinecraftUIRenderContextGetTexture + 1> fakeUiVtable{};
     fakeUiVtable[off::VTable::MinecraftUIRenderContextDrawImage] = reinterpret_cast<void*>(fakeNoop);
+    fakeUiVtable[off::VTable::MinecraftUIRenderContextDrawNineslice] = reinterpret_cast<void*>(fakeNoop);
     fakeUiVtable[off::VTable::MinecraftUIRenderContextFinish] = reinterpret_cast<void*>(fakeNoop);
     fakeUiVtable[off::VTable::MinecraftUIRenderContextRemovePersistentMeshes] = reinterpret_cast<void*>(fakeRemoveMeshes);
     fakeUiVtable[off::VTable::MinecraftUIRenderContextGetTexture] = reinterpret_cast<void*>(fakeNoop);
@@ -769,13 +814,13 @@ void testNativeCoordsDetoursEndToEnd() {
     BetterF3Module mod;
     mod.onInit();
     mod.enableAnimations = false;
-    mod.autoStart = false; // Start with F3 closed (streaming/recording scenario!).
+    // Exact real-device scenario: start with F3 OPEN in OnlyOnF3 mode, then close F3!
+    mod.autoStart = true;
     mod.setNativeCoordsMode(b3::kNativeCoordsOnlyOnF3);
     mod.setMasterEnabled(true);
-    assert(mod.enabled && !mod.isOverlayOpen());
-    assert(mod.shouldSuppressNativeCoords());
+    assert(mod.enabled && mod.isOverlayOpen());
+    assert(!mod.shouldSuppressNativeCoords());
 
-    // Even with F3 CLOSED, LocalPlayerTickEvent updates live feet block coords (100, 65, -21).
     bedrocktools::events::LocalPlayerTickEvent tickEv{
         reinterpret_cast<bedrocktools::sdk::Player*>(g_fakePlayerBuf)
     };
@@ -783,7 +828,6 @@ void testNativeCoordsDetoursEndToEnd() {
     assert(s_hasLiveBlockPos.load());
     assert(s_liveBx.load() == 100 && s_liveBy.load() == 65 && s_liveBz.load() == -21);
 
-    // 1. Slot 6 with libc++ std::string (Long > 22 bytes) + Color* in a4 -> SUPPRESSED!
     alignas(8) std::byte longStr[24]{};
     const std::string coordText = "Position: 100, 65, -21";
     const std::uint64_t cap = 0x41ULL; // bit 0 = 1 -> long libc++ string
@@ -794,14 +838,66 @@ void testNativeCoordsDetoursEndToEnd() {
     std::memcpy(longStr + 16, &dataPtr, 8);
     float fakeColor[4] = {1.0f, 1.0f, 1.0f, 1.0f};
     const UiRectArea coordArea{3.0f, 95.0f, 52.0f, 62.0f}; // {x0, x1, y0, y1}
+    const UiNinesliceHead coordBgNs = makeBlackNineslice(0.0f, 50.0f, 98.0f, 12.0f);
+    const UiNinesliceHead daysBgNs = makeBlackNineslice(0.0f, 62.0f, 86.0f, 12.0f);
 
+    // While F3 is open in OnlyOnF3, both backdrop nineslice and text render normally.
+    screenViewRenderDetour(nullptr, &fakeUiCtx);
+    drawNinesliceDetour(&fakeUiCtx, nullptr, &coordBgNs);
     drawTextSlot6Detour(&fakeUiCtx, nullptr, &coordArea,
                         reinterpret_cast<std::uintptr_t>(longStr),
                         reinterpret_cast<std::uintptr_t>(fakeColor),
                         0, 0, 0, 0, 1.0f);
-    assert(g_drawText6Calls == 0); // Suppressed!
+    assert(g_drawNinesliceCalls == 1);
+    assert(g_drawText6Calls == 1);
 
-    // 2. Non-coordinate label ("Days played: 5") via slot 6 -> PASSED THROUGH!
+    // Now CLOSE F3 -> suppress flips false -> true!
+    // Frame 1: persistent meshes cleared; player_position (drawNineslice) draws BEFORE
+    // player_position_text (drawText) has ever discovered s_coordRect -> drawText discovers
+    // s_coordRect and schedules ONE follow-up removePersistentMeshes for Frame 2!
+    assert(mod.onKeyEvent(b3::kAndroidKeyCodeF3, true));
+    assert(!mod.isOverlayOpen());
+    assert(mod.shouldSuppressNativeCoords());
+
+    const int meshesBeforeClose = g_removePersistentMeshesCalls;
+    screenViewRenderDetour(nullptr, &fakeUiCtx);
+    assert(g_removePersistentMeshesCalls == meshesBeforeClose + 1);
+    drawNinesliceDetour(&fakeUiCtx, nullptr, &coordBgNs); // s_coordRect not known yet -> draws once
+    assert(g_drawNinesliceCalls == 2);
+    drawTextSlot6Detour(&fakeUiCtx, nullptr, &coordArea,
+                        reinterpret_cast<std::uintptr_t>(longStr),
+                        reinterpret_cast<std::uintptr_t>(fakeColor),
+                        0, 0, 0, 0, 1.0f);
+    assert(g_drawText6Calls == 1); // Text suppressed AND discovery reset queued!
+
+    // Frame 2: ScreenView::render clears persistent meshes again -> now drawNineslice
+    // SUPPRESSES textures/ui/Black cleanly while Days Played nineslice below passes through!
+    screenViewRenderDetour(nullptr, &fakeUiCtx);
+    assert(g_removePersistentMeshesCalls == meshesBeforeClose + 2);
+    drawNinesliceDetour(&fakeUiCtx, nullptr, &coordBgNs);
+    assert(g_drawNinesliceCalls == 2); // Black.json nineslice SUPPRESSED!
+    drawNinesliceDetour(&fakeUiCtx, nullptr, &daysBgNs);
+    assert(g_drawNinesliceCalls == 3); // Days Played nineslice PASSED THROUGH!
+    drawTextSlot6Detour(&fakeUiCtx, nullptr, &coordArea,
+                        reinterpret_cast<std::uintptr_t>(longStr),
+                        reinterpret_cast<std::uintptr_t>(fakeColor),
+                        0, 0, 0, 0, 1.0f);
+    assert(g_drawText6Calls == 1);
+
+    // Frame 3+: steady state -> zero extra mesh invalidations (no thrashing!).
+    screenViewRenderDetour(nullptr, &fakeUiCtx);
+    assert(g_removePersistentMeshesCalls == meshesBeforeClose + 2);
+
+    // Standing still > 5s (s_coordRectSeenMs aged out while LocalPlayerTickEvent stays alive)
+    // must STILL suppress drawNineslice on any HUD rebuild!
+    {
+        std::lock_guard lock(s_nativeCoordMutex);
+        s_coordRectSeenMs = steadyNowMs() - 10000;
+    }
+    drawNinesliceDetour(&fakeUiCtx, nullptr, &coordBgNs);
+    assert(g_drawNinesliceCalls == 2 + 1); // Still suppressed! (count remains 3)
+
+    // Non-coordinate label ("Days played: 5") via slot 6 -> PASSED THROUGH!
     alignas(8) std::byte daysStr[24]{};
     writeLibcxxSso(daysStr, "Days played: 5");
     const UiRectArea daysArea{3.0f, 80.0f, 64.0f, 74.0f};
@@ -809,9 +905,9 @@ void testNativeCoordsDetoursEndToEnd() {
                         reinterpret_cast<std::uintptr_t>(daysStr),
                         reinterpret_cast<std::uintptr_t>(fakeColor),
                         0, 0, 0, 0, 1.0f);
-    assert(g_drawText6Calls == 1);
+    assert(g_drawText6Calls == 2);
 
-    // 3. Slot 7 with std::string_view (data in a3, len in a4) in Arabic -> SUPPRESSED!
+    // Slot 7 with std::string_view (data in a3, len in a4) in Arabic -> SUPPRESSED!
     const std::string arCoord = "\xD8\xA7\xD9\x84\xD9\x85\xD9\x88\xD9\x82\xD8\xB9: 100, 65, -21";
     drawTextSlot7Detour(&fakeUiCtx, nullptr, &coordArea,
                         reinterpret_cast<std::uintptr_t>(arCoord.data()),
@@ -820,63 +916,74 @@ void testNativeCoordsDetoursEndToEnd() {
                         0, 0, 0, 1.0f);
     assert(g_drawText7Calls == 0);
 
-    // 4. ScreenView::render invalidates persistent meshes ONCE for discovery/toggle, NOT on steady repeat frames!
-    screenViewRenderDetour(nullptr, &fakeUiCtx);
-    assert(g_screenViewCalls == 1);
-    assert(g_removePersistentMeshesCalls == 1);
-    screenViewRenderDetour(nullptr, &fakeUiCtx);
-    assert(g_screenViewCalls == 2);
-    assert(g_removePersistentMeshesCalls == 1); // No thrashing!
-
-    // 5. drawImage suppresses player_position's dark backdrop [0, 50, 98x12] while passing Days Played [0, 62, 86x12]!
+    // Non-nineslice custom packs using drawImage (slot 9) are ALSO suppressed!
     const UiVec2 coordBgPos{0.0f, 50.0f};
     const UiVec2 coordBgSize{98.0f, 12.0f};
     const UiVec2 uv0{0.0f, 0.0f};
     const UiVec2 uv1{1.0f, 1.0f};
     drawImageDetour(&fakeUiCtx, nullptr, &coordBgPos, &coordBgSize, &uv0, &uv1, false);
     assert(g_drawImageCalls == 0); // Suppressed!
-
     const UiVec2 daysBgPos{0.0f, 62.0f};
     const UiVec2 daysBgSize{86.0f, 12.0f};
     drawImageDetour(&fakeUiCtx, nullptr, &daysBgPos, &daysBgSize, &uv0, &uv1, false);
     assert(g_drawImageCalls == 1); // Passed through!
 
-    // 6. Pressing F3 in OnlyOnF3 mode restores BOTH native coord text AND its backdrop + invalidates persistent meshes once!
+    // Re-opening F3 in OnlyOnF3 restores BOTH nineslice backdrop AND text immediately!
     assert(mod.onKeyEvent(b3::kAndroidKeyCodeF3, true));
     assert(mod.isOverlayOpen());
     assert(!mod.shouldSuppressNativeCoords());
     screenViewRenderDetour(nullptr, &fakeUiCtx);
-    assert(g_removePersistentMeshesCalls == 2);
-
+    assert(g_removePersistentMeshesCalls == meshesBeforeClose + 3);
+    drawNinesliceDetour(&fakeUiCtx, nullptr, &coordBgNs);
+    assert(g_drawNinesliceCalls == 4); // Visible again!
     drawImageDetour(&fakeUiCtx, nullptr, &coordBgPos, &coordBgSize, &uv0, &uv1, false);
     assert(g_drawImageCalls == 2); // Visible again!
     drawTextSlot6Detour(&fakeUiCtx, nullptr, &coordArea,
                         reinterpret_cast<std::uintptr_t>(longStr),
                         reinterpret_cast<std::uintptr_t>(fakeColor),
                         0, 0, 0, 0, 1.0f);
-    assert(g_drawText6Calls == 2); // Visible again!
+    assert(g_drawText6Calls == 3); // Visible again!
 
-    // 7. Switching to AlwaysHide suppresses even while F3 is open (avoids overlap with Better F3 XYZ!).
-    mod.setNativeCoordsMode(b3::kNativeCoordsAlwaysHide);
+    // Closing F3 a second time suppresses BOTH nineslice AND text on Frame 1 immediately!
+    assert(mod.onKeyEvent(b3::kAndroidKeyCodeF3, true));
+    assert(!mod.isOverlayOpen());
     assert(mod.shouldSuppressNativeCoords());
     screenViewRenderDetour(nullptr, &fakeUiCtx);
-    assert(g_removePersistentMeshesCalls == 3);
+    assert(g_removePersistentMeshesCalls == meshesBeforeClose + 4);
+    drawNinesliceDetour(&fakeUiCtx, nullptr, &coordBgNs);
+    assert(g_drawNinesliceCalls == 4); // Suppressed on Frame 1!
     drawTextSlot6Detour(&fakeUiCtx, nullptr, &coordArea,
                         reinterpret_cast<std::uintptr_t>(longStr),
                         reinterpret_cast<std::uintptr_t>(fakeColor),
                         0, 0, 0, 0, 1.0f);
-    assert(g_drawText6Calls == 2); // Suppressed again!
+    assert(g_drawText6Calls == 3); // Suppressed on Frame 1!
 
-    // 8. Disabling BetterF3 module immediately restores vanilla native coordinates!
+    // Switching to AlwaysHide suppresses even while F3 is open.
+    assert(mod.onKeyEvent(b3::kAndroidKeyCodeF3, true)); // Re-open F3
+    mod.setNativeCoordsMode(b3::kNativeCoordsAlwaysHide);
+    assert(mod.shouldSuppressNativeCoords());
+    drawNinesliceDetour(&fakeUiCtx, nullptr, &coordBgNs);
+    assert(g_drawNinesliceCalls == 4); // Still suppressed!
+
+    // Leaving the world (no tick updates + stale rect) clears cached rect so Main Menu is safe!
+    s_lastLivePosMs.store(steadyNowMs() - 10000, std::memory_order_relaxed);
+    {
+        std::lock_guard lock(s_nativeCoordMutex);
+        s_coordRectSeenMs = steadyNowMs() - 10000;
+    }
+    drawNinesliceDetour(&fakeUiCtx, nullptr, &coordBgNs);
+    assert(g_drawNinesliceCalls == 5); // Main menu untouched!
+    assert(!s_hasCoordRect.load());
+
+    // Disabling BetterF3 module immediately restores vanilla native coordinates!
     mod.setMasterEnabled(false);
     assert(!mod.shouldSuppressNativeCoords());
     screenViewRenderDetour(nullptr, &fakeUiCtx);
-    assert(g_removePersistentMeshesCalls == 4);
     drawTextSlot6Detour(&fakeUiCtx, nullptr, &coordArea,
                         reinterpret_cast<std::uintptr_t>(longStr),
                         reinterpret_cast<std::uintptr_t>(fakeColor),
                         0, 0, 0, 0, 1.0f);
-    assert(g_drawText6Calls == 3); // Vanilla restored!
+    assert(g_drawText6Calls == 4); // Vanilla restored!
 }
 
 } // namespace
