@@ -393,11 +393,51 @@ static void testBlockClassificationAndVoxelMesher() {
         assert(q.center.z <= src.planeCenter() + 0.55f);
     }
 
-    // Backdrop generator produces 5 layered depth bands.
+    // Backdrop generator produces 16 smooth perspective-parallax gradient bands.
     const auto netherBackdrop = ip::buildDimensionBackdropQuads(src, ip::kDimensionNether, +1, 16.0f);
-    assert(netherBackdrop.size() == 5);
+    assert(netherBackdrop.size() == 16);
     const auto owBackdrop = ip::buildDimensionBackdropQuads(src, ip::kDimensionOverworld, +1, 16.0f);
-    assert(owBackdrop.size() == 5);
+    assert(owBackdrop.size() == 16);
+
+    // Grass and crimson_nylium must differentiate vibrant +Y top face from side faces.
+    const auto grassVis = ip::classifyBlock("minecraft:grass_block", 0);
+    assert(grassVis.topRgb != 0 && grassVis.topRgb != grassVis.rgb);
+    const auto nyliumVis = ip::classifyBlock("minecraft:crimson_nylium", 0);
+    assert(nyliumVis.topRgb != 0 && nyliumVis.topRgb != nyliumVis.rgb);
+
+    // 1-byte PortalForcer record decoding must handle both (Xa, Za, Span) and (Span, Xa, Za).
+    {
+        ip::PortalForcerRecord r1{};
+        ip::decodePortalRecordBytes(1, 0, 2, r1);
+        assert(r1.xInc == 1 && r1.zInc == 0 && r1.span == 2 && r1.axis() == ip::PortalAxis::X);
+
+        ip::PortalForcerRecord r2{};
+        ip::decodePortalRecordBytes(0, 1, 3, r2);
+        assert(r2.xInc == 0 && r2.zInc == 1 && r2.span == 3 && r2.axis() == ip::PortalAxis::Z);
+
+        ip::PortalForcerRecord r3{};
+        ip::decodePortalRecordBytes(4, 0, -1, r3);
+        assert(r3.span == 4 && r3.xInc == 0 && r3.zInc == -1 && r3.axis() == ip::PortalAxis::Z);
+    }
+
+    // CapturedPortalVolume pack/unpack round-trip preserves grass topRgb, light & kind.
+    {
+        ip::PortalFrame owFrame{ip::PortalAxis::X, 43, 44, -60, -58, 1};
+        auto captured = ip::CapturedPortalVolume::capture(
+            ip::kDimensionOverworld, owFrame, 8, 4, 6,
+            [](int /*wx*/, int wy, int /*wz*/) -> ip::VoxelCell {
+                if (wy == -61) {
+                    const auto v = ip::classifyBlock("minecraft:grass_block", 0);
+                    return {v.kind, v.rgb, v.alpha, 0.0f, v.topRgb};
+                }
+                return {ip::BlockRenderKind::Air, 0, 0.0f, 1.0f, 0};
+            });
+        assert(captured.valid());
+        const auto sampled = captured.sampleWorld(44, -61, 3, 0.9f);
+        assert(sampled.kind == ip::BlockRenderKind::Opaque);
+        assert(sampled.topRgb == grassVis.topRgb);
+        assert(sampled.rgb == grassVis.rgb);
+    }
 
     std::cout << "[PASS] testBlockClassificationAndVoxelMesher\n";
 }
@@ -460,15 +500,17 @@ static void testEndToEndProductionModule() {
                 &netherRegionPtr, sizeof(netherRegionPtr));
     g_fakeNetherDimShared = netherDimStorage;
 
-    // Fake PortalForcer with one Nether record pointing to (2, 64, 1).
+    // Fake PortalForcer with one Nether record pointing to (2, 64, 1), matching
+    // Bedrock 1.26.60.X packed 1-byte Xa/Za/Span fields at +0x1C/+0x1D/+0x1E.
     alignas(8) std::byte recNode[64]{};
-    int tpX = 2, tpY = 64, tpZ = 1, span = 2, xInc = 1, zInc = 0;
+    int tpX = 2, tpY = 64, tpZ = 1;
+    std::int8_t b0 = 1, b1 = 0, b2 = 2; // xInc=1, zInc=0, span=2
     std::memcpy(recNode + off::PortalForcer::RecordTpX, &tpX, sizeof(tpX));
     std::memcpy(recNode + off::PortalForcer::RecordTpY, &tpY, sizeof(tpY));
     std::memcpy(recNode + off::PortalForcer::RecordTpZ, &tpZ, sizeof(tpZ));
-    std::memcpy(recNode + off::PortalForcer::RecordSpan, &span, sizeof(span));
-    std::memcpy(recNode + off::PortalForcer::RecordXInc, &xInc, sizeof(xInc));
-    std::memcpy(recNode + off::PortalForcer::RecordZInc, &zInc, sizeof(zInc));
+    std::memcpy(recNode + off::PortalForcer::RecordByte0, &b0, sizeof(b0));
+    std::memcpy(recNode + off::PortalForcer::RecordByte1, &b1, sizeof(b1));
+    std::memcpy(recNode + off::PortalForcer::RecordByte2, &b2, sizeof(b2));
 
     alignas(8) std::byte dimNode[64]{};
     int netherDimId = ip::kDimensionNether;
@@ -619,8 +661,11 @@ static void testEndToEndProductionModule() {
     dimensionTransitionTickPortalHook(nullptr, nullptr);
     assert(g_origPortalTransitionCalls == 1); // Vanilla only during cooldown!
 
-    // Restore player back to Overworld and verify structural validation rejects
-    // a corrupt destination Dimension* whose mLevel does not match ServerLevel*.
+    // Restore player back to Overworld while Nether Dimension is corrupted/unloaded:
+    // (a) with captured Nether volume still cached, portal STILL renders real 3D
+    //     Nether blocks seamlessly without touching corrupt destRegion;
+    // (b) after clearing captured volumes, corrupt Dimension* is rejected cleanly
+    //     with empty voxel quads (graceful atmospheric backdrop only).
     void* wrongLevelPtr = portalForcerBuf;
     std::memcpy(netherDimStorage->data() + off::Dimension::mLevel,
                 &wrongLevelPtr, sizeof(wrongLevelPtr));
@@ -632,8 +677,95 @@ static void testEndToEndProductionModule() {
         std::lock_guard<std::mutex> lock(s_snapshotMutex);
         assert(s_snapshot != nullptr);
         assert(s_snapshot->portals.size() == 1);
+        assert(s_snapshot->portals[0].hasRealDestinationBlocks);
+        assert(!s_snapshot->portals[0].frontQuads.empty());
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(s_cacheMutex);
+        s_capturedVolumes.clear();
+    }
+    s_lastServerScan = Clock::time_point{};
+    serverPlayerNormalTickHook(serverPlayerBuf);
+    {
+        std::lock_guard<std::mutex> lock(s_snapshotMutex);
+        assert(s_snapshot != nullptr);
+        assert(s_snapshot->portals.size() == 1);
         assert(!s_snapshot->portals[0].hasRealDestinationBlocks);
         assert(s_snapshot->portals[0].frontQuads.empty());
+    }
+
+    // 4b. Regression test for odd-coordinate Overworld flat-world portal (Y=-60)
+    //     + cross-dimension unloaded-chunk terrain fallback!
+    //     Matches the exact user scenario: flat Overworld grass at Y=-61, portal
+    //     at odd Z=1 (x=43..44, y=-60..-58), player at (44, -60, 2) -> crosses to
+    //     Nether at (0, 34, -10) while Overworld chunks unload completely!
+    {
+        clearWorldState();
+        std::map<Key3, const FakeBlockObj*> flatOwBlocks;
+        for (int x = 34; x <= 54; ++x)
+            for (int z = -8; z <= 12; ++z)
+                flatOwBlocks[{x, -61, z}] = &g_blkGrass;
+        for (int x = 43; x <= 44; ++x)
+            for (int y = -60; y <= -58; ++y)
+                flatOwBlocks[{x, y, 1}] = &g_blkPortal; // Odd Z plane!
+
+        std::map<Key3, const FakeBlockObj*> netherPortalBlocks;
+        for (int x = 0; x <= 1; ++x)
+            for (int y = 34; y <= 36; ++y)
+                netherPortalBlocks[{x, y, -10}] = &g_blkPortal;
+        for (int x = -6; x <= 6; ++x)
+            for (int z = -16; z <= -4; ++z)
+                netherPortalBlocks[{x, 33, z}] = &g_blkNetherrack;
+
+        FakeBlockSourceObject flatOwRegion{
+            g_blockSourceVtable, ip::kDimensionOverworld, &flatOwBlocks, 1.0f};
+        FakeBlockSourceObject netherRegion2{
+            g_blockSourceVtable, ip::kDimensionNether, &netherPortalBlocks, 0.72f};
+
+        alignas(8) std::byte flatOwDimBuf[256]{};
+        void* flatOwRegPtr = &flatOwRegion;
+        std::memcpy(flatOwDimBuf + off::Dimension::mLevel, &levelPtr, sizeof(levelPtr));
+        std::memcpy(flatOwDimBuf + off::Dimension::mBlockSource, &flatOwRegPtr, sizeof(flatOwRegPtr));
+
+        auto netherDim2 = std::make_shared<std::array<std::byte, 256>>();
+        void* netherReg2Ptr = &netherRegion2;
+        std::memcpy(netherDim2->data() + off::Dimension::mLevel, &levelPtr, sizeof(levelPtr));
+        std::memcpy(netherDim2->data() + off::Dimension::mBlockSource, &netherReg2Ptr, sizeof(netherReg2Ptr));
+        g_fakeNetherDimShared = netherDim2;
+
+        // Tick in Overworld at (44, -60, 2): checkerboard scan MUST find the
+        // odd-Z portal and capture real grass blocks around it!
+        void* flatOwDimPtr = flatOwDimBuf;
+        bedrocktools::sdk::Vec3 flatPos{44.0f, -60.0f, 2.0f};
+        std::memcpy(serverPlayerBuf + off::Actor::mDimension, &flatOwDimPtr, sizeof(flatOwDimPtr));
+        std::memcpy(stateVecBuf + off::StateVectorComponent::mPosition, &flatPos, sizeof(flatPos));
+        serverPlayerNormalTickHook(serverPlayerBuf);
+        {
+            std::lock_guard<std::mutex> lock(s_snapshotMutex);
+            assert(s_snapshot != nullptr);
+            assert(s_snapshot->portals.size() == 1);
+            assert(s_snapshot->portals[0].srcFrame.planeCoord == 1);
+            assert(s_snapshot->portals[0].srcFrame.minY == -60);
+        }
+
+        // Now simulate player crossing to Nether AND Bedrock unloading ALL
+        // Overworld chunks (flatOwBlocks cleared so destRegion is 100% air!).
+        flatOwBlocks.clear();
+        void* netherDim2Ptr = netherDim2->data();
+        bedrocktools::sdk::Vec3 netherArrivalPos{0.5f, 34.0f, -8.5f};
+        std::memcpy(serverPlayerBuf + off::Actor::mDimension, &netherDim2Ptr, sizeof(netherDim2Ptr));
+        std::memcpy(stateVecBuf + off::StateVectorComponent::mPosition, &netherArrivalPos, sizeof(netherArrivalPos));
+        serverPlayerNormalTickHook(serverPlayerBuf);
+        {
+            std::lock_guard<std::mutex> lock(s_snapshotMutex);
+            assert(s_snapshot != nullptr);
+            assert(s_snapshot->portals.size() == 1);
+            assert(s_snapshot->portals[0].dstFrame.minY == -60);
+            assert(s_snapshot->portals[0].hasRealDestinationBlocks);
+            assert(!s_snapshot->portals[0].frontQuads.empty());
+            assert(!s_snapshot->portals[0].backQuads.empty());
+        }
     }
 
     // 5. Config save/load round-trip & clamping.

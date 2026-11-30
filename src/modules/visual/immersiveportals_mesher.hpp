@@ -25,6 +25,7 @@ struct BlockVisual {
     std::uint32_t rgb = 0x808080u;
     float alpha = 1.0f;
     float selfLight = 0.0f; // 0..1 extra emissive boost
+    std::uint32_t topRgb = 0; // Optional +Y top-face color (0 = same as rgb)
 };
 
 // Strips the "minecraft:" prefix if present.
@@ -148,8 +149,8 @@ inline BlockVisual classifyBlock(std::string_view fullName, std::uint8_t lightEm
 
     // Nether terrain & structures.
     if (id == "netherrack") return {BlockRenderKind::Opaque, 0x6A2A2Au, 1.0f, 0.0f};
-    if (id == "crimson_nylium") return {BlockRenderKind::Opaque, 0x8C2328u, 1.0f, 0.0f};
-    if (id == "warped_nylium") return {BlockRenderKind::Opaque, 0x257C74u, 1.0f, 0.0f};
+    if (id == "crimson_nylium") return {BlockRenderKind::Opaque, 0x6A2A2Au, 1.0f, 0.0f, 0x9C2128u};
+    if (id == "warped_nylium") return {BlockRenderKind::Opaque, 0x6A2A2Au, 1.0f, 0.0f, 0x26897Eu};
     if (id == "nether_wart_block") return {BlockRenderKind::Opaque, 0x7B080Cu, 1.0f, 0.0f};
     if (id == "warped_wart_block") return {BlockRenderKind::Opaque, 0x167E86u, 1.0f, 0.0f};
     if (id == "soul_sand") return {BlockRenderKind::Opaque, 0x523E32u, 1.0f, 0.0f};
@@ -191,9 +192,9 @@ inline BlockVisual classifyBlock(std::string_view fullName, std::uint8_t lightEm
     if (id == "bedrock") return {BlockRenderKind::Opaque, 0x3D3D3Du, 1.0f, 0.0f};
 
     // Overworld terrain.
-    if (id == "grass_block" || id == "grass") return {BlockRenderKind::Opaque, 0x5E9A3Cu, 1.0f, 0.0f};
-    if (id == "podzol") return {BlockRenderKind::Opaque, 0x6A4E2Au, 1.0f, 0.0f};
-    if (id == "mycelium") return {BlockRenderKind::Opaque, 0x6E626Cu, 1.0f, 0.0f};
+    if (id == "grass_block" || id == "grass") return {BlockRenderKind::Opaque, 0x7A5E42u, 1.0f, 0.0f, 0x5E9E3Bu};
+    if (id == "podzol") return {BlockRenderKind::Opaque, 0x7E5B3Eu, 1.0f, 0.0f, 0x6A4E2Au};
+    if (id == "mycelium") return {BlockRenderKind::Opaque, 0x7E5B3Eu, 1.0f, 0.0f, 0x726470u};
     if (id == "moss_block" || id == "moss_carpet") return {BlockRenderKind::Opaque, 0x5B7630u, 1.0f, 0.0f};
     if (id == "dirt" || id == "coarse_dirt" || id == "rooted_dirt" || id == "farmland" || id == "grass_path" || id == "dirt_with_roots") {
         return {BlockRenderKind::Opaque, 0x866043u, 1.0f, 0.0f};
@@ -309,6 +310,122 @@ struct VoxelCell {
     std::uint32_t rgb = 0;
     float alpha = 1.0f;
     float light = 0.75f; // 0..1 effective brightness
+    std::uint32_t topRgb = 0; // Optional +Y top-face color (0 = same as rgb)
+};
+
+// Compact 8-byte representation used to cache real 3D world terrain around
+// visited portals across dimension transitions (so portals remain live 3D
+// windows even after Bedrock unloads the opposite dimension's chunks).
+struct PackedVoxelCell {
+    std::uint32_t sideAndKind = 0; // [31:24]=kind, [23:0]=rgb
+    std::uint32_t topAndLight = 0; // [31:28]=alpha4, [27:24]=light4, [23:0]=topRgb
+
+    static PackedVoxelCell pack(const VoxelCell& c) noexcept {
+        const auto k = static_cast<std::uint32_t>(c.kind) & 0xFFu;
+        const auto a4 = static_cast<std::uint32_t>(
+            std::clamp(c.alpha, 0.0f, 1.0f) * 15.0f + 0.5f) & 0xFu;
+        const auto l4 = static_cast<std::uint32_t>(
+            std::clamp(c.light, 0.0f, 1.0f) * 15.0f + 0.5f) & 0xFu;
+        return {
+            (k << 24) | (c.rgb & 0xFFFFFFu),
+            (a4 << 28) | (l4 << 24) | (c.topRgb & 0xFFFFFFu),
+        };
+    }
+
+    VoxelCell unpack() const noexcept {
+        VoxelCell c{};
+        c.kind = static_cast<BlockRenderKind>((sideAndKind >> 24) & 0xFFu);
+        c.rgb = sideAndKind & 0xFFFFFFu;
+        c.topRgb = topAndLight & 0xFFFFFFu;
+        c.light = static_cast<float>((topAndLight >> 24) & 0xFu) / 15.0f;
+        c.alpha = static_cast<float>((topAndLight >> 28) & 0xFu) / 15.0f;
+        return c;
+    }
+};
+
+struct CapturedPortalVolume {
+    int dimension = kDimensionOverworld;
+    PortalFrame frame{};
+    int originX = 0;
+    int originY = 0;
+    int originZ = 0;
+    int sizeX = 0;
+    int sizeY = 0;
+    int sizeZ = 0;
+    int nonAirBlocks = 0;
+    std::vector<PackedVoxelCell> cells;
+
+    bool valid() const noexcept {
+        return sizeX > 0 && sizeY > 0 && sizeZ > 0 && !cells.empty() && nonAirBlocks > 0;
+    }
+
+    bool containsWorld(int wx, int wy, int wz) const noexcept {
+        return wx >= originX && wx < originX + sizeX &&
+               wy >= originY && wy < originY + sizeY &&
+               wz >= originZ && wz < originZ + sizeZ;
+    }
+
+    VoxelCell sampleWorld(int wx, int wy, int wz, float defaultAirLight) const noexcept {
+        if (!containsWorld(wx, wy, wz)) {
+            VoxelCell empty{};
+            empty.kind = BlockRenderKind::Air;
+            empty.light = defaultAirLight;
+            return empty;
+        }
+        const std::size_t idx =
+            (static_cast<std::size_t>(wy - originY) * static_cast<std::size_t>(sizeZ) +
+             static_cast<std::size_t>(wz - originZ)) *
+                static_cast<std::size_t>(sizeX) +
+            static_cast<std::size_t>(wx - originX);
+        return cells[idx].unpack();
+    }
+
+    template <typename SampleFn>
+    static CapturedPortalVolume capture(int dimId,
+                                        const PortalFrame& portalFrame,
+                                        int radiusXZ,
+                                        int downY,
+                                        int upY,
+                                        SampleFn&& sampleFn) {
+        CapturedPortalVolume vol{};
+        vol.dimension = dimId;
+        vol.frame = portalFrame;
+        const Vec3f anchor = portalFrame.floorAnchor();
+        const int cx = static_cast<int>(std::floor(anchor.x));
+        const int cy = portalFrame.minY;
+        const int cz = static_cast<int>(std::floor(anchor.z));
+
+        const int rx = std::clamp(radiusXZ, 6, 18);
+        const int dyDown = std::clamp(downY, 3, 10);
+        const int dyUp = std::clamp(upY, 6, 16);
+
+        vol.originX = cx - rx;
+        vol.originY = cy - dyDown;
+        vol.originZ = cz - rx;
+        vol.sizeX = rx * 2 + 1;
+        vol.sizeY = dyDown + dyUp + 1;
+        vol.sizeZ = rx * 2 + 1;
+        vol.cells.resize(static_cast<std::size_t>(vol.sizeX) * vol.sizeY * vol.sizeZ);
+
+        std::size_t idx = 0;
+        for (int dy = 0; dy < vol.sizeY; ++dy) {
+            const int wy = vol.originY + dy;
+            for (int dz = 0; dz < vol.sizeZ; ++dz) {
+                const int wz = vol.originZ + dz;
+                for (int dx = 0; dx < vol.sizeX; ++dx) {
+                    const int wx = vol.originX + dx;
+                    const VoxelCell c = sampleFn(wx, wy, wz);
+                    if (c.kind == BlockRenderKind::Opaque ||
+                        c.kind == BlockRenderKind::Emissive ||
+                        c.kind == BlockRenderKind::Translucent) {
+                        ++vol.nonAirBlocks;
+                    }
+                    vol.cells[idx++] = PackedVoxelCell::pack(c);
+                }
+            }
+        }
+        return vol;
+    }
 };
 
 inline bool isOpaqueCell(const VoxelCell& c) noexcept {
@@ -594,7 +711,9 @@ inline MeshedSideResult meshDestinationSide(
                         ? (depthRatio * depthRatio * 0.78f)
                         : 0.0f;
 
-                    q.rgb = shadeAndFogColor(cell.rgb, shade, fogRgb, fogAmount);
+                    const std::uint32_t faceBaseRgb =
+                        (f.ny > 0 && cell.topRgb != 0) ? cell.topRgb : cell.rgb;
+                    q.rgb = shadeAndFogColor(faceBaseRgb, shade, fogRgb, fogAmount);
                     q.alpha = cell.alpha;
                     q.depthBehindPortal = static_cast<float>(id) + 0.5f;
                     q.translucent = (cell.kind == BlockRenderKind::Translucent);
@@ -609,10 +728,22 @@ inline MeshedSideResult meshDestinationSide(
     return result;
 }
 
-// Generates a layered 3D perspective-parallax atmospheric vista behind a
-// portal (Nether crimson cavern + lava horizon glow, or Overworld sky gradient
-// + horizon mist). Rendered behind real blocks (and acts as a clean 3D preview
-// when destination chunks haven't been loaded into memory yet).
+inline std::uint32_t lerpRgb(std::uint32_t a, std::uint32_t b, float t) noexcept {
+    const float u = std::clamp(t, 0.0f, 1.0f);
+    const float inv = 1.0f - u;
+    const float ar = static_cast<float>((a >> 16) & 0xFFu) / 255.0f;
+    const float ag = static_cast<float>((a >> 8) & 0xFFu) / 255.0f;
+    const float ab = static_cast<float>(a & 0xFFu) / 255.0f;
+    const float br = static_cast<float>((b >> 16) & 0xFFu) / 255.0f;
+    const float bg = static_cast<float>((b >> 8) & 0xFFu) / 255.0f;
+    const float bb = static_cast<float>(b & 0xFFu) / 255.0f;
+    return packRgb(ar * inv + br * u, ag * inv + bg * u, ab * inv + bb * u);
+}
+
+// Generates a smooth 16-band 3D perspective-parallax atmospheric vista behind a
+// portal (Nether crimson cavern + molten lava horizon glow, or Overworld smooth
+// sky gradient + sunlit horizon mist). Rendered behind real 3D blocks and also
+// serves as an atmospheric vista when distant terrain hasn't been visited yet.
 inline std::vector<PortalQuad> buildDimensionBackdropQuads(
     const PortalFrame& srcFrame,
     int destDimension,
@@ -627,52 +758,76 @@ inline std::vector<PortalQuad> buildDimensionBackdropQuads(
     // Wide enough to fill the entire portal frustum at any viewing angle.
     const float spanU = std::max(28.0f, backdropDepth * 2.4f);
 
-    struct Band {
-        float y0;
-        float y1;
+    struct Stop {
+        float y;
         std::uint32_t rgb;
     };
 
-    std::array<Band, 5> bands{};
+    std::array<Stop, 6> stops{};
     if (destDimension == kDimensionNether) {
-        bands = {{
-            {-32.0f, -6.0f, 0x8A220Bu}, // Deep lava-sea underglow
-            {-6.0f,  -1.2f, 0xB83910u}, // Bright glowing lava horizon
-            {-1.2f,   2.8f, 0x4A1212u}, // Warm crimson mid-mist
-            { 2.8f,   8.0f, 0x32090Au}, // Dark nether fog
-            { 8.0f,  32.0f, 0x1F0507u}, // Nether cavern ceiling gloom
+        stops = {{
+            {-32.0f, 0x7A1E09u}, // Deep molten underglow
+            {-6.0f,  0xB83910u}, // Bright lava-sea horizon
+            {-1.5f,  0x6E1B12u}, // Warm ember haze
+            { 2.5f,  0x3E0E10u}, // Mid crimson fog
+            { 9.0f,  0x280709u}, // Upper cavern mist
+            {32.0f,  0x190406u}, // Nether ceiling gloom
         }};
     } else if (destDimension == kDimensionEnd) {
-        bands = {{
-            {-32.0f, -4.0f, 0x0A0512u},
-            {-4.0f,   0.0f, 0x170C26u},
-            { 0.0f,   4.0f, 0x221238u},
-            { 4.0f,  10.0f, 0x140A22u},
-            {10.0f,  32.0f, 0x090410u},
+        stops = {{
+            {-32.0f, 0x07040Eu},
+            {-5.0f,  0x130A20u},
+            { 0.0f,  0x1F1034u},
+            { 4.0f,  0x190D2Au},
+            {11.0f,  0x0E0718u},
+            {32.0f,  0x06030Cu},
         }};
     } else {
-        // Overworld daylight sky + distant horizon + meadow mist.
-        bands = {{
-            {-32.0f, -2.5f, 0x4A6E48u}, // Distant ground foliage haze
-            {-2.5f,   0.2f, 0x7BA48Au}, // Ground-to-sky horizon blend
-            { 0.2f,   3.2f, 0xB8D8FAu}, // Bright sunlit horizon
-            { 3.2f,   9.5f, 0x7EB2F5u}, // Mid sky blue
-            { 9.5f,  32.0f, 0x528CE8u}, // Zenith sky blue
+        // Overworld smooth daylight sky + warm horizon haze + distant meadow.
+        stops = {{
+            {-32.0f, 0x4E7843u}, // Distant meadow foliage
+            {-2.2f,  0x6D9468u}, // Meadow horizon mist
+            { 0.2f,  0xB8D8F8u}, // Sunlit horizon glow
+            { 3.0f,  0x9BC7F7u}, // Lower sky blue
+            { 9.0f,  0x78AEF2u}, // Mid sky blue
+            {32.0f,  0x548EE6u}, // Zenith sky blue
         }};
     }
 
-    quads.reserve(bands.size());
-    for (const auto& b : bands) {
+    // Subdivide into 16 smooth perspective bands (dense near the horizon!).
+    static constexpr std::array<float, 17> kEdges{{
+        -32.0f, -12.0f, -6.0f, -3.5f, -2.0f, -1.0f, -0.2f, 0.4f, 1.1f,
+         1.9f,   2.8f,  4.0f,  5.6f,  7.8f, 11.0f, 18.0f, 32.0f,
+    }};
+
+    auto sampleStops = [&](float yMid) noexcept -> std::uint32_t {
+        if (yMid <= stops.front().y) return stops.front().rgb;
+        if (yMid >= stops.back().y) return stops.back().rgb;
+        for (std::size_t i = 0; i + 1 < stops.size(); ++i) {
+            if (yMid >= stops[i].y && yMid <= stops[i + 1].y) {
+                const float span = stops[i + 1].y - stops[i].y;
+                const float t = span > 1e-4f ? (yMid - stops[i].y) / span : 0.0f;
+                return lerpRgb(stops[i].rgb, stops[i + 1].rgb, t);
+            }
+        }
+        return stops.back().rgb;
+    };
+
+    quads.reserve(16);
+    for (std::size_t i = 0; i + 1 < kEdges.size(); ++i) {
+        const float y0 = kEdges[i];
+        const float y1 = kEdges[i + 1];
+        const float yMid = 0.5f * (y0 + y1);
         PortalQuad q{};
         q.verts = {{
-            base - u * spanU + v * b.y0,
-            base + u * spanU + v * b.y0,
-            base + u * spanU + v * b.y1,
-            base - u * spanU + v * b.y1,
+            base - u * spanU + v * y0,
+            base + u * spanU + v * y0,
+            base + u * spanU + v * y1,
+            base - u * spanU + v * y1,
         }};
-        q.center = base + v * (0.5f * (b.y0 + b.y1));
+        q.center = base + v * yMid;
         q.normal = n; // Faces straight toward the camera!
-        q.rgb = b.rgb;
+        q.rgb = sampleStops(yMid);
         q.alpha = 1.0f;
         q.depthBehindPortal = backdropDepth + 4.0f;
         q.translucent = false;

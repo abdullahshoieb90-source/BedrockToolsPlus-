@@ -313,6 +313,43 @@ struct PortalForcerRecord {
     }
 };
 
+// Decodes Bedrock's three packed signed 8-bit PortalRecord fields (Xa, Za, Span)
+// right after BlockPos mTpPos, tolerating either (xInc, zInc, span) or
+// (span, xInc, zInc) field order without ever discarding a valid record.
+inline void decodePortalRecordBytes(std::int8_t b0,
+                                    std::int8_t b1,
+                                    std::int8_t b2,
+                                    PortalForcerRecord& rec) noexcept {
+    auto isAxisPair = [](int a, int b) noexcept {
+        return (a >= -1 && a <= 1 && b >= -1 && b <= 1) && (std::abs(a) + std::abs(b) == 1);
+    };
+    const int i0 = static_cast<int>(b0);
+    const int i1 = static_cast<int>(b1);
+    const int i2 = static_cast<int>(b2);
+
+    if (i2 >= 2 && i2 <= 21 && isAxisPair(i0, i1)) {
+        rec.xInc = i0;
+        rec.zInc = i1;
+        rec.span = i2;
+    } else if (i0 >= 2 && i0 <= 21 && isAxisPair(i1, i2)) {
+        rec.span = i0;
+        rec.xInc = i1;
+        rec.zInc = i2;
+    } else if (i2 >= 1 && i2 <= 21 && isAxisPair(i0, i1)) {
+        rec.xInc = i0;
+        rec.zInc = i1;
+        rec.span = i2;
+    } else if (i0 >= 1 && i0 <= 21 && isAxisPair(i1, i2)) {
+        rec.span = i0;
+        rec.xInc = i1;
+        rec.zInc = i2;
+    } else {
+        rec.span = 2;
+        rec.xInc = 1;
+        rec.zInc = 0;
+    }
+}
+
 struct DestinationLink {
     int destDimension = kDimensionNether;
     PortalFrame destFrame{};

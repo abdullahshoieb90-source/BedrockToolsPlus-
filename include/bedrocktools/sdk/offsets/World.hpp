@@ -122,9 +122,11 @@ inline constexpr std::size_t RecordNext = 0x00;
 inline constexpr std::size_t RecordTpX = 0x10;
 inline constexpr std::size_t RecordTpY = 0x14;
 inline constexpr std::size_t RecordTpZ = 0x18;
-inline constexpr std::size_t RecordSpan = 0x1C;
-inline constexpr std::size_t RecordXInc = 0x20;
-inline constexpr std::size_t RecordZInc = 0x24;
+// Bedrock serializes Span, Xa, Za via CompoundTag::getByte (signed 8-bit fields
+// packed sequentially right after BlockPos mTpPos).
+inline constexpr std::size_t RecordByte0 = 0x1C;
+inline constexpr std::size_t RecordByte1 = 0x1D;
+inline constexpr std::size_t RecordByte2 = 0x1E;
 }
 
 namespace GameMode {
