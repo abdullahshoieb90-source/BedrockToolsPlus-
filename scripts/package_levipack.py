@@ -52,6 +52,7 @@ def write_package(
     *,
     name: str | None = None,
     description: str | None = None,
+    version: str | None = None,
     entry: str = "libBedrockToolsPlus.so",
 ) -> None:
     if not library.is_file():
@@ -70,6 +71,10 @@ def write_package(
         values["Name"] = name
     if description is not None:
         values["Description"] = description
+    if version is not None:
+        if not version.strip():
+            raise ValueError("Version override must not be empty")
+        values["Version"] = version.strip()
 
     manifest = build_manifest(values, entry=entry, include_font=font is not None)
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -111,6 +116,7 @@ def main() -> int:
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--name", required=False, default=None, type=str)
     parser.add_argument("--description", required=False, default=None, type=str)
+    parser.add_argument("--version", required=False, default=None, type=str)
     parser.add_argument("--entry", required=False, default="libBedrockToolsPlus.so", type=str)
     args = parser.parse_args()
     try:
@@ -122,6 +128,7 @@ def main() -> int:
             args.output.resolve(),
             name=args.name,
             description=args.description,
+            version=args.version,
             entry=args.entry,
         )
     except Exception as error:

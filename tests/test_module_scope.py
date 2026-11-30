@@ -52,6 +52,46 @@ class ModuleScopeTest(unittest.TestCase):
         version = (ROOT / "include/bedrocktools/Version.hpp").read_text()
         self.assertIn('Version = "1.5.9"', version)
 
+    def test_betterf3_standalone_package_version(self):
+        import subprocess
+        import tempfile
+        import zipfile
+
+        xmake = (ROOT / "xmake.lua").read_text()
+        match = re.search(r'target\("BetterF3"\).*?os\.vrunv\(python\.program, args\)', xmake, re.S)
+        self.assertIsNotNone(match)
+        self.assertIn('table.insert(args, "--version")', match.group(0))
+        self.assertIn('table.insert(args, "1.0.1")', match.group(0))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            fake_lib = tmp_path / "libBetterF3.so"
+            fake_lib.write_bytes(b"ELF")
+            out_pack = tmp_path / "BetterF3.levipack"
+            subprocess.run(
+                [
+                    "python3",
+                    str(ROOT / "scripts/package_levipack.py"),
+                    "--library", str(fake_lib),
+                    "--icon", str(ROOT / "assets/bedrocktoolsplus.png"),
+                    "--font", str(ROOT / "resources/minecraft.ttf"),
+                    "--version-header", str(ROOT / "include/bedrocktools/Version.hpp"),
+                    "--name", "Better F3",
+                    "--version", "1.0.1",
+                    "--description", "Modular, color-coded BetterF3 debug HUD overlay for Minecraft Bedrock.",
+                    "--entry", "libBetterF3.so",
+                    "--output", str(out_pack),
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            with zipfile.ZipFile(out_pack, "r") as zf:
+                pkg_manifest = json.loads(zf.read("manifest.json"))
+            self.assertEqual(pkg_manifest["name"], "Better F3")
+            self.assertEqual(pkg_manifest["version"], "1.0.1")
+            self.assertEqual(pkg_manifest["entry"], "libBetterF3.so")
+
 
 if __name__ == "__main__":
     unittest.main()
