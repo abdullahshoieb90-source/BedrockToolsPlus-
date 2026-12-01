@@ -56,6 +56,7 @@ public:
     void toggleOverlay();
     void setOverlayOpen(bool open);
     bool isOverlayOpen() const noexcept;
+    bool shouldCollectWorldTelemetry() const noexcept;
 
     // Native Bedrock coordinates suppression (hides forced server coordinates).
     void setNativeCoordsMode(int mode);

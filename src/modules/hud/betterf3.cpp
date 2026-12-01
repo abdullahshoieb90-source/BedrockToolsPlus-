@@ -250,6 +250,9 @@ std::string s_gpuRenderer;
 std::string s_glVersion;
 int s_viewportW = 0;
 int s_viewportH = 0;
+#ifdef __ANDROID__
+Clock::time_point s_lastGlInfoSample{};
+#endif
 
 // Cached expensive tick-thread queries.
 Clock::time_point s_lastClientTick{};
@@ -257,12 +260,7 @@ const void* s_prevFeetPlayer = nullptr;
 bool s_hasPrevFeetY = false;
 float s_prevFeetY = 0.0f;
 Clock::time_point s_lastEntityScan{};
-Clock::time_point s_lastHighestScan{};
-int s_cachedHighestBx = 0x7FFFFFFF;
-int s_cachedHighestBz = 0x7FFFFFFF;
-int s_cachedHighestDim = -999;
-bool s_cachedHasHighest = false;
-int s_cachedHighestY = 0;
+b3::HighestBlockScanner s_highestBlockScanner{};
 bool s_cachedHasEntities = false;
 int s_cachedEntityTotal = 0;
 int s_cachedEntityPlayers = 0;
@@ -938,9 +936,15 @@ void resolveGameFunctions() {
 }
 
 void handleLocalPlayerTick(const bedrocktools::events::LocalPlayerTickEvent& ev) {
-    if (!g_betterF3Mod || !g_betterF3Mod->enabled) return;
+    if (!g_betterF3Mod || !g_betterF3Mod->enabled) {
+        s_highestBlockScanner.reset();
+        return;
+    }
     auto* player = ev.player;
-    if (!isValidPtr(player)) return;
+    if (!isValidPtr(player)) {
+        s_highestBlockScanner.reset();
+        return;
+    }
 
     // Lightweight feet-coordinate capture runs even when F3 is closed so
     // native Bedrock coordinate suppression matches live (X, Y, Z) in any language.
@@ -966,7 +970,11 @@ void handleLocalPlayerTick(const bedrocktools::events::LocalPlayerTickEvent& ev)
         s_hasLiveBlockPos.store(true, std::memory_order_release);
     }
 
-    if (!g_betterF3Mod->isOverlayOpen()) return;
+    if (!g_betterF3Mod->shouldCollectWorldTelemetry()) {
+        s_highestBlockScanner.reset();
+        return;
+    }
+    if (!g_betterF3Mod->showLocation) s_highestBlockScanner.reset();
 
     resolveGameFunctions();
 
@@ -1132,31 +1140,15 @@ void handleLocalPlayerTick(const bedrocktools::events::LocalPlayerTickEvent& ev)
         }
 
         if (s_isSolidBlock) {
-            const bool posChanged = (bx != s_cachedHighestBx) || (bz != s_cachedHighestBz) ||
-                                    (snap.dimensionId != s_cachedHighestDim);
-            const float highestAge = (s_lastHighestScan.time_since_epoch().count() != 0)
-                ? std::chrono::duration<float>(now - s_lastHighestScan).count()
-                : 99.0f;
-            if (posChanged || highestAge >= 2.0f) {
-                s_cachedHighestBx = bx;
-                s_cachedHighestBz = bz;
-                s_cachedHighestDim = snap.dimensionId;
-                s_lastHighestScan = now;
-                s_cachedHasHighest = false;
-                const int maxScanY = (snap.dimensionId == 1) ? 127 : 319;
-                const int minScanY = (snap.dimensionId == 0) ? -64 : 0;
-                for (int y = maxScanY; y >= minScanY; --y) {
-                    const BlockPosI probe{bx, y, bz};
-                    if (s_isSolidBlock(blockSource, probe)) {
-                        s_cachedHasHighest = true;
-                        s_cachedHighestY = y;
-                        break;
-                    }
-                }
-            }
-            snap.hasHighestBlock = s_cachedHasHighest;
-            snap.highestBlockY = s_cachedHighestY;
+            const b3::HighestBlockScanner::Column column{player, blockSource, snap.dimensionId, bx, bz};
+            const auto highest = s_highestBlockScanner.update(column, now, [blockSource](int x, int y, int z) {
+                return s_isSolidBlock(blockSource, BlockPosI{x, y, z});
+            });
+            snap.hasHighestBlock = highest.hasHighest;
+            snap.highestBlockY = highest.y;
         }
+    } else {
+        s_highestBlockScanner.reset();
     }
 
     // Level: World Time + Targeted Block / Entity.
@@ -1336,6 +1328,10 @@ void handleLocalPlayerTick(const bedrocktools::events::LocalPlayerTickEvent& ev)
 void captureGlInfoOnce() {
 #ifdef __ANDROID__
     std::lock_guard lock(s_glInfoMutex);
+    const auto now = Clock::now();
+    if (s_lastGlInfoSample.time_since_epoch().count() != 0 &&
+        now >= s_lastGlInfoSample && now - s_lastGlInfoSample < std::chrono::milliseconds(500)) return;
+    s_lastGlInfoSample = now;
     GLint vp[4] = {0, 0, 0, 0};
     glGetIntegerv(GL_VIEWPORT, vp);
     if (vp[2] > 0 && vp[3] > 0) {
@@ -1573,6 +1569,11 @@ bool BetterF3Module::isOverlayOpen() const noexcept {
     return mOverlayOpen.load(std::memory_order_relaxed);
 }
 
+bool BetterF3Module::shouldCollectWorldTelemetry() const noexcept {
+    return enabled && isOverlayOpen() &&
+           !(hideInContainer && mContainerOpen.load(std::memory_order_relaxed));
+}
+
 void BetterF3Module::setNativeCoordsMode(int mode) {
     nativeCoordsMode = b3::safeNativeCoordsMode(mode);
     mNativeCoordsMode.store(nativeCoordsMode, std::memory_order_relaxed);
@@ -1686,8 +1687,6 @@ void BetterF3Module::clearOverlay() {
 }
 
 void BetterF3Module::onFrame() {
-    captureGlInfoOnce();
-
     const auto now = Clock::now();
     float dt = 0.0166f;
     if (mLastFrameTime.time_since_epoch().count() != 0) {
@@ -1707,6 +1706,7 @@ void BetterF3Module::onFrame() {
     }
 
     if (moduleId.empty()) return;
+    captureGlInfoOnce();
 
     // Resolve overlay surface dimensions (preloader surface -> GL viewport -> 1920x1080 fallback).
     float surfW = 0.0f;

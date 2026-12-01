@@ -49,7 +49,8 @@ void* g_fakeBsVtable[32]{};
 const void* fakeGetBiome(void*, const BlockPosI&) { return g_fakeBiomeBuf; }
 const void* fakeGetBlock(void*, const BlockPosI&) { return g_fakeBlockBuf; }
 float fakeGetBrightness(void*, const BlockPosI&) { return 1.0f; } // light level 15
-bool fakeIsSolidBlock(void*, const BlockPosI& p) { return p.y <= 72; }
+int g_fakeSolidQueries = 0;
+bool fakeIsSolidBlock(void*, const BlockPosI& p) { ++g_fakeSolidQueries; return p.y <= 72; }
 std::int32_t fakeGetTime(void*) { return 24000 * 3 + 6000; } // Day 3, 12:00 noon
 bedrocktools::sdk::HitResult* fakeGetHitResult(void*) {
     return reinterpret_cast<bedrocktools::sdk::HitResult*>(g_fakeHitResultBuf);
@@ -192,6 +193,88 @@ void testFpsTrackerAndSlideAnimator() {
     const float snapOff = anim.update(false, 0.016f, false, 1.0f);
     assert(near(snapOff, 0.0f));
     assert(!anim.visible());
+}
+
+void testFpsTrackerMatchesSortedReference() {
+    b3::FpsTracker tracker;
+    std::array<float, b3::FpsTracker::kCapacity> samples{};
+    std::size_t cursor = 0, count = 0;
+    std::uint32_t seed = 1234567;
+    for (int frame = 0; frame < 1000; ++frame) {
+        seed = seed * 1664525u + 1013904223u;
+        // Fast samples exercise the >100-sample percentile case, plus repeats.
+        const float dt = 0.002f + static_cast<float>((seed >> 16) % 11) * 0.0002f;
+        tracker.recordFrame(dt);
+        samples[cursor] = dt;
+        cursor = (cursor + 1) % samples.size();
+        count = std::min(count + 1, samples.size());
+        float sum = 0.0f;
+        std::vector<float> sorted;
+        for (std::size_t i = 0; i < count; ++i) {
+            const float sample = samples[(cursor + samples.size() - 1 - i) % samples.size()];
+            sorted.push_back(sample);
+            sum += sample;
+            if (sum >= 1.0f && sorted.size() >= 12) break;
+        }
+        std::sort(sorted.begin(), sorted.end());
+        const auto index = std::min(sorted.size() - 1, sorted.size() * 99 / 100);
+        assert(tracker.onePercentLowFps() == static_cast<int>(std::lround(1.0f / sorted[index])));
+        assert(tracker.currentFps() == static_cast<int>(std::lround(static_cast<float>(sorted.size()) / sum)));
+    }
+}
+
+void testHighestBlockScanner() {
+    using Scanner = b3::HighestBlockScanner;
+    Scanner scanner;
+    const auto t0 = Scanner::Clock::time_point{} + std::chrono::seconds(10);
+    Scanner::Column column{reinterpret_cast<void*>(0x1000), reinterpret_cast<void*>(0x2000), 0, 10, -20};
+    int calls = 0;
+    int solidY = 72;
+    auto solid = [&](int x, int y, int z) {
+        assert(x == column.x && z == column.z);
+        ++calls;
+        return y <= solidY;
+    };
+    for (int i = 0; i < 4; ++i) {
+        calls = 0;
+        auto result = scanner.update(column, t0 + std::chrono::milliseconds(50 * i), solid);
+        assert(calls <= Scanner::kQueriesPerTick);
+        assert(result.hasHighest == (i == 3));
+        if (result.hasHighest) assert(result.y == 72);
+    }
+    calls = 0;
+    assert(scanner.update(column, t0 + std::chrono::seconds(1), solid).y == 72);
+    assert(calls == 0); // Cache until the refresh interval expires.
+
+    // Moving to another column must not show the prior column's value.
+    ++column.x;
+    calls = 0;
+    auto moved = scanner.update(column, t0 + std::chrono::seconds(1), solid);
+    assert(!moved.hasHighest && calls == Scanner::kQueriesPerTick);
+    column.source = reinterpret_cast<void*>(0x3000);
+    calls = 0;
+    assert(!scanner.update(column, t0 + std::chrono::seconds(1), solid).hasHighest);
+    assert(calls == Scanner::kQueriesPerTick); // new world/source restarts at top
+
+    scanner.reset();
+    column.dimension = 1;
+    solidY = 72;
+    calls = 0;
+    const auto nether = scanner.update(column, t0, solid);
+    assert(nether.hasHighest && nether.y == 72 && calls == 56);
+
+    scanner.reset();
+    column.dimension = 0;
+    solidY = -1000; // entire column empty: stop at -64 and cache the absence
+    for (int i = 0; i < 6; ++i) {
+        calls = 0;
+        assert(!scanner.update(column, t0, solid).hasHighest);
+        assert(calls == Scanner::kQueriesPerTick);
+    }
+    calls = 0;
+    assert(!scanner.update(column, t0 + std::chrono::seconds(1), solid).hasHighest && calls == 0);
+    solidY = 319;
+    assert(scanner.update(column, t0 + std::chrono::seconds(2), solid).y == 319);
 }
 
 void testWorldMathAndFormatting() {
@@ -475,7 +558,9 @@ void testProductionModuleEndToEnd() {
     bedrocktools::events::LocalPlayerTickEvent tickEv{
         reinterpret_cast<bedrocktools::sdk::Player*>(g_fakePlayerBuf)
     };
+    g_fakeSolidQueries = 0;
     bedrocktools::events::bus().publish(tickEv);
+    assert(g_fakeSolidQueries <= b3::HighestBlockScanner::kQueriesPerTick);
 
     const auto snap = mod.currentSnapshot();
     assert(snap.hasPlayer);
@@ -495,7 +580,15 @@ void testProductionModuleEndToEnd() {
     assert(near(sneakSnap.velY, 0.0f));
     assert(snap.biomeId == "savanna");
     assert(snap.hasLight && snap.lightLevel == 15);
-    assert(snap.hasHighestBlock && snap.highestBlockY == 72);
+    // Scanning is budgeted per tick; the initial snapshot has not reached y=72 yet.
+    assert(!snap.hasHighestBlock);
+    for (int i = 0; i < 3; ++i) {
+        const int before = g_fakeSolidQueries;
+        bedrocktools::events::bus().publish(tickEv);
+        assert(g_fakeSolidQueries - before <= b3::HighestBlockScanner::kQueriesPerTick);
+    }
+    const auto scanSnap = mod.currentSnapshot();
+    assert(scanSnap.hasHighestBlock && scanSnap.highestBlockY == 72);
     assert(snap.hasWorldTime && snap.worldTicks == 78000);
     assert(snap.hasWeather && near(snap.rainLevel, 0.75f));
     assert(snap.hasTargetedBlock && snap.targetBlockId == "minecraft:lantern" && snap.targetBlockLight == 15);
@@ -555,6 +648,9 @@ void testProductionModuleEndToEnd() {
         nullptr
     };
     bedrocktools::events::bus().publish(openContainer);
+    const int beforeHidden = g_fakeSolidQueries;
+    bedrocktools::events::bus().publish(tickEv);
+    assert(g_fakeSolidQueries == beforeHidden);
     mod.onFrame();
     assert(pl::modmenu::g_fakeSubmittedCommands.empty());
 
@@ -991,6 +1087,8 @@ void testNativeCoordsDetoursEndToEnd() {
 int main() {
     testTextMeasurementAndColors();
     testFpsTrackerAndSlideAnimator();
+    testFpsTrackerMatchesSortedReference();
+    testHighestBlockScanner();
     testWorldMathAndFormatting();
     testLineBuilderAndLayoutEngine();
     testLibcxxStringSafeReader();

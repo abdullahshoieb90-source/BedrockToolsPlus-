@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -141,11 +142,17 @@ public:
         // Compute average frame time over the recent window (up to ~1s or kCapacity).
         float sum = 0.0f;
         std::size_t used = 0;
-        std::array<float, kCapacity> sorted{};
+        float slowest = 0.0f;
+        float secondSlowest = 0.0f;
         for (std::size_t i = 0; i < mCount; ++i) {
             const std::size_t idx = (mCursor + kCapacity - 1 - i) % kCapacity;
             const float s = mSamples[idx];
-            sorted[used] = s;
+            if (s >= slowest) {
+                secondSlowest = slowest;
+                slowest = s;
+            } else if (s > secondSlowest) {
+                secondSlowest = s;
+            }
             sum += s;
             ++used;
             if (sum >= 1.0f && used >= 12) break;
@@ -156,10 +163,11 @@ public:
         mFrameMs = avgDt * 1000.0f;
         mCurrentFps = static_cast<int>(std::lround(1.0f / avgDt));
 
-        // 1% low FPS = reciprocal of the 99th-percentile slowest frame time.
-        std::sort(sorted.begin(), sorted.begin() + static_cast<std::ptrdiff_t>(used));
-        const std::size_t p99Index = std::min(used - 1, (used * 99) / 100);
-        const float slowDt = sorted[p99Index];
+        // For up to 128 samples, floor(n * 0.99) is the last index for
+        // n <= 100, otherwise the second-last. Keep the two largest values
+        // instead of sorting the whole window every rendered frame.
+        static_assert(kCapacity < 200);
+        const float slowDt = used <= 100 ? slowest : secondSlowest;
         mOnePercentLowFps = slowDt > 0.0001f
             ? static_cast<int>(std::lround(1.0f / slowDt))
             : mCurrentFps;
@@ -176,6 +184,75 @@ private:
     int mCurrentFps = 0;
     int mOnePercentLowFps = 0;
     float mFrameMs = 0.0f;
+};
+
+// Incremental highest-solid-block scan. Only the current tick's callback may
+// access the world; no game pointer is dereferenced or retained for use later.
+// Changing column/source/player/dimension drops the old answer immediately.
+class HighestBlockScanner {
+public:
+    using Clock = std::chrono::steady_clock;
+    static constexpr int kQueriesPerTick = 64;
+
+    struct Column {
+        const void* player;
+        const void* source;
+        int dimension;
+        int x;
+        int z;
+        bool operator==(const Column&) const = default;
+    };
+    struct Result {
+        bool hasHighest = false;
+        int y = 0;
+    };
+
+    void reset() noexcept { *this = HighestBlockScanner{}; }
+
+    template <class IsSolid>
+    Result update(const Column& column, Clock::time_point now, IsSolid&& isSolid) {
+        if (!mHasColumn || !(column == mColumn)) {
+            mColumn = column;
+            mHasColumn = true;
+            mCompleted = false;
+            mHasHighest = false;
+            mScanning = false;
+        }
+        if (!mScanning && (!mCompleted || now < mFinishedAt ||
+                           now - mFinishedAt >= std::chrono::seconds(2))) {
+            mNextY = column.dimension == 1 ? 127 : 319;
+            mMinY = column.dimension == 0 ? -64 : 0;
+            mScanning = true;
+        }
+        int remaining = kQueriesPerTick;
+        while (mScanning && remaining-- > 0) {
+            const int y = mNextY--;
+            if (isSolid(column.x, y, column.z)) {
+                mHasHighest = true;
+                mHighestY = y;
+                mScanning = false;
+            } else if (mNextY < mMinY) {
+                mHasHighest = false;
+                mScanning = false;
+            }
+            if (!mScanning) {
+                mCompleted = true;
+                mFinishedAt = now;
+            }
+        }
+        return {mHasHighest, mHighestY};
+    }
+
+private:
+    Column mColumn{};
+    bool mHasColumn = false;
+    bool mScanning = false;
+    bool mCompleted = false;
+    bool mHasHighest = false;
+    int mHighestY = 0;
+    int mNextY = 0;
+    int mMinY = 0;
+    Clock::time_point mFinishedAt{};
 };
 
 inline std::uint32_t fpsColor(int fps) noexcept {
