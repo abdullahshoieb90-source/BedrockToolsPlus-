@@ -25,6 +25,9 @@
 #include "misc/commentkey.hpp"
 #include "misc/commandhotkey.hpp"
 #include "misc/autobow.hpp"
+#ifdef BEDROCKTOOLS_CHEST_DIAGNOSTICS
+#include "misc/chest_diagnostics.hpp"
+#endif
 #include "hud/crosshair.hpp"
 #include <bedrocktools/modules/visual/wings.hpp>
 #include "hud/inventoryhud.hpp"
@@ -101,6 +104,9 @@ void registerAllModules() {
     registry.emplace<JumpCircleModule>();
     registry.emplace<DamageCircleModule>();
     registry.emplace<HitRangeModule>();
+#ifdef BEDROCKTOOLS_CHEST_DIAGNOSTICS
+    registry.emplace<ChestDiagnosticsModule>();
+#endif
 #endif
 #if !defined(BEDROCKTOOLS_ITEMHIGHLIGHTER_ONLY) && !defined(BEDROCKTOOLS_BETTERF3_ONLY) && !defined(BEDROCKTOOLS_IMMERSIVEPORTALS_ONLY) && !defined(BEDROCKTOOLS_AUTOARMOR_ONLY)
     registry.emplace<ProjectileTrajectoryModule>();

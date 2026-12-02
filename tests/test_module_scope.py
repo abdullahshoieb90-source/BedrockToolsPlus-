@@ -13,6 +13,11 @@ ROOT = Path(__file__).resolve().parents[1]
 class ModuleScopeTest(unittest.TestCase):
     def test_plus_registry_is_preserved(self):
         registry = (ROOT / "src/modules/ModuleRegistry.cpp").read_text()
+        # The diagnostic module is explicitly opt-in; exclude that guarded
+        # block when checking the default Plus registry.
+        guarded = re.compile(r"#ifdef BEDROCKTOOLS_CHEST_DIAGNOSTICS\s+registry\.emplace<ChestDiagnosticsModule>\(\);\s+#endif")
+        registry, count = guarded.subn("", registry)
+        self.assertEqual(count, 1)
         registered = re.findall(r"registry\.emplace<(\w+)>\(\)", registry)
         self.assertEqual(registered, [
             "HitSoundModule", "EffectDisplayModule", "HitboxModule",
@@ -33,6 +38,7 @@ class ModuleScopeTest(unittest.TestCase):
         self.assertEqual(actual, {
             "ModuleRegistry.cpp", "misc/hitsound.cpp", "misc/commentkey.cpp",
             "misc/commandhotkey.cpp", "misc/autobow.cpp", "misc/autoarmor.cpp",
+            "misc/autofishing.cpp", "misc/chest_diagnostics.cpp",
             "hud/effectdisplay.cpp",
             "hud/crosshair.cpp", "hud/huditems.cpp",
             "hud/inventoryhud.cpp", "hud/armorhud.cpp", "hud/paperdoll.cpp",
@@ -41,6 +47,8 @@ class ModuleScopeTest(unittest.TestCase):
             "visual/damagecircle.cpp", "visual/hitrange.cpp", "visual/trajectory.cpp",
             "visual/itemhighlighter.cpp", "visual/immersiveportals.cpp",
         })
+        registry = (ROOT / "src/modules/ModuleRegistry.cpp").read_text()
+        self.assertNotIn("registry.emplace<AutoFishingModule>", registry)
         self.assertFalse((ROOT / "src/launcher/OverlayBridge.cpp").exists())
         runtime = (ROOT / "src/core/Runtime.cpp").read_text()
         self.assertNotIn("OverlayBridge", runtime)
@@ -62,7 +70,7 @@ class ModuleScopeTest(unittest.TestCase):
         match = re.search(r'target\("BetterF3"\).*?os\.vrunv\(python\.program, args\)', xmake, re.S)
         self.assertIsNotNone(match)
         self.assertIn('table.insert(args, "--version")', match.group(0))
-        self.assertIn('table.insert(args, "1.0.1")', match.group(0))
+        self.assertIn('table.insert(args, "1.0.2")', match.group(0))
 
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
@@ -78,7 +86,7 @@ class ModuleScopeTest(unittest.TestCase):
                     "--font", str(ROOT / "resources/minecraft.ttf"),
                     "--version-header", str(ROOT / "include/bedrocktools/Version.hpp"),
                     "--name", "Better F3",
-                    "--version", "1.0.1",
+                    "--version", "1.0.2",
                     "--description", "Modular, color-coded BetterF3 debug HUD overlay for Minecraft Bedrock.",
                     "--entry", "libBetterF3.so",
                     "--output", str(out_pack),
@@ -90,7 +98,7 @@ class ModuleScopeTest(unittest.TestCase):
             with zipfile.ZipFile(out_pack, "r") as zf:
                 pkg_manifest = json.loads(zf.read("manifest.json"))
             self.assertEqual(pkg_manifest["name"], "Better F3")
-            self.assertEqual(pkg_manifest["version"], "1.0.1")
+            self.assertEqual(pkg_manifest["version"], "1.0.2")
             self.assertEqual(pkg_manifest["entry"], "libBetterF3.so")
 
     def test_autoarmor_standalone_package_version(self):

@@ -18,6 +18,12 @@ add_requires("glm")
 add_requires("entt")
 add_requires("fmt")
 
+option("chest_diagnostics")
+    set_default(false)
+    set_showmenu(true)
+    set_description("Enable the experimental read-only chest UI diagnostics overlay")
+option_end()
+
 target("BedrockToolsPlus")
     set_kind("shared")
     set_languages("c++20")
@@ -27,6 +33,9 @@ target("BedrockToolsPlus")
     add_includedirs("src", "third_party")
     add_packages("preloader", "nlohmann_json", "glm", "entt", "fmt")
     add_defines("ENTT_PACKED_PAGE=128", "ENTT_SPARSE_PAGE=2048", {public = true})
+    if has_config("chest_diagnostics") then
+        add_defines("BEDROCKTOOLS_CHEST_DIAGNOSTICS=1")
+    end
 
     if is_plat("android") then
         add_cxflags("-fPIC", "-Oz", "-ffunction-sections", "-fdata-sections", "-flto", "-fno-unwind-tables", "-fno-asynchronous-unwind-tables", "-fmerge-all-constants", "-fno-stack-protector", "-fexceptions", "-w", "-fvisibility=hidden")
