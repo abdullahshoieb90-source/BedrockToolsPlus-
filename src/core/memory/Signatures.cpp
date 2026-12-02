@@ -134,6 +134,15 @@ const std::array<SignatureDefinition, SignatureCount> definitions{{
     SignatureDefinition{SignatureId::ItemInHandRendererRenderFirstPerson, "? ? ? D1 ? ? ? 6D ? ? ? 6D ? ? ? 6D ? ? ? 6D ? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? 91 5C D0 3B D5 F4 03 00 AA"},
     SignatureDefinition{SignatureId::MobGetModifiedSwingDuration, "? ? ? A9 ? ? ? F9 ? ? ? A9 FD 03 00 91 F4 03 01 2A ? ? ? 52 F3 03 00 AA ? ? ? ? ? ? ? B4"},
     SignatureDefinition{SignatureId::ContainerScreenControllerHandleAutoPlace, "? ? ? D1 ? ? ? A9 ? ? ? F9 ? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? 91 58 D0 3B D5 F3 03 03 2A"},
+    // ItemStack(const ItemStack&): copy ItemStackBase, install the derived
+    // vtable, then tail-copy the polymorphic mNetIdVariant at +0x80. Branch
+    // targets and the vtable address are build-specific; the surrounding ABI
+    // operations are not. Callers still verify the copied object's vtable.
+    SignatureDefinition{SignatureId::ItemStackCopyCtor, "FD 7B BE A9 F3 0B 00 F9 FD 03 00 91 F3 03 00 AA ? ? ? ? ? ? ? ? ? ? ? ? 68 06 08 F8 E0 03 13 AA F3 0B 40 F9 FD 7B C2 A8 ? ? ? ? FF 43 01 D1"},
+    // ItemStackBase::sameItem(other, ComparisonOptions): Item pointer, aux,
+    // relevant-user-data virtual slot 115, then native damage comparison. Only
+    // the two damage-helper call targets are build-specific in this pattern.
+    SignatureDefinition{SignatureId::ItemStackBaseSameItem, "09 04 40 F9 49 02 00 B4 FD 7B BD A9 F5 0B 00 F9 F4 4F 02 A9 FD 03 00 91 F4 03 00 AA 20 01 40 F9 E0 00 00 B4 29 04 40 F9 E9 06 00 B4 29 01 40 F9 3F 01 00 EB 00 01 00 54 E0 03 1F 2A F4 4F 42 A9 F5 0B 40 F9 FD 7B C3 A8 C0 03 5F D6 E0 03 1F 2A C0 03 5F D6 49 00 40 39 A9 00 00 34 89 42 40 79 2A 40 40 79 3F 01 0A 6B E1 04 00 54 48 04 40 39 F3 03 01 AA 28 01 00 34 08 00 40 F9 E1 03 14 AA F5 03 02 AA E2 03 13 AA 08 CD 41 F9 00 01 3F D6 E2 03 15 AA 80 03 00 36 48 08 40 39 A8 02 00 34 88 06 40 F9 E8 00 00 B4 00 01 40 F9 A0 00 00 B4 81 0A 40 F9 ? ? ? ? F4 03 00 2A 02 00 00 14 F4 03 1F 2A 68 06 40 F9 C8 00 00 B4 00 01 40 F9 A0 00 00 B4 61 0A 40 F9 ? ? ? ? 02 00 00 14 E0 03 1F 2A 88 3E 00 12 1F 21 20 6B C1 00 00 54"},
     SignatureDefinition{SignatureId::ActorGetOffhandSlot, "? ? ? A9 FD 03 00 91 ? ? ? 91 ? ? ? ? ? ? ? F9 ? ? ? F9 ? ? ? 52 ? ? ? A8 40 00 1F D6 ? ? ? 72"},
     SignatureDefinition{SignatureId::LevelGetMapSavedDataByTag, "? ? ? A9 ? ? ? F9 FD 03 00 91 F3 03 00 AA E0 03 01 AA ? ? ? ? ? ? ? F9 E1 03 00 AA ? ? ? F9 E0 03 13 AA ? ? ? F9 ? ? ? A8 40 00 1F D6 ? ? ? A9 ? ? ? A9"},
     SignatureDefinition{SignatureId::LevelRequestMapInfo, "? ? ? A9 ? ? ? A9 FD 03 00 91 ? ? ? F9 F3 03 02 2A F4 03 01 AA ? ? ? F9 00 01 3F D6"},

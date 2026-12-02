@@ -24,14 +24,20 @@ enum class GameModeAction : std::uint8_t {
 struct GameModeActionEvent {
     static constexpr EventType type = EventType::GameModeAction;
 
-    GameModeActionEvent(GameModeType modeType, GameModeAction actionType, void* mode, bool hasResult = false, bool result = false)
-        : modeKind(modeType), action(actionType), gameMode(mode), hasNativeResult(hasResult), nativeResult(result) {}
+    GameModeActionEvent(GameModeType modeType, GameModeAction actionType, void* mode,
+                        bool hasResult = false, bool result = false,
+                        const void* blockPosition = nullptr)
+        : modeKind(modeType), action(actionType), gameMode(mode),
+          hasNativeResult(hasResult), nativeResult(result), blockPosition(blockPosition) {}
 
     GameModeType modeKind;
     GameModeAction action;
     void* gameMode;
     bool hasNativeResult;
     bool nativeResult;
+    // Valid only during publication. For UseItemOn this is the native BlockPos
+    // passed to the game; subscribers must copy it, never retain the pointer.
+    const void* blockPosition;
 };
 
 }
