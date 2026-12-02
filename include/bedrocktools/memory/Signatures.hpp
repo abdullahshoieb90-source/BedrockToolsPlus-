@@ -160,6 +160,8 @@ enum class SignatureId : std::uint16_t {
     InventoryItemRendererRenderInternal,
     CameraPortalDistortionTick,
     DimensionTransitionTickPortal,
+    ItemStackCopyCtor,
+    ItemStackBaseSameItem,
     Count
 };
 
