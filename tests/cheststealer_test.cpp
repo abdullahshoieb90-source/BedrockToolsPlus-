@@ -1,0 +1,861 @@
+// Host tests for the restored ChestStealer module and its native adapter.
+// Build and run via ./scripts/run_tests.sh.
+//
+// The production sources are included directly, as in autoarmor_test.cpp.
+// The tests use fake signatures and fake UI controller/manager objects; they do
+// not validate the 1.26.60.X ABI, Android key delivery, UI-thread affinity or
+// server acknowledgement. They cover the local policy, bounded adapter calls,
+// config migration and guarded manager close behavior that can be exercised on
+// a host.
+
+#include "core/ContainerScreenController.cpp"
+
+// The test observes session state directly, matching the existing
+// production-source test pattern. Every standard library header the production
+// translation unit reaches has to be included before `private` is redefined,
+// so the macro only ever rewrites project headers.
+#if __has_include(<bits/stdc++.h>)
+#include <bits/stdc++.h>
+#else
+#include <algorithm>
+#include <array>
+#include <cctype>
+#include <chrono>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <functional>
+#include <map>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <type_traits>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+#endif
+#include <nlohmann/json.hpp>
+
+#define private public
+#include "modules/player/cheststealer.cpp"
+#undef private
+
+#include <bedrocktools/events/EventBus.hpp>
+
+#include <array>
+#include <cassert>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <iostream>
+#include <map>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace {
+
+template <class T>
+void writeAt(std::byte* base, std::size_t offset, const T& value) {
+    std::memcpy(base + offset, &value, sizeof(value));
+}
+
+template <class T>
+void writeAt(void* base, std::size_t offset, const T& value) {
+    writeAt(static_cast<std::byte*>(base), offset, value);
+}
+
+// ---------------------------------------------------------------------------
+// Fake items and item-stack layout used by the adapter.
+// ---------------------------------------------------------------------------
+
+struct FakeItem {
+    void* vtablePtr = nullptr;
+    void* vtable[64]{};
+    short maxDamage = 0;
+};
+
+short fakeMaxDamage(const void* self) {
+    return static_cast<const FakeItem*>(self)->maxDamage;
+}
+
+FakeItem makeItem(short maxDamage = 0) {
+    FakeItem item;
+    item.maxDamage = maxDamage;
+    item.vtable[off::VTable::ItemGetMaxDamage] = reinterpret_cast<void*>(&fakeMaxDamage);
+    item.vtablePtr = item.vtable;
+    return item;
+}
+
+struct FakeStack {
+    alignas(8) std::array<std::byte, off::Inventory::ItemStackSize> bytes{};
+    FakeItem* item = nullptr;
+    void* counter = nullptr; // points at `counterStorage`, which points at item
+    void* counterStorage = nullptr;
+
+    FakeStack() = default;
+
+    void set(FakeItem& itemDef, const std::string& name, int count = 1, bool valid = true) {
+        bytes.fill(std::byte{0});
+        item = &itemDef;
+        counterStorage = item;
+        counter = &counterStorage;
+        writeAt(bytes.data(), off::Inventory::ItemStackItemCounter, counter);
+        writeAt(bytes.data(), off::Inventory::ItemStackCount, static_cast<std::uint8_t>(count));
+        writeAt(bytes.data(), off::Inventory::ItemStackValid, static_cast<std::uint8_t>(valid ? 1 : 0));
+        rawNames[bytes.data()] = name;
+    }
+
+    void markBlock() {
+        writeAt(bytes.data(), 0x18, static_cast<const void*>(&counterStorage));
+    }
+
+    void clear() {
+        bytes.fill(std::byte{0});
+        item = nullptr;
+        counter = nullptr;
+        counterStorage = nullptr;
+        rawNames.erase(bytes.data());
+    }
+
+    static std::unordered_map<const void*, std::string> rawNames;
+};
+
+std::unordered_map<const void*, std::string> FakeStack::rawNames;
+
+std::string fakeRawNameId(const void* stack) {
+    const auto it = FakeStack::rawNames.find(stack);
+    return it == FakeStack::rawNames.end() ? std::string{} : it->second;
+}
+
+short fakeDamage(const void*) { return 0; }
+
+// The adapter's native get-stack entry point is identified with signatures. The
+// fake returns the table entry so a test can observe exactly which slots it
+// touches. The auto-place fake performs a configurable local move.
+struct FakeScreen {
+    std::array<FakeStack, 60> slots{};
+    std::vector<int> stackCalls;
+    std::vector<int> autoPlaceCalls;
+    bool autoPlaceSucceeds = true;
+    int removedPerMove = 1;
+
+    static FakeScreen* current;
+    static const void* getItemStack(void*, const std::string& collection, int slot) {
+        if (!current || collection != "container_items") return nullptr;
+        if (slot < 0 || slot >= static_cast<int>(current->slots.size())) return nullptr;
+        current->stackCalls.push_back(slot);
+        return current->slots[static_cast<std::size_t>(slot)].bytes.data();
+    }
+    static void handleAutoPlace(void*, int amount, const std::string& collection, int slot) {
+        if (!current || collection != "container_items") return;
+        if (slot < 0 || slot >= static_cast<int>(current->slots.size())) return;
+        current->autoPlaceCalls.push_back(slot);
+        if (!current->autoPlaceSucceeds) return;
+        FakeStack& stack = current->slots[static_cast<std::size_t>(slot)];
+        const int count = stack.bytes[off::Inventory::ItemStackCount] == std::byte{0}
+                              ? 0
+                              : std::to_integer<int>(stack.bytes[off::Inventory::ItemStackCount]);
+        if (count <= 0) return;
+        const int next = count > current->removedPerMove ? count - current->removedPerMove : 0;
+        stack.bytes[off::Inventory::ItemStackCount] = static_cast<std::byte>(next);
+        if (next == 0) {
+            // Keep the item name map stable for the "before"/"after" checks.
+            stack.bytes[off::Inventory::ItemStackValid] = std::byte{0};
+        }
+        (void)amount;
+    }
+};
+
+FakeScreen* FakeScreen::current = nullptr;
+
+// ---------------------------------------------------------------------------
+// Fake manager/controller layouts used by bounds and close.
+// ---------------------------------------------------------------------------
+
+struct alignas(8) FakeString {
+    std::array<std::uint8_t, 24> raw{};
+    explicit FakeString(std::string_view text) {
+        if (text.size() <= 22) {
+            raw[0] = static_cast<std::uint8_t>(text.size() << 1);
+            std::memcpy(raw.data() + 1, text.data(), text.size());
+        } else {
+            const std::uint64_t cap = (text.size() + 1) | 1ULL;
+            const std::uint64_t size = text.size();
+            const std::uint64_t pointer = reinterpret_cast<std::uintptr_t>(text.data());
+            std::memcpy(raw.data(), &cap, sizeof(cap));
+            std::memcpy(raw.data() + 8, &size, sizeof(size));
+            std::memcpy(raw.data() + 16, &pointer, sizeof(pointer));
+        }
+    }
+};
+static_assert(sizeof(FakeString) == 24);
+
+struct FakeContainerModel {
+    void* vtablePtr = nullptr;
+    void* vtable[8]{};
+    int size = 0;
+    static int getContainerSize(const void* self) {
+        return static_cast<const FakeContainerModel*>(self)->size;
+    }
+    explicit FakeContainerModel(int slots = 0) : size(slots) {
+        vtable[5] = reinterpret_cast<void*>(&getContainerSize);
+        vtablePtr = vtable;
+    }
+};
+
+struct FakeContainerController {
+    void* model = nullptr;
+    explicit FakeContainerController(FakeContainerModel* value = nullptr) : model(value) {}
+};
+
+struct alignas(8) FakeMapNode {
+    void* next = nullptr;
+    std::size_t hash = 0;
+    FakeString key;
+    void* controller = nullptr;
+    explicit FakeMapNode(std::string_view name, void* ctrl) : key(name), controller(ctrl) {}
+};
+static_assert(offsetof(FakeMapNode, next) == off::Inventory::ContainerMapNodeNext);
+static_assert(offsetof(FakeMapNode, key) == off::Inventory::ContainerMapNodeKey);
+static_assert(offsetof(FakeMapNode, controller) == off::Inventory::ContainerMapNodeControllerPtr);
+
+struct FakeManager {
+    alignas(8) std::array<std::byte, 0x100> bytes{};
+    void* vtable[32]{};
+    int closeCalls = 0;
+    int fakeCloseCalls = 0;
+    std::vector<FakeMapNode> nodes;
+    std::vector<std::string> names;
+
+    static void closeContainers(void* self) {
+        ++static_cast<FakeManager*>(self)->fakeCloseCalls;
+    }
+
+    FakeManager() {
+        vtable[off::VTable::ContainerManagerControllerCloseContainers] =
+            reinterpret_cast<void*>(&closeContainers);
+        writeAt(bytes.data(), 0, static_cast<void*>(vtable));
+        writeAt(bytes.data(), off::Inventory::ContainerManagerControllerSimulation,
+                static_cast<void*>(nullptr));
+    }
+
+    void setCollections(std::initializer_list<std::pair<std::string, void*>> collections) {
+        nodes.clear();
+        names.clear();
+        names.reserve(collections.size());
+        nodes.reserve(collections.size());
+        for (const auto& [name, controller] : collections) {
+            names.emplace_back(name);
+            nodes.emplace_back(names.back(), controller);
+        }
+        for (std::size_t i = 0; i + 1 < nodes.size(); ++i) nodes[i].next = &nodes[i + 1];
+        void* first = nodes.empty() ? nullptr : static_cast<void*>(&nodes[0]);
+        writeAt(bytes.data(), off::Inventory::ContainerManagerControllerContainersFirstNode, first);
+        writeAt(bytes.data(), off::Inventory::ContainerManagerControllerContainersSize,
+                nodes.size());
+    }
+
+    void* ptr() { return bytes.data(); }
+};
+
+struct FakeScreenController {
+    alignas(8) std::array<std::byte, 0xF00> bytes{};
+    explicit FakeScreenController(FakeManager* manager = nullptr) {
+        writeAt(bytes.data(), off::Inventory::ContainerScreenControllerManager,
+                manager ? manager->ptr() : nullptr);
+    }
+    void* ptr() { return bytes.data(); }
+};
+
+// ---------------------------------------------------------------------------
+// Fake block/player/client path used by local chest identification.
+// ---------------------------------------------------------------------------
+
+struct FakeBlock {
+    alignas(8) std::array<std::byte, 0x100> bytes{};
+
+    explicit FakeBlock(std::string blockName = {}) {
+        writeAt(bytes.data(), off::Block::mBlockType, static_cast<void*>(typeBytes.data()));
+        // Block::fullName() returns the address of an inline std::string, so
+        // construct one in place. unordered_map nodes do not relocate it.
+        constexpr std::size_t nameOffset = off::BlockType::mNameInfo +
+                                           off::NameInfo::mFullName +
+                                           off::HashedString::mString;
+        new (typeBytes.data() + nameOffset) std::string(std::move(blockName));
+    }
+    alignas(8) std::array<std::byte, 0x100> typeBytes{};
+    void* ptr() { return bytes.data(); }
+};
+
+struct FakeDimension {
+    alignas(8) std::array<std::byte, 0x400> bytes{};
+    explicit FakeDimension(void* blockSource = nullptr) {
+        writeAt(bytes.data(), off::Dimension::mBlockSource, blockSource);
+    }
+    void* ptr() { return bytes.data(); }
+};
+
+struct FakePlayer {
+    alignas(8) std::array<std::byte, 0x400> bytes{};
+    explicit FakePlayer(FakeDimension* dim = nullptr) {
+        writeAt(bytes.data(), off::Actor::mDimension,
+                dim ? dim->ptr() : nullptr);
+    }
+    void* ptr() { return bytes.data(); }
+};
+
+struct FakeClient {
+    void* vtablePtr = nullptr;
+    void* vtable[64]{};
+    FakePlayer* player = nullptr;
+    static void* getLocalPlayer(void* self) {
+        auto* client = static_cast<FakeClient*>(self);
+        return client->player ? client->player->ptr() : nullptr;
+    }
+    explicit FakeClient(FakePlayer* local = nullptr) : player(local) {
+        vtable[off::VTable::ClientInstanceGetLocalPlayer] =
+            reinterpret_cast<void*>(&getLocalPlayer);
+        vtablePtr = vtable;
+    }
+    void* ptr() { return this; }
+};
+
+std::map<std::string, FakeBlock> g_blocks;
+FakeClient* g_client = nullptr;
+int g_closeGameScreenCalls = 0;
+int g_injectKeyCalls = 0;
+bool g_closeGameScreenResult = false;
+
+const void* fakeGetBlock(void*, const bedrocktools::sdk::BlockPos* position, int) {
+    if (!position) return nullptr;
+    const auto it = g_blocks.find(std::to_string(position->x) + "," +
+                                  std::to_string(position->y) + "," +
+                                  std::to_string(position->z));
+    return it == g_blocks.end() ? nullptr : it->second.ptr();
+}
+
+void setBlock(const bedrocktools::sdk::BlockPos& position, const std::string& name) {
+    const std::string key = std::to_string(position.x) + "," + std::to_string(position.y) +
+                            "," + std::to_string(position.z);
+    g_blocks.erase(key);
+    g_blocks.emplace(std::piecewise_construct, std::forward_as_tuple(key),
+                     std::forward_as_tuple(name));
+}
+
+void clearWorld() {
+    g_blocks.clear();
+    g_client = nullptr;
+    FakeScreen::current = nullptr;
+    g_closeGameScreenCalls = 0;
+    g_injectKeyCalls = 0;
+    g_closeGameScreenResult = false;
+}
+
+// Signature hooks are the only native entry points the adapter calls.
+std::unordered_map<bedrocktools::memory::SignatureId, std::uintptr_t> g_signatures;
+
+void* bareControllerForTest() {
+    static std::array<std::byte, 0xF00> bare{};
+    bare.fill(std::byte{0});
+    return bare.data();
+}
+
+void resetGame() {
+    g_signatures.clear();
+    g_signatures[bedrocktools::memory::SignatureId::BlockSourceGetBlock] =
+        reinterpret_cast<std::uintptr_t>(&fakeGetBlock);
+    g_signatures[bedrocktools::memory::SignatureId::ItemStackBaseGetRawNameId] =
+        reinterpret_cast<std::uintptr_t>(&fakeRawNameId);
+    g_signatures[bedrocktools::memory::SignatureId::ItemStackBaseGetDamageValue] =
+        reinterpret_cast<std::uintptr_t>(&fakeDamage);
+    g_signatures[bedrocktools::memory::SignatureId::ContainerScreenControllerGetItemStack] =
+        reinterpret_cast<std::uintptr_t>(&FakeScreen::getItemStack);
+    g_signatures[bedrocktools::memory::SignatureId::ContainerScreenControllerHandleAutoPlace] =
+        reinterpret_cast<std::uintptr_t>(&FakeScreen::handleAutoPlace);
+}
+
+} // namespace
+
+// ---------------------------------------------------------------------------
+// Host definitions for production externals.
+// ---------------------------------------------------------------------------
+namespace bedrocktools::memory {
+std::uintptr_t resolve(SignatureId id) {
+    const auto it = g_signatures.find(id);
+    return it == g_signatures.end() ? 0 : it->second;
+}
+} // namespace bedrocktools::memory
+
+namespace bedrocktools::core::gamehooks {
+void* clientInstance() { return g_client ? g_client->ptr() : nullptr; }
+}
+
+namespace bedrocktools::huditems {
+EquipmentStacks getEquipmentStacks(void* player) {
+    EquipmentStacks result;
+    if (!g_client || !g_client->player || player != g_client->player->ptr()) return result;
+    // Tests can populate this directly when they need the Armor Upgrade rule.
+    for (int i = 0; i < 4; ++i) result.armor[i] = nullptr;
+    return result;
+}
+}
+
+namespace bedrocktools::launcher {
+bool closeGameScreen() {
+    ++g_closeGameScreenCalls;
+    return g_closeGameScreenResult;
+}
+bool injectGameKey(GameKey) {
+    ++g_injectKeyCalls;
+    return g_closeGameScreenResult;
+}
+}
+
+namespace {
+
+using bedrocktools::sdk::ContainerBounds;
+using bedrocktools::sdk::ContainerScreenController;
+using bedrocktools::sdk::ItemStack;
+
+void testAdapterStackAbiAndBounds() {
+    resetGame();
+    FakeItem dirt = makeItem();
+    FakeScreen screen;
+    FakeScreen::current = &screen;
+    screen.slots[0].set(dirt, "minecraft:dirt", 12);
+    screen.slots[53].set(dirt, "minecraft:stone", 1);
+
+    const ContainerScreenController controller(reinterpret_cast<void*>(0x1234));
+    const ItemStack first = controller.stack("container_items", 0);
+    assert(first.valid());
+    assert(!first.empty());
+    assert(first.count() == 12);
+    assert(first.rawNameId() == "minecraft:dirt");
+    assert(first.isBlock() == false); // fake block pointer is null
+    assert(controller.stack("container_items", -1).empty());
+    assert(controller.stack("container_items", 54).empty());
+    assert((screen.stackCalls == std::vector<int>{0}));
+
+    // No manager at 0xE80: hard cap only, not a claimed container size.
+    std::array<std::byte, 0xF00> bare{};
+    ContainerScreenController bareController(bare.data());
+    ContainerBounds bounds = bareController.bounds("container_items");
+    assert(bounds.slots == 54);
+    assert(!bounds.exact);
+
+    // Map understood but no such collection: do not touch it.
+    FakeManager manager;
+    FakeScreenController screenController(&manager);
+    ContainerScreenController nativeController(screenController.ptr());
+    manager.setCollections({{"inventory_items", &screen.slots[0]}});
+    bounds = nativeController.bounds("container_items");
+    assert(bounds.slots == 0 && bounds.exact);
+
+    // Recognized collection with a valid model yields an exact size.
+    FakeContainerModel model(27);
+    FakeContainerController containerController(&model);
+    manager.setCollections({{"container_items", &containerController}});
+    bounds = nativeController.bounds("container_items");
+    assert(bounds.slots == 27 && bounds.exact);
+
+    // Invalid model size is rejected rather than trusted.
+    model.size = 55;
+    bounds = nativeController.bounds("container_items");
+    assert(bounds.slots == 54 && !bounds.exact);
+    model.size = 0;
+    bounds = nativeController.bounds("container_items");
+    assert(bounds.slots == 54 && !bounds.exact);
+
+    // A manager map that cannot be walked must not be dereferenced.
+    manager.setCollections({});
+    writeAt(manager.bytes.data(), off::Inventory::ContainerManagerControllerContainersSize,
+            std::size_t{99});
+    writeAt(manager.bytes.data(), off::Inventory::ContainerManagerControllerContainersFirstNode,
+            reinterpret_cast<void*>(0x10));
+    bounds = nativeController.bounds("container_items");
+    assert(bounds.slots == 54 && !bounds.exact);
+
+    std::cout << "[PASS] adapter stack ABI and bounded container discovery\n";
+}
+
+void testAdapterAutoPlaceAndCloseGuards() {
+    resetGame();
+    FakeItem dirt = makeItem();
+    FakeScreen screen;
+    FakeScreen::current = &screen;
+    screen.slots[3].set(dirt, "minecraft:dirt", 8);
+
+    FakeManager manager;
+    FakeContainerModel model(27);
+    FakeContainerController containerController(&model);
+    manager.setCollections({{"container_items", &containerController}});
+    FakeScreenController screenController(&manager);
+    ContainerScreenController controller(screenController.ptr());
+
+    assert(controller.autoPlace("container_items", 3));
+    assert((screen.autoPlaceCalls == std::vector<int>{3}));
+    assert(screen.slots[3].bytes[off::Inventory::ItemStackCount] == std::byte{7});
+    assert(!controller.autoPlace("container_items", 54));
+    assert(!controller.autoPlace("inventory_items", 3));
+
+    // The fake vtable close is shared with the fake base vtable, as the guard
+    // requires. A differing implementation must be refused.
+    assert(controller.close());
+    assert(manager.fakeCloseCalls == 1);
+    pl::memory::g_fakeVtableFunction =
+        reinterpret_cast<std::uintptr_t>(&FakeManager::closeContainers);
+    assert(controller.close());
+    assert(manager.fakeCloseCalls == 2);
+    manager.vtable[off::VTable::ContainerManagerControllerCloseContainers] =
+        reinterpret_cast<void*>(reinterpret_cast<std::uintptr_t>(&FakeManager::closeContainers) + 4);
+    assert(!controller.close());
+    assert(manager.fakeCloseCalls == 2);
+    pl::memory::g_fakeVtableFunction = 0;
+
+    // No manager at all: close is unavailable, no launcher call is implied.
+    std::array<std::byte, 0xF00> bare{};
+    ContainerScreenController bareController(bare.data());
+    assert(!bareController.close());
+
+    std::cout << "[PASS] adapter auto-place and guarded manager close\n";
+}
+
+void testArmorPolicyAndClassification() {
+    namespace cs = cheststealer;
+    assert(cs::armorSlotOf("diamond_helmet") == cs::ArmorSlot::Helmet);
+    assert(cs::armorSlotOf("elytra") == cs::ArmorSlot::None);
+    assert(cs::armorMaterialRank("leather_boots") < cs::armorMaterialRank("iron_boots"));
+    assert(cs::armorMaterialRank("iron_boots") < cs::armorMaterialRank("netherite_boots"));
+    assert(cs::armorMaterialRank("myaddon_boots") > cs::armorMaterialRank("netherite_boots"));
+
+    cs::ArmorSet worn;
+    worn.remember(cs::ArmorSlot::Helmet, cs::ArmorScore{5, 165, 100});
+    assert(worn.wouldImprove(cs::ArmorSlot::Helmet, cs::ArmorScore{7, 300, 300}));
+    assert(!worn.wouldImprove(cs::ArmorSlot::Helmet, cs::ArmorScore{5, 165, 50}));
+    assert(worn.wouldImprove(cs::ArmorSlot::Boots, cs::ArmorScore{0, 0, 0}));
+
+    cs::ArmorTargets targets;
+    targets.strongest.remember(cs::ArmorSlot::Helmet, cs::ArmorScore{7, 300, 300});
+    targets.taken.remember(cs::ArmorSlot::Helmet, cs::ArmorScore{7, 300, 300});
+    assert(!armorIsWanted(cs::ArmorPolicy{true, false}, targets, worn,
+                          cs::ArmorSlot::Helmet, cs::ArmorScore{5, 165, 165}));
+    assert(!armorIsWanted(cs::ArmorPolicy{true, false}, targets, worn,
+                          cs::ArmorSlot::Helmet, cs::ArmorScore{7, 300, 300}));
+
+    std::cout << "[PASS] armor policy and classification\n";
+}
+
+void testCategoryFiltersAndStorageRules() {
+    FakeItem dirt = makeItem();
+    FakeItem sword = makeItem(100);
+    FakeItem helmet = makeItem(165);
+    FakeStack dirtStack;
+    FakeStack swordStack;
+    FakeStack helmetStack;
+    FakeStack unknownStack;
+    dirtStack.set(dirt, "minecraft:dirt", 64);
+    dirtStack.markBlock();
+    swordStack.set(sword, "minecraft:iron_sword", 1);
+    helmetStack.set(helmet, "minecraft:iron_helmet", 1);
+    unknownStack.set(dirt, "", 1);
+
+    ItemFilters all;
+    ArmorPolicy noArmorRules;
+    ItemClassification classification;
+    assert(shouldTake(all, ItemStack(dirtStack.bytes.data()), noArmorRules, classification));
+    ItemFilters noBlocks;
+    noBlocks.blocks = false;
+    classification = {};
+    assert(!shouldTake(noBlocks, ItemStack(dirtStack.bytes.data()), noArmorRules, classification));
+    assert(shouldTake(noBlocks, ItemStack(swordStack.bytes.data()), noArmorRules, classification));
+    assert(shouldTake(noBlocks, ItemStack(helmetStack.bytes.data()), noArmorRules, classification));
+    ItemFilters onlyBlocks;
+    onlyBlocks.armor = false;
+    onlyBlocks.tools = false;
+    onlyBlocks.other = false;
+    classification = {};
+    assert(!shouldTake(onlyBlocks, ItemStack(swordStack.bytes.data()), noArmorRules, classification));
+    classification = {};
+    assert(shouldTake(onlyBlocks, ItemStack(dirtStack.bytes.data()), noArmorRules, classification));
+
+    // An unknown name with a selective filter never moves; with all categories
+    // selected the original behavior is preserved.
+    classification = {};
+    assert(shouldTake(all, ItemStack(unknownStack.bytes.data()), noArmorRules, classification));
+    classification = {};
+    assert(!shouldTake(noBlocks, ItemStack(unknownStack.bytes.data()), noArmorRules, classification));
+
+    assert(classifyStorageBlock("minecraft:chest").slots == 27);
+    assert(classifyStorageBlock("minecraft:trapped_chest").merges);
+    assert(classifyStorageBlock("minecraft:ender_chest").slots == 27);
+    assert(classifyStorageBlock("minecraft:barrel").slots == 27);
+    assert(classifyStorageBlock("minecraft:red_shulker_box").slots == 27);
+    assert(classifyStorageBlock("minecraft:hopper").slots == 5);
+    assert(classifyStorageBlock("minecraft:dispenser").slots == 9);
+    assert(classifyStorageBlock("minecraft:dropper").slots == 9);
+    assert(classifyStorageBlock("minecraft:exposed_copper_chest").slots == 27);
+    assert(!classifyStorageBlock("minecraft:crafting_table").storage);
+
+    std::cout << "[PASS] category filters and storage classification\n";
+}
+
+void testConfigMigrationAndPersistence() {
+    ChestStealerModule module;
+    nlohmann::json json;
+    json["autoClose"] = false;
+    json["delay"] = 5000;
+    json["stealMode"] = std::string("2,Anything");
+    json["takeBlocks"] = true; // explicit toggles take precedence over stealMode
+    module.loadConfig(json);
+
+    nlohmann::json saved;
+    module.saveConfig(saved);
+    assert(saved["autoClose"].get<bool>() == false);
+    assert(saved["delay"].get<int>() == 1000);
+    assert(saved["takeBlocks"].get<bool>() == true);
+    assert(saved.contains("takeArmor") && saved.contains("takeTools") && saved.contains("takeOther"));
+    assert(saved["bestArmorOnly"].get<bool>() == true);
+    assert(saved["armorUpgradeOnly"].get<bool>() == false);
+    assert(!saved.contains("stealMode"));
+
+    // Old radio-only config maps to the independent toggles.
+    ChestStealerModule migrated;
+    nlohmann::json old;
+    old["stealMode"] = std::string("3,Tools only");
+    migrated.loadConfig(old);
+    nlohmann::json migratedSaved;
+    migrated.saveConfig(migratedSaved);
+    assert(!migratedSaved["takeBlocks"].get<bool>());
+    assert(!migratedSaved["takeArmor"].get<bool>());
+    assert(migratedSaved["takeTools"].get<bool>());
+    assert(!migratedSaved["takeOther"].get<bool>());
+
+    std::cout << "[PASS] config keys, clamping, and stealMode migration\n";
+}
+
+void testLocalIdentificationAndBoundedSession() {
+    resetGame();
+    clearWorld();
+
+    FakeItem dirt = makeItem();
+    FakeScreen screen;
+    FakeScreen::current = &screen;
+    screen.slots[0].set(dirt, "minecraft:dirt", 3);
+
+    FakeManager manager;
+    FakeContainerModel model(27);
+    FakeContainerController containerController(&model);
+    manager.setCollections({{"container_items", &containerController}});
+    FakeScreenController controller(&manager);
+
+    FakeDimension dimension(reinterpret_cast<void*>(0x1));
+    FakePlayer player(&dimension);
+    FakeClient client(&player);
+    g_client = &client;
+    const bedrocktools::sdk::BlockPos chestPosition{10, 64, 10};
+    setBlock(chestPosition, "minecraft:chest");
+    setBlock({11, 64, 10}, "minecraft:chest");
+
+    ChestStealerModule module;
+    module.onInit();
+    module.setMasterEnabled(true);
+    assert(module.enabled);
+
+    // Arm via a local UseItemOn, then open the screen. The local double-chest
+    // bound must win over the fake model's 27 without probing outside it.
+    bedrocktools::events::GameModeActionEvent action(
+        bedrocktools::events::GameModeType::SurvivalMode,
+        bedrocktools::events::GameModeAction::UseItemOn,
+        nullptr,
+        false,
+        false,
+        &chestPosition);
+    bedrocktools::events::bus().publish(action);
+    bedrocktools::events::ScreenStateEvent opened{
+        bedrocktools::events::ScreenKind::Container,
+        bedrocktools::events::ScreenPhase::Opened,
+        controller.ptr()};
+    bedrocktools::events::bus().publish(opened);
+
+    assert(module.m_active);
+    // The local double-chest bound and the native model bound intersect.
+    assert(module.m_slots == 27);
+    assert(module.m_boundsExact);
+    assert(module.m_sessionIdentified);
+    assert(module.m_rememberedChestPosition.x == 10);
+
+    // A server/virtual screen with a readable native manager may have an exact
+    // bound, but it never gains local block identity or armor memory.
+    ChestStealerModule serverModule;
+    serverModule.onInit();
+    serverModule.setMasterEnabled(true);
+    bedrocktools::events::ScreenStateEvent serverOpened{
+        bedrocktools::events::ScreenKind::Container,
+        bedrocktools::events::ScreenPhase::Opened,
+        controller.ptr()};
+    bedrocktools::events::bus().publish(serverOpened);
+    assert(serverModule.m_active);
+    assert(serverModule.m_slots == 27);
+    assert(serverModule.m_boundsExact);
+    assert(!serverModule.m_sessionIdentified);
+
+    // With no manager the only bound is the defensive cap, explicitly marked
+    // unknown. It is not an inferred container size.
+    ChestStealerModule unknownModule;
+    unknownModule.onInit();
+    unknownModule.setMasterEnabled(true);
+    bedrocktools::events::ScreenStateEvent unknownOpened{
+        bedrocktools::events::ScreenKind::Container,
+        bedrocktools::events::ScreenPhase::Opened,
+        bareControllerForTest()};
+    bedrocktools::events::bus().publish(unknownOpened);
+    assert(unknownModule.m_active);
+    assert(unknownModule.m_slots == 54);
+    assert(!unknownModule.m_boundsExact);
+    assert(!unknownModule.m_sessionIdentified);
+
+    // Close events for a different controller do not end this session.
+    bedrocktools::events::ScreenStateEvent otherClosed{
+        bedrocktools::events::ScreenKind::Container,
+        bedrocktools::events::ScreenPhase::Closed,
+        reinterpret_cast<void*>(0xdeadbeef)};
+    bedrocktools::events::bus().publish(otherClosed);
+    assert(module.m_active);
+    bedrocktools::events::ScreenStateEvent closed{
+        bedrocktools::events::ScreenKind::Container,
+        bedrocktools::events::ScreenPhase::Closed,
+        controller.ptr()};
+    bedrocktools::events::bus().publish(closed);
+    assert(!module.m_active);
+
+    module.setMasterEnabled(false);
+    serverModule.setMasterEnabled(false);
+    unknownModule.setMasterEnabled(false);
+    clearWorld();
+    std::cout << "[PASS] local identification, bounded sessions, and close events\n";
+}
+
+void testAutoCloseUsesManagerThenGatedKeyFallback() {
+    resetGame();
+    clearWorld();
+
+    FakeScreen screen;
+    FakeScreen::current = &screen;
+    FakeManager manager;
+    FakeContainerModel model(5);
+    FakeContainerController containerController(&model);
+    manager.setCollections({{"container_items", &containerController}});
+    FakeScreenController controller(&manager);
+
+    ChestStealerModule module;
+    module.onInit();
+    module.setMasterEnabled(true);
+    module.m_active = true;
+    module.m_controller = controller.ptr();
+    module.m_slots = 5;
+    module.requestClose();
+    assert(module.m_closing);
+    assert(manager.fakeCloseCalls == 1);
+    assert(module.m_closeFallbackSent); // native close must not inject Escape later
+    assert(g_closeGameScreenCalls == 0);
+
+    // Manager close unavailable: fall back to the gated launcher bridge.
+    void* noManagerController = bareControllerForTest();
+    ChestStealerModule fallback;
+    fallback.onInit();
+    fallback.setMasterEnabled(true);
+    fallback.m_active = true;
+    fallback.m_controller = noManagerController;
+    fallback.m_slots = 5;
+    fallback.requestClose();
+    assert(g_closeGameScreenCalls == 1);
+    assert(!g_closeGameScreenResult);
+    // The fallback failed; the module must not keep injecting keys.
+    assert(!fallback.m_active);
+    assert(!fallback.m_closing);
+
+    // A successful launcher fallback remains in the closing state; the game's
+    // own close event ends it.
+    ChestStealerModule accepted;
+    accepted.onInit();
+    accepted.setMasterEnabled(true);
+    accepted.m_active = true;
+    accepted.m_controller = noManagerController;
+    accepted.m_slots = 5;
+    g_closeGameScreenResult = true;
+    accepted.requestClose();
+    assert(accepted.m_closing);
+    assert(g_closeGameScreenCalls == 2);
+
+    std::cout << "[PASS] Auto Close manager primary and gated key fallback\n";
+}
+
+void testBoundedStealMovesAndRefusal() {
+    resetGame();
+    clearWorld();
+
+    FakeItem dirt = makeItem();
+    FakeScreen screen;
+    FakeScreen::current = &screen;
+    screen.slots[0].set(dirt, "minecraft:dirt", 2);
+    screen.slots[1].set(dirt, "minecraft:dirt", 1);
+
+    FakeManager manager;
+    FakeContainerModel model(2);
+    FakeContainerController containerController(&model);
+    manager.setCollections({{"container_items", &containerController}});
+    FakeScreenController controller(&manager);
+
+    ChestStealerModule module;
+    module.onInit();
+    module.setMasterEnabled(true);
+    module.m_autoClose = false;
+    module.m_active = true;
+    module.m_controller = controller.ptr();
+    module.m_slots = 2;
+    module.m_boundsExact = true;
+
+    // Refused moves are skipped instead of retried forever; once every matching
+    // slot has refused, the session ends (Auto Close off).
+    screen.autoPlaceSucceeds = false;
+    module.m_nextStepAt = {};
+    module.step();
+    assert((screen.stackCalls == std::vector<int>{0, 1}));
+    assert((screen.autoPlaceCalls == std::vector<int>{0}));
+    assert(module.m_pending);
+    assert(module.m_pendingSlot == 0);
+
+    module.m_nextStepAt = {};
+    module.step();
+    assert((screen.autoPlaceCalls == std::vector<int>{0, 1}));
+    assert(module.m_pending);
+    assert(module.m_pendingSlot == 1);
+    assert(module.m_refusedSlots == 1);
+
+    module.m_nextStepAt = {};
+    module.step();
+    assert((screen.autoPlaceCalls == std::vector<int>{0, 1}));
+    assert(!module.m_active);
+
+    std::cout << "[PASS] bounded steal moves and refusal handling\n";
+}
+
+} // namespace
+
+int main() {
+    bedrocktools::events::bus().clear();
+    testAdapterStackAbiAndBounds();
+    testAdapterAutoPlaceAndCloseGuards();
+    testArmorPolicyAndClassification();
+    testCategoryFiltersAndStorageRules();
+    testConfigMigrationAndPersistence();
+    testLocalIdentificationAndBoundedSession();
+    testAutoCloseUsesManagerThenGatedKeyFallback();
+    testBoundedStealMovesAndRefusal();
+    bedrocktools::events::bus().clear();
+    std::cout << "All ChestStealer host tests passed\n";
+    return 0;
+}

@@ -50,6 +50,10 @@ struct JNIEnv {
     jmethodID (*GetStaticMethodIDFn)(JNIEnv *, jclass, const char *, const char *) = nullptr;
     jmethodID (*GetMethodIDFn)(JNIEnv *, jclass, const char *, const char *) = nullptr;
     jfieldID (*GetFieldIDFn)(JNIEnv *, jclass, const char *, const char *) = nullptr;
+    jfieldID (*GetStaticFieldIDFn)(JNIEnv *, jclass, const char *, const char *) = nullptr;
+    jobject (*GetStaticObjectFieldFn)(JNIEnv *, jclass, jfieldID) = nullptr;
+    jobject (*NewObjectVFn)(JNIEnv *, jclass, jmethodID, va_list) = nullptr;
+    jboolean (*CallBooleanMethodVFn)(JNIEnv *, jobject, jmethodID, va_list) = nullptr;
     jclass (*GetSuperclassFn)(JNIEnv *, jclass) = nullptr;
     jobject (*NewLocalRefFn)(JNIEnv *, jobject) = nullptr;
     jobject (*CallStaticObjectMethodVFn)(JNIEnv *, jclass, jmethodID, va_list) = nullptr;
@@ -79,6 +83,12 @@ struct JNIEnv {
     }
     jfieldID GetFieldID(jclass c, const char *n, const char *s) {
         return GetFieldIDFn(this, c, n, s);
+    }
+    jfieldID GetStaticFieldID(jclass c, const char *n, const char *s) {
+        return GetStaticFieldIDFn(this, c, n, s);
+    }
+    jobject GetStaticObjectField(jclass c, jfieldID f) {
+        return GetStaticObjectFieldFn(this, c, f);
     }
     jclass GetSuperclass(jclass c) { return GetSuperclassFn(this, c); }
     jobject NewLocalRef(jobject o) { return NewLocalRefFn(this, o); }
@@ -127,6 +137,20 @@ struct JNIEnv {
         va_start(ap, m);
         CallVoidMethodVFn(this, o, m, ap);
         va_end(ap);
+    }
+    jboolean CallBooleanMethod(jobject o, jmethodID m, ...) {
+        va_list ap;
+        va_start(ap, m);
+        jboolean r = CallBooleanMethodVFn(this, o, m, ap);
+        va_end(ap);
+        return r;
+    }
+    jobject NewObject(jclass c, jmethodID m, ...) {
+        va_list ap;
+        va_start(ap, m);
+        jobject r = NewObjectVFn(this, c, m, ap);
+        va_end(ap);
+        return r;
     }
 };
 

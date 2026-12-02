@@ -222,6 +222,10 @@ void registerModulesWithLauncher() {
                     } else if (kLower == "maxportals") {
                         minVal = 1;
                         maxVal = 6;
+                    } else if (kLower == "delay") {
+                        // ChestStealer pacing in milliseconds.
+                        minVal = 1;
+                        maxVal = 1000;
                     } else if (kLower == "equipdelayms") {
                         minVal = 0;
                         maxVal = 1000;

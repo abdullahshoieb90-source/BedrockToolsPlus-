@@ -15,7 +15,7 @@ The source is public so people can study how a real LeviLauncher mod is structur
 ## Features
 
 - Native C++20 mod built for LeviLauncher and Preloader
-- 13 configurable modules
+- 14 configurable modules
 - Public headers for Minecraft wrappers, offsets, signatures, and utilities
 - Typed event system with runtime subscriptions for other native mods
 - LeviLauncher mod-menu integration and persistent configuration
@@ -28,6 +28,8 @@ The source is public so people can study how a real LeviLauncher mod is structur
 **HUD:** Effect Display, Crosshair, Inventory HUD, Armor
 
 **Misc:** Hit Sound, CommentKey, Command Hotkey
+
+**Player:** Chest Stealer
 
 ## Hitbox
 
@@ -145,6 +147,19 @@ The **Hit Sound** module plays a custom sound of your choice every time you land
 3. Pick a file in the module's **Sound** selector — every audio file in the folder shows up there. Choose `None` to keep the vanilla behavior. The **Volume** slider sets how loud the sound plays.
 
 The sound is a purely client-side overlay: the victim's own hurt sound is not cancelled or replaced, and nothing is sent to the server. Files whose names contain a comma are ignored (the menu picker cannot represent them), and sounds that fail to decode on your device are simply skipped.
+
+## Chest Stealer
+
+**Chest Stealer** empties the storage container you open into your inventory, one stack at a time, using the game's own quick-move (the same "auto place" a shift-click runs) instead of hand-built packets.
+
+- A session only starts when **you** use a storage block — chest, trapped chest, copper chest, ender chest, barrel, shulker box, hopper, dispenser or dropper — and the container screen that follows belongs to that block. Your own inventory, a crafting table, an anvil or a villager trade screen is never touched, and entity containers (chest boats, minecart chests) are left alone because they never go through a block interaction.
+- **Blocks**, **Armor**, **Tools & Weapons** and **Other** are independent toggles (all on by default), so any combination can be taken. **Delay** (1–1000 ms, 50 ms by default — one game tick) paces the moves; raise it on servers that rate-limit inventory transactions.
+- **Best Armor Only** (on by default) takes only the strongest piece of each armor slot: material first (leather … netherite, with an addon's own set ranking above the vanilla ones), then total durability, then the durability left. What a container showed and what it already handed over is remembered per container (its position and dimension), so reopening the same chest does not work its way down the leftovers — only a genuinely stronger find is taken. **Armor Upgrade Only** (off by default) additionally leaves behind anything that is not better than what you are already wearing.
+- **Auto Close** (on by default) closes the container once no item of the enabled categories is left. It asks the game's own container manager to close the screen first; only when that is unavailable does it fall back to the launcher's Back key, which is dispatched on the Android UI thread and refused anywhere else rather than risking a call from the game thread.
+
+Limits worth knowing: every move is a *request*. The server decides whether it happens, so the module only treats a move as done when the container actually changed, skips a slot that refused, and ends the session once every matching slot has refused. The number of slots it touches is bounded by the container size the game reports when it can be read, and by a conservative cap when it cannot. Nothing is taken while the module is disabled, and closing the screen yourself ends the session immediately.
+
+The module's logic (categories, armor comparison and memory, bounded scanning, refusal handling and the Auto Close order) is covered by `tests/cheststealer_test.cpp`, and the Android key fallback by `tests/keyinjection_test.cpp`. Both run on the host; the native offsets they stand on still need a check against your game build.
 
 ## System Requirements
 

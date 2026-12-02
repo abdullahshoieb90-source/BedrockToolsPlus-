@@ -48,7 +48,7 @@ for source in "${root}"/tests/*_test.cpp; do
             extra+=(-I "${root}/tests/fakejson" -pthread)
             extra_srcs+=("${root}/src/modules/misc/autofishing.cpp")
             ;;
-        paperdoll_test|autobow_test|autoarmor_test|trajectory_test|itemhighlighter_test|betterf3_test|chest_diagnostics_test)
+        paperdoll_test|autobow_test|autoarmor_test|trajectory_test|itemhighlighter_test|betterf3_test|chest_diagnostics_test|cheststealer_test)
             extra+=(-I "${root}/tests/fakepl" -I "${root}/tests/fakejson")
             extra_srcs+=("${root}/src/core/events/Events.cpp")
             ;;
@@ -92,7 +92,7 @@ for source in "${root}"/tests/*_test.cpp; do
                 skip="preloader/nlohmann_json/entt headers (set PRE_LOADER_INCLUDE, JSON_INCLUDE and ENTT_INCLUDE)"
             fi
             ;;
-        externalbuttonrefresh_test)
+        externalbuttonrefresh_test|keyinjection_test)
             extra+=(-I "${root}/tests/fakejni")
             ;;
         hitbox_patch_test)

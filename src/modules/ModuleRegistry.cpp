@@ -25,6 +25,7 @@
 #include "misc/commentkey.hpp"
 #include "misc/commandhotkey.hpp"
 #include "misc/autobow.hpp"
+#include "player/cheststealer.hpp"
 #ifdef BEDROCKTOOLS_CHEST_DIAGNOSTICS
 #include "misc/chest_diagnostics.hpp"
 #endif
@@ -104,6 +105,7 @@ void registerAllModules() {
     registry.emplace<JumpCircleModule>();
     registry.emplace<DamageCircleModule>();
     registry.emplace<HitRangeModule>();
+    registry.emplace<ChestStealerModule>();
 #ifdef BEDROCKTOOLS_CHEST_DIAGNOSTICS
     registry.emplace<ChestDiagnosticsModule>();
 #endif

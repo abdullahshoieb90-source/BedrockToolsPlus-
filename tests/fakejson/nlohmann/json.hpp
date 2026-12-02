@@ -62,6 +62,10 @@ public:
     }
 
     json& operator=(int value) { m_type = Type::Integer; m_integer = value; m_float = static_cast<double>(value); return *this; }
+    // Real nlohmann/json accepts every integral type; production code assigns
+    // std::strtol results (long) as well, so the fake has to take them too.
+    json& operator=(long value) { m_type = Type::Integer; m_integer = value; m_float = static_cast<double>(value); return *this; }
+    json& operator=(long long value) { m_type = Type::Integer; m_integer = value; m_float = static_cast<double>(value); return *this; }
     json& operator=(bool value) { m_type = Type::Boolean; m_integer = value ? 1 : 0; m_float = value ? 1.0 : 0.0; return *this; }
     json& operator=(float value) { m_type = Type::Float; m_float = value; m_integer = static_cast<long long>(value); return *this; }
     json& operator=(double value) { m_type = Type::Float; m_float = value; m_integer = static_cast<long long>(value); return *this; }
