@@ -11,26 +11,66 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class ModuleScopeTest(unittest.TestCase):
-    def test_plus_registry_is_preserved(self):
-        registry = (ROOT / "src/modules/ModuleRegistry.cpp").read_text()
-        # The diagnostic module is explicitly opt-in; exclude that guarded
-        # block when checking the default Plus registry.
-        guarded = re.compile(r"#ifdef BEDROCKTOOLS_CHEST_DIAGNOSTICS\s+registry\.emplace<ChestDiagnosticsModule>\(\);\s+#endif")
-        registry, count = guarded.subn("", registry)
-        self.assertEqual(count, 1)
-        registered = re.findall(r"registry\.emplace<(\w+)>\(\)", registry)
-        self.assertEqual(registered, [
-            "HitSoundModule", "EffectDisplayModule", "HitboxModule",
-            "BlockOutlineModule", "CommentKey",
-            "CommandHotkeyModule", "CrosshairModule", "WingsModule",
-            "InventoryHudModule", "ArmorModule", "PaperDollModule",
-            "JumpCircleModule", "DamageCircleModule", "HitRangeModule",
-            "ProjectileTrajectoryModule", "AutoBowModule", "ItemHighlighterModule",
-            "BetterF3Module", "ImmersivePortalsModule", "AutoArmorModule",
-        ])
+    def test_registry_scopes(self):
+        import subprocess
 
-    def test_only_plus_module_implementations_are_built(self):
-        # xmake compiles every src/modules/**/*.cpp, even unregistered ones.
+        source = (ROOT / "src/modules/ModuleRegistry.cpp").read_text()
+        # Preprocess the actual conditional registry without project headers:
+        # only the active registry.emplace calls matter for this test.
+        source = re.sub(r'^\s*#include[^\n]*$', '', source, flags=re.M)
+
+        def registered(*defines):
+            result = subprocess.run(
+                ["c++", "-E", "-P", "-x", "c++", *[f"-D{d}" for d in defines], "-"],
+                input=source, text=True, capture_output=True, check=True,
+            )
+            return re.findall(r"registry\.emplace<(\w+)>\(\)", result.stdout)
+
+        plus = [
+            "HitSoundModule", "EffectDisplayModule", "HitboxModule",
+            "BlockOutlineModule", "CommentKey", "CommandHotkeyModule",
+            "CrosshairModule", "WingsModule", "InventoryHudModule",
+            "ArmorModule", "PaperDollModule", "JumpCircleModule",
+            "DamageCircleModule", "HitRangeModule", "AutoBowModule",
+        ]
+        self.assertEqual(registered(), plus)
+        diagnostics = registered("BEDROCKTOOLS_CHEST_DIAGNOSTICS")
+        self.assertEqual([x for x in diagnostics if x != "ChestDiagnosticsModule"], plus)
+        self.assertEqual(diagnostics.count("ChestDiagnosticsModule"), 1)
+        for macro, module in {
+            "BEDROCKTOOLS_TRAJECTORY_ONLY": "ProjectileTrajectoryModule",
+            "BEDROCKTOOLS_ITEMHIGHLIGHTER_ONLY": "ItemHighlighterModule",
+            "BEDROCKTOOLS_BETTERF3_ONLY": "BetterF3Module",
+            "BEDROCKTOOLS_IMMERSIVEPORTALS_ONLY": "ImmersivePortalsModule",
+            "BEDROCKTOOLS_AUTOARMOR_ONLY": "AutoArmorModule",
+        }.items():
+            with self.subTest(target=macro):
+                self.assertEqual(registered(macro), [module])
+
+    def test_standalone_sources_are_excluded_from_plus(self):
+        xmake = (ROOT / "xmake.lua").read_text()
+        plus = xmake.split('target("BedrockToolsPlus")', 1)[1].split('target("TrajectoryPreview")', 1)[0]
+        removed = re.search(r'remove_files\((.*?)\)', plus, re.S)
+        self.assertIsNotNone(removed)
+        standalone = {
+            "TrajectoryPreview": "src/modules/visual/trajectory.cpp",
+            "ItemHighlighter": "src/modules/visual/itemhighlighter.cpp",
+            "BetterF3": "src/modules/hud/betterf3.cpp",
+            "ImmersivePortals": "src/modules/visual/immersiveportals.cpp",
+            "AutoArmor": "src/modules/misc/autoarmor.cpp",
+        }
+        self.assertEqual(set(re.findall(r'"(src/modules/[^"]+\.cpp)"', removed.group(1))), set(standalone.values()))
+        workflow = (ROOT / ".github/workflows/build.yml").read_text()
+        for target, path in standalone.items():
+            with self.subTest(target=target):
+                block = xmake.split(f'target("{target}")', 1)[1].split('\ntarget(', 1)[0]
+                self.assertIn(f'"{path}"', block)
+                self.assertIn(f'"{target}.levipack"', block)
+                self.assertIn(f'name: {target}-levipack', workflow)
+                self.assertIn(f'release/{target}.levipack', workflow)
+
+    def test_module_sources_remain_in_repository(self):
+        # Standalone implementations stay in the repository, not the Plus target.
         actual = {
             str(p.relative_to(ROOT / "src/modules"))
             for p in (ROOT / "src/modules").rglob("*.cpp")

@@ -29,6 +29,14 @@ target("BedrockToolsPlus")
     set_languages("c++20")
     set_strip("all")
     add_files("src/main.cpp", "src/core/**.cpp", "src/config/*.cpp", "src/launcher/*.cpp", "src/modules/**.cpp")
+    -- These modules are shipped only in their own standalone libraries.
+    remove_files(
+        "src/modules/misc/autoarmor.cpp",
+        "src/modules/visual/trajectory.cpp",
+        "src/modules/visual/itemhighlighter.cpp",
+        "src/modules/visual/immersiveportals.cpp",
+        "src/modules/hud/betterf3.cpp"
+    )
     add_includedirs("include", {public = true})
     add_includedirs("src", "third_party")
     add_packages("preloader", "nlohmann_json", "glm", "entt", "fmt")
