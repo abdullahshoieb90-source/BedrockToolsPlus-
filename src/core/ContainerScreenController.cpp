@@ -1,7 +1,9 @@
 #include <bedrocktools/sdk/client/ContainerScreenController.hpp>
 
+#include <bedrocktools/sdk/GameBuild.hpp>
 #include <bedrocktools/sdk/Memory.hpp>
 #include <bedrocktools/sdk/Offsets.hpp>
+#include <bedrocktools/sdk/SafeMemory.hpp>
 #include <pl/memory/Vtable.hpp>
 
 #include <algorithm>
@@ -12,20 +14,13 @@
 #include <string>
 #include <string_view>
 
-#if defined(__linux__) || defined(__ANDROID__)
-#include <sys/syscall.h>
-#include <sys/uio.h>
-#include <unistd.h>
-#endif
-
 namespace bedrocktools::sdk {
 namespace {
 
 namespace off = bedrocktools::sdk::offsets;
+namespace mem = bedrocktools::sdk::safemem;
 
-constexpr const char* kMinecraftLibrary = "libminecraftpe.so";
-// Strip ARM64 TBI / MTE tag bits before validating a pointer.
-constexpr std::uintptr_t kAddressTagMask = 0x00FFFFFFFFFFFFFFULL;
+constexpr const char* kMinecraftLibrary = mem::kGameLibrary;
 constexpr std::size_t kMaxManagerCollections = 64;
 constexpr std::size_t kMaxCollectionNameLength = 64;
 
@@ -38,88 +33,59 @@ using GetDamageValueFn = short (*)(const void*);
 using GetItemStackFn = const void* (*)(void*, const std::string&, int);
 using HandleAutoPlaceFn = void (*)(void*, int, const std::string&, int);
 
+using mem::plausibleAddress;
+using mem::untag;
+
+// A deduced code pointer is only ever called when it is an executable address
+// of the game library. On a build this SDK was not derived from, a vtable slot
+// points at something else - refusing the call is what keeps opening a chest
+// from taking the game down.
+bool callableGameFunction(const void* function) noexcept {
+    return mem::isGameCode(function);
+}
+
 template <class T>
 T resolved(bedrocktools::memory::SignatureId id) {
     const auto address = bedrocktools::memory::resolve(id);
-    return address ? reinterpret_cast<T>(address) : nullptr;
+    if (address == 0) return nullptr;
+    if (!callableGameFunction(reinterpret_cast<const void*>(address))) return nullptr;
+    return reinterpret_cast<T>(address);
 }
 
-std::uintptr_t untag(const void* pointer) noexcept {
-    return reinterpret_cast<std::uintptr_t>(pointer) & kAddressTagMask;
-}
-
-bool plausibleAddress(const void* pointer, std::size_t alignment = 1) noexcept {
-    const std::uintptr_t address = untag(pointer);
-    return address >= 0x10000ULL && (address % alignment) == 0;
-}
-
-// Reads from the game process without turning a stale/garbage pointer into a
-// host SIGSEGV. The other modules use the same self-process read primitive for
-// validated offsets; the fallback keeps host tests portable.
 template <class T>
 bool readNative(const void* base, std::size_t offset, T& out) noexcept {
-    if (!plausibleAddress(base, alignof(T))) return false;
-    const auto* address = reinterpret_cast<const std::byte*>(base) + offset;
-#if defined(__linux__) || defined(__ANDROID__)
-    iovec local{&out, sizeof(T)};
-    iovec remote{const_cast<std::byte*>(address), sizeof(T)};
-    const long result = ::syscall(__NR_process_vm_readv, ::getpid(), &local, 1, &remote, 1, 0L);
-    return result == static_cast<long>(sizeof(T));
-#else
-    if (!plausibleAddress(address, alignof(T))) return false;
-    std::memcpy(&out, address, sizeof(T));
-    return true;
-#endif
+    return mem::read(base, offset, out);
 }
 
 bool readNativeBytes(const void* source, void* destination, std::size_t size) noexcept {
-    if (size == 0) return true;
-    if (!plausibleAddress(source) || !destination) return false;
-#if defined(__linux__) || defined(__ANDROID__)
-    iovec local{destination, size};
-    iovec remote{const_cast<void*>(source), size};
-    const long result = ::syscall(__NR_process_vm_readv, ::getpid(), &local, 1, &remote, 1, 0L);
-    return result == static_cast<long>(size);
-#else
-    std::memcpy(destination, source, size);
-    return true;
-#endif
+    return mem::readBytes(source, destination, size);
 }
 
-// Reads the game's libc++ std::string (24 bytes) without taking ownership and
-// without calling an allocator in the game. The game only receives references
-// to its own strings; this decoder is used for manager map keys.
 bool readLibcxxString(const void* address, std::string& out) {
-    out.clear();
-    std::array<std::uint8_t, 24> raw{};
-    if (!readNativeBytes(address, raw.data(), raw.size())) return false;
+    return mem::readStdString(address, out, kMaxCollectionNameLength);
+}
 
-    const char* data = nullptr;
-    std::size_t length = 0;
-    std::array<char, kMaxCollectionNameLength> buffer{};
-    if ((raw[0] & 1u) == 0u) {
-        length = static_cast<std::size_t>(raw[0] >> 1);
-        if (length > 22) return false;
-        data = reinterpret_cast<const char*>(raw.data() + 1);
-    } else {
-        std::uint64_t longLength = 0;
-        std::uint64_t pointer = 0;
-        std::memcpy(&longLength, raw.data() + 8, sizeof(longLength));
-        std::memcpy(&pointer, raw.data() + 16, sizeof(pointer));
-        if (longLength == 0 || longLength > kMaxCollectionNameLength) return false;
-        if (!readNativeBytes(reinterpret_cast<const void*>(pointer), buffer.data(), longLength)) {
-            return false;
-        }
-        length = static_cast<std::size_t>(longLength);
-        data = buffer.data();
-    }
+// Reads the vtable entry `slot` of `object` without calling it, and only
+// returns an address that is executable game code.
+void* vtableFunction(const void* object, std::size_t slot) noexcept {
+    void** vtable = nullptr;
+    if (!readNative(object, 0, vtable) || !plausibleAddress(vtable, sizeof(void*))) return nullptr;
+    void* function = nullptr;
+    if (!readNative(vtable, slot * sizeof(void*), function)) return nullptr;
+    if (!callableGameFunction(function)) return nullptr;
+    return function;
+}
 
-    for (std::size_t index = 0; index < length; ++index) {
-        const auto character = static_cast<unsigned char>(data[index]);
-        if (character < 0x20u || character >= 0x7Fu) return false;
-    }
-    out.assign(data, length);
-    return true;
+// True when `function` is the implementation the named class's own vtable
+// carries for that slot. When the RTTI symbol is not available the answer is
+// `unknownResult`: the caller decides whether an unverifiable slot may still
+// be used.
+bool matchesClassVtable(const char* mangledClassName, std::size_t slot, const void* function,
+                        bool unknownResult) {
+    const std::uintptr_t declared =
+        pl::memory::resolveVtableFunction(mangledClassName, slot, kMinecraftLibrary);
+    if (declared == 0) return unknownResult;
+    return untag(function) == (declared & mem::kAddressTagMask);
 }
 
 const void* itemOf(const void* stack) {
@@ -132,13 +98,13 @@ const void* itemOf(const void* stack) {
 
 short callMaxDamage(const void* item) {
     if (!item) return 0;
-    void** vtable = nullptr;
-    if (!readNative(item, 0, vtable) || !plausibleAddress(vtable, sizeof(void*))) return 0;
-    void* function = nullptr;
-    if (!readNative(vtable, off::VTable::ItemGetMaxDamage * sizeof(void*), function) ||
-        !plausibleAddress(function)) {
-        return 0;
-    }
+    // Item::getMaxDamage is reached through a vtable index, which only means
+    // that function on the build this SDK was derived from. On any other build
+    // the caller gets 0 (unknown durability) instead of a jump into whatever
+    // slot 37 holds there.
+    if (!containerAbiTrusted()) return 0;
+    void* function = vtableFunction(item, off::VTable::ItemGetMaxDamage);
+    if (!function) return 0;
     const auto getMaxDamage = reinterpret_cast<short (*)(const void*)>(function);
     return getMaxDamage(item);
 }
@@ -159,6 +125,11 @@ struct ManagerInfo {
 };
 
 void* managerPointer(void* screenController) {
+    // +0xE80 is a field offset read out of one build's
+    // ContainerScreenController::onLeave. On another build that word is some
+    // other member, and everything derived from it (the container map, the
+    // model, the close virtual) would be nonsense.
+    if (!containerAbiTrusted()) return nullptr;
     void* manager = nullptr;
     if (!readNative(screenController, off::Inventory::ContainerScreenControllerManager, manager) ||
         !plausibleAddress(manager, sizeof(void*))) {
@@ -225,13 +196,16 @@ constexpr std::size_t kContainerModelGetContainerSize = 5;
 constexpr std::size_t kMaxPlausibleContainerSlots = ContainerScreenController::MaxContainerSlots;
 
 int modelContainerSize(void* containerController) {
+    if (!containerAbiTrusted()) return 0;
     void* model = nullptr;
     if (!readNative(containerController, 0, model) || !plausibleAddress(model, sizeof(void*))) return 0;
-    void* vtable = nullptr;
-    if (!readNative(model, 0, vtable) || !plausibleAddress(vtable, sizeof(void*))) return 0;
-    void* function = nullptr;
-    if (!readNative(vtable, kContainerModelGetContainerSize * sizeof(void*), function) ||
-        !plausibleAddress(function)) {
+    void* function = vtableFunction(model, kContainerModelGetContainerSize);
+    if (!function) return 0;
+    // Slot 5 is derived from ContainerModel's declared virtual order, not from
+    // a symbol. Only call it when the model really is a ContainerModel (or a
+    // class that inherits that very implementation); a derived override needs
+    // its own review before being invoked blind.
+    if (!matchesClassVtable("14ContainerModel", kContainerModelGetContainerSize, function, false)) {
         return 0;
     }
     const auto getContainerSize = reinterpret_cast<int (*)(const void*)>(function);
@@ -241,23 +215,20 @@ int modelContainerSize(void* containerController) {
 }
 
 bool closeManager(void* manager) {
-    void* vtable = nullptr;
-    if (!readNative(manager, 0, vtable) || !plausibleAddress(vtable, sizeof(void*))) return false;
-    void* function = nullptr;
-    if (!readNative(vtable, off::VTable::ContainerManagerControllerCloseContainers * sizeof(void*),
-                   function) ||
-        !plausibleAddress(function)) {
-        return false;
-    }
+    if (!containerAbiTrusted()) return false;
+    void* function = vtableFunction(manager, off::VTable::ContainerManagerControllerCloseContainers);
+    if (!function) return false;
 
     // If the RTTI symbol for the common base vtable is available, only call a
     // closeContainers implementation shared with it. A derived override needs
-    // its own ABI review instead of being invoked blind.
-    const std::uintptr_t baseClose = pl::memory::resolveVtableFunction(
-        "26ContainerManagerController",
-        off::VTable::ContainerManagerControllerCloseContainers,
-        kMinecraftLibrary);
-    if (baseClose != 0 && untag(function) != (baseClose & kAddressTagMask)) return false;
+    // its own ABI review instead of being invoked blind. Without the symbol
+    // the slot index is all there is, and it is only trusted on a build whose
+    // vtable layout was actually read.
+    if (!matchesClassVtable("26ContainerManagerController",
+                            off::VTable::ContainerManagerControllerCloseContainers, function,
+                            true)) {
+        return false;
+    }
 
     const auto closeContainers = reinterpret_cast<void (*)(void*)>(function);
     closeContainers(manager);

@@ -277,15 +277,21 @@ struct FakeScreenController {
 struct FakeBlock {
     alignas(8) std::array<std::byte, 0x100> bytes{};
 
-    explicit FakeBlock(std::string blockName = {}) {
+    explicit FakeBlock(std::string blockName = {}) : name(blockName) {
         writeAt(bytes.data(), off::Block::mBlockType, static_cast<void*>(typeBytes.data()));
-        // Block::fullName() returns the address of an inline std::string, so
-        // construct one in place. unordered_map nodes do not relocate it.
+        // HashedString::mString is a libc++ std::string owned by the game, so
+        // the fixture lays one out byte for byte (the same encoding the
+        // manager's map keys use) instead of a host std::string object: the
+        // production decoder reads the game's libc++ layout, not this
+        // compiler's.
         constexpr std::size_t nameOffset = off::BlockType::mNameInfo +
                                            off::NameInfo::mFullName +
                                            off::HashedString::mString;
-        new (typeBytes.data() + nameOffset) std::string(std::move(blockName));
+        new (typeBytes.data() + nameOffset) FakeString(name);
     }
+    // Long names are stored out of line, so the characters must outlive the
+    // constructor; FakeString points at this member.
+    std::string name;
     alignas(8) std::array<std::byte, 0x100> typeBytes{};
     void* ptr() { return bytes.data(); }
 };
@@ -363,7 +369,23 @@ void* bareControllerForTest() {
     return bare.data();
 }
 
+// The version string the fake game reports. The production code only uses an
+// offset-derived layout on a build those offsets were read from, so the tests
+// drive that gate explicitly.
+std::string g_gameVersion = "1.26.60.4";
+
 void resetGame() {
+    // Modules subscribe to the shared bus in onInit() and the registry owns
+    // them for the whole process, so nothing unsubscribes. Each test builds
+    // its module on the stack, so the bus is emptied first: otherwise a
+    // publish would reach the previous test's destroyed module.
+    bedrocktools::events::bus().clear();
+    g_gameVersion = "1.26.60.4";
+    pl::memory::clearFakeVtableFunctions();
+    // ContainerModel::getContainerSize is only called when the model's slot 5
+    // really is that class's implementation; the fake RTTI table says so.
+    pl::memory::setFakeVtableFunction(
+        "14ContainerModel", 5, reinterpret_cast<std::uintptr_t>(&FakeContainerModel::getContainerSize));
     g_signatures.clear();
     g_signatures[bedrocktools::memory::SignatureId::BlockSourceGetBlock] =
         reinterpret_cast<std::uintptr_t>(&fakeGetBlock);
@@ -391,6 +413,7 @@ std::uintptr_t resolve(SignatureId id) {
 
 namespace bedrocktools::core::gamehooks {
 void* clientInstance() { return g_client ? g_client->ptr() : nullptr; }
+std::string gameVersion() { return g_gameVersion; }
 }
 
 namespace bedrocktools::huditems {
@@ -505,15 +528,17 @@ void testAdapterAutoPlaceAndCloseGuards() {
     // requires. A differing implementation must be refused.
     assert(controller.close());
     assert(manager.fakeCloseCalls == 1);
-    pl::memory::g_fakeVtableFunction =
-        reinterpret_cast<std::uintptr_t>(&FakeManager::closeContainers);
+    pl::memory::setFakeVtableFunction(
+        "26ContainerManagerController", off::VTable::ContainerManagerControllerCloseContainers,
+        reinterpret_cast<std::uintptr_t>(&FakeManager::closeContainers));
     assert(controller.close());
     assert(manager.fakeCloseCalls == 2);
     manager.vtable[off::VTable::ContainerManagerControllerCloseContainers] =
         reinterpret_cast<void*>(reinterpret_cast<std::uintptr_t>(&FakeManager::closeContainers) + 4);
     assert(!controller.close());
     assert(manager.fakeCloseCalls == 2);
-    pl::memory::g_fakeVtableFunction = 0;
+    pl::memory::setFakeVtableFunction("26ContainerManagerController",
+                                      off::VTable::ContainerManagerControllerCloseContainers, 0);
 
     // No manager at all: close is unavailable, no launcher call is implied.
     std::array<std::byte, 0xF00> bare{};
@@ -843,6 +868,132 @@ void testBoundedStealMovesAndRefusal() {
     std::cout << "[PASS] bounded steal moves and refusal handling\n";
 }
 
+// ---------------------------------------------------------------------------
+// A game build the container offsets were NOT derived from (the 1.26.66 crash
+// report). Opening a chest must not call anything the layout cannot back.
+// ---------------------------------------------------------------------------
+
+void testUnverifiedBuildTakesNoOffsetDerivedPath() {
+    resetGame();
+    clearWorld();
+    g_gameVersion = "1.26.66.2";
+    assert(!bedrocktools::sdk::containerAbiTrusted());
+
+    FakeItem dirt = makeItem();
+    FakeScreen screen;
+    FakeScreen::current = &screen;
+    screen.slots[0].set(dirt, "minecraft:dirt", 3);
+
+    FakeManager manager;
+    FakeContainerModel model(27);
+    FakeContainerController containerController(&model);
+    manager.setCollections({{"container_items", &containerController}});
+    FakeScreenController controller(&manager);
+
+    // The manager, its container map and the model's getContainerSize are all
+    // reached through offsets/slots read out of one build. On another build
+    // none of them may be touched: the bound degrades to the hard cap and is
+    // explicitly not exact.
+    const ContainerScreenController adapter(controller.ptr());
+    const bedrocktools::sdk::ContainerBounds bounds = adapter.bounds("container_items");
+    assert(bounds.slots == ContainerScreenController::MaxContainerSlots);
+    assert(!bounds.exact);
+
+    // Manager close is a vtable slot index; it is not called either, so Auto
+    // Close falls back to the launcher instead of jumping into slot 28.
+    assert(!adapter.close());
+    assert(manager.closeCalls == 0);
+    assert(manager.fakeCloseCalls == 0);
+
+    // Item::getMaxDamage is a slot index too: unknown durability instead of a
+    // blind call. The stack itself still reads through the signature path.
+    const ItemStack stack = adapter.stack("container_items", 0);
+    assert(stack.valid());
+    assert(stack.count() == 3);
+    assert(stack.rawNameId() == "minecraft:dirt");
+    assert(stack.maxDamage() == 0);
+
+    // A server/virtual screen has no local block and no trustworthy native
+    // bound left, so no session starts at all.
+    FakeDimension dimension(reinterpret_cast<void*>(0x1));
+    FakePlayer player(&dimension);
+    FakeClient client(&player);
+    g_client = &client;
+
+    ChestStealerModule unidentified;
+    unidentified.onInit();
+    unidentified.setMasterEnabled(true);
+    const std::size_t readsBefore = screen.stackCalls.size();
+    bedrocktools::events::ScreenStateEvent serverScreen{
+        bedrocktools::events::ScreenKind::Container,
+        bedrocktools::events::ScreenPhase::Opened,
+        controller.ptr()};
+    bedrocktools::events::bus().publish(serverScreen);
+    assert(!unidentified.m_active);
+    assert(screen.stackCalls.size() == readsBefore); // the screen was not probed
+
+    std::cout << "[PASS] unverified build takes no offset-derived path\n";
+}
+
+void testUnverifiedBuildStillStealsFromAnIdentifiedBlock() {
+    resetGame();
+    clearWorld();
+    g_gameVersion = "1.26.66.2";
+
+    FakeItem dirt = makeItem();
+    FakeScreen screen;
+    FakeScreen::current = &screen;
+    screen.slots[0].set(dirt, "minecraft:dirt", 2);
+
+    // No manager map is usable on this build, so the only bound left is the
+    // storage block the player opened - which comes from the world, not from
+    // the container UI layout.
+    FakeManager manager;
+    FakeContainerModel model(27);
+    FakeContainerController containerController(&model);
+    manager.setCollections({{"container_items", &containerController}});
+    FakeScreenController controller(&manager);
+
+    FakeDimension dimension(reinterpret_cast<void*>(0x1));
+    FakePlayer player(&dimension);
+    FakeClient client(&player);
+    g_client = &client;
+    const bedrocktools::sdk::BlockPos hopper{4, 70, -2};
+    setBlock(hopper, "minecraft:hopper");
+
+    ChestStealerModule module;
+    module.onInit();
+    module.setMasterEnabled(true);
+
+    bedrocktools::events::GameModeActionEvent action(
+        bedrocktools::events::GameModeType::SurvivalMode,
+        bedrocktools::events::GameModeAction::UseItemOn,
+        nullptr,
+        false,
+        false,
+        &hopper);
+    bedrocktools::events::bus().publish(action);
+    bedrocktools::events::ScreenStateEvent opened{
+        bedrocktools::events::ScreenKind::Container,
+        bedrocktools::events::ScreenPhase::Opened,
+        controller.ptr()};
+    bedrocktools::events::bus().publish(opened);
+
+    assert(module.m_active);
+    assert(module.m_slots == 5); // the hopper's own grid, not the model's 27
+    assert(module.m_boundsExact);
+    assert(module.m_sessionIdentified);
+
+    // The quick-move itself is resolved by signature, not by an offset, so it
+    // still runs; only the layout-derived parts were dropped.
+    module.m_nextStepAt = {};
+    module.step();
+    assert((screen.autoPlaceCalls == std::vector<int>{0}));
+    assert(manager.closeCalls == 0);
+
+    std::cout << "[PASS] unverified build still steals from an identified block\n";
+}
+
 } // namespace
 
 int main() {
@@ -855,6 +1006,8 @@ int main() {
     testLocalIdentificationAndBoundedSession();
     testAutoCloseUsesManagerThenGatedKeyFallback();
     testBoundedStealMovesAndRefusal();
+    testUnverifiedBuildTakesNoOffsetDerivedPath();
+    testUnverifiedBuildStillStealsFromAnIdentifiedBlock();
     bedrocktools::events::bus().clear();
     std::cout << "All ChestStealer host tests passed\n";
     return 0;

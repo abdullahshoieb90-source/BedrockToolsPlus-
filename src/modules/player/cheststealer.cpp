@@ -6,8 +6,10 @@
 
 #include <bedrocktools/events/EventBus.hpp>
 #include <bedrocktools/memory/Signatures.hpp>
+#include <bedrocktools/sdk/GameBuild.hpp>
 #include <bedrocktools/sdk/Memory.hpp>
 #include <bedrocktools/sdk/Offsets.hpp>
+#include <bedrocktools/sdk/SafeMemory.hpp>
 #include <bedrocktools/sdk/client/ContainerScreenController.hpp>
 #include <bedrocktools/sdk/render/Block.hpp>
 #include <bedrocktools/sdk/world/Actor.hpp>
@@ -21,12 +23,20 @@
 #include <string>
 #include <string_view>
 
+#if defined(__ANDROID__)
+#include <android/log.h>
+#define CHESTSTEALER_LOG(...) __android_log_print(ANDROID_LOG_INFO, "ChestStealer", __VA_ARGS__)
+#else
+#define CHESTSTEALER_LOG(...) ((void)0)
+#endif
+
 namespace {
 
 using Clock = std::chrono::steady_clock;
 using TimePoint = Clock::time_point;
 
 namespace off = bedrocktools::sdk::offsets;
+namespace mem = bedrocktools::sdk::safemem;
 
 using bedrocktools::sdk::BlockPos;
 using bedrocktools::sdk::ContainerScreenController;
@@ -289,10 +299,15 @@ StorageBlock classifyStorageBlock(std::string_view rawName) {
 void* localPlayer() {
     void* client = bedrocktools::core::gamehooks::clientInstance();
     if (!client) return nullptr;
-    auto** vtable = *reinterpret_cast<void***>(client);
-    if (!vtable) return nullptr;
-    const auto getLocalPlayer = vtable[off::VTable::ClientInstanceGetLocalPlayer];
-    if (!getLocalPlayer) return nullptr;
+    void** vtable = nullptr;
+    if (!mem::read(client, 0, vtable)) return nullptr;
+    void* getLocalPlayer = nullptr;
+    if (!mem::read(vtable, off::VTable::ClientInstanceGetLocalPlayer * sizeof(void*),
+                   getLocalPlayer)) {
+        return nullptr;
+    }
+    // Never jump through a vtable slot that is not executable game code.
+    if (!mem::isGameCode(getLocalPlayer)) return nullptr;
     return reinterpret_cast<void* (*)(void*)>(getLocalPlayer)(client);
 }
 
@@ -301,35 +316,53 @@ using BlockSourceGetBlockFn = const void* (*)(void*, const BlockPos*, int);
 // The address is cached by the memory module, so the lookup is a table read;
 // the static keeps the cast out of the hot path anyway.
 BlockSourceGetBlockFn getBlockFunction() {
-    static BlockSourceGetBlockFn function = reinterpret_cast<BlockSourceGetBlockFn>(
-        bedrocktools::memory::resolve(bedrocktools::memory::SignatureId::BlockSourceGetBlock));
+    static BlockSourceGetBlockFn function = [] () -> BlockSourceGetBlockFn {
+        const auto address = bedrocktools::memory::resolve(
+            bedrocktools::memory::SignatureId::BlockSourceGetBlock);
+        if (address == 0) return nullptr;
+        if (!mem::isGameCode(reinterpret_cast<const void*>(address))) return nullptr;
+        return reinterpret_cast<BlockSourceGetBlockFn>(address);
+    }();
     return function;
 }
 
 // The block at one position, or null when the position sits in a region that is
 // not loaded (unloaded chunks must not be read).
-const bedrocktools::sdk::Block* blockAt(bedrocktools::sdk::Actor* player, const BlockPos& position) {
+const void* blockAt(bedrocktools::sdk::Actor* player, const BlockPos& position) {
     const auto getBlock = getBlockFunction();
     if (!player || !getBlock) return nullptr;
-    auto* dimension = player->dimension();
-    if (!dimension) return nullptr;
-    auto* region = dimension->blockSource();
-    if (!region) return nullptr;
+    void* dimension = nullptr;
+    if (!mem::read(player, off::Actor::mDimension, dimension) || !dimension) return nullptr;
+    void* region = nullptr;
+    if (!mem::read(dimension, off::Dimension::mBlockSource, region) || !region) return nullptr;
     const void* block = getBlock(region, &position, 0);
-    if (!block) return nullptr;
-    const auto* named = static_cast<const bedrocktools::sdk::Block*>(block);
-    if (reinterpret_cast<std::uintptr_t>(named->blockType()) < 0x1000) return nullptr;
-    return named;
+    if (!mem::plausibleAddress(block, sizeof(void*))) return nullptr;
+    return block;
 }
 
 // The name of the block at one position, or an empty string when it cannot be
 // read.
+//
+// Every hop of Block -> BlockType -> NameInfo -> HashedString::mString is a
+// field offset taken from one game build. They are followed with checked reads
+// so a build that moved them yields no name (and therefore no session) instead
+// of faulting on a pointer that means something else there.
 std::string blockNameAt(bedrocktools::sdk::Actor* player, const BlockPos& position) {
-    const auto* block = blockAt(player, position);
+    const void* block = blockAt(player, position);
     if (!block) return {};
-    const std::string* fullName = block->fullName();
-    if (!fullName || !fullName->data() || fullName->empty() || fullName->size() > kMaxNameLength) return {};
-    return toLower(*fullName);
+
+    const void* blockType = nullptr;
+    if (!mem::read(block, off::Block::mBlockType, blockType) ||
+        !mem::plausibleAddress(blockType, sizeof(void*))) {
+        return {};
+    }
+
+    const auto* hashedName = reinterpret_cast<const std::byte*>(blockType) +
+                             off::BlockType::mNameInfo + off::NameInfo::mFullName +
+                             off::HashedString::mString;
+    std::string fullName;
+    if (!mem::readStdString(hashedName, fullName, kMaxNameLength) || fullName.empty()) return {};
+    return toLower(fullName);
 }
 
 // Is the block at this position a container this module empties? On the way out
@@ -708,6 +741,12 @@ void ChestStealerModule::onScreenState(const bedrocktools::events::ScreenStateEv
             slots = blockSlots;
             exactBounds = true;
         }
+    } else if (!bedrocktools::sdk::containerAbiTrusted()) {
+        // No local storage block, and this game build is not one the container
+        // offsets were derived from, so the native manager cannot supply a
+        // bound either. There is nothing left that says how many slots this
+        // screen has - do not probe it.
+        return;
     } else if (nativeBounds.accessible()) {
         slots = nativeBounds.slots;
         exactBounds = nativeBounds.exact;
@@ -760,6 +799,17 @@ void ChestStealerModule::onScreenState(const bedrocktools::events::ScreenStateEv
     }
 
     m_nextStepAt = Clock::now();
+
+    // One line per session, so a crash report or a "it does nothing" report
+    // says which build was detected and which bound the session is running
+    // on, instead of having to guess.
+    const bedrocktools::sdk::GameBuild build = bedrocktools::sdk::currentGameBuild();
+    CHESTSTEALER_LOG(
+        "session: build %d.%d.%d.%d (known=%d, container ABI verified=%d), slots=%d exact=%d, "
+        "local block=%d, identified=%d",
+        build.major, build.minor, build.patch, build.revision, build.known ? 1 : 0,
+        bedrocktools::sdk::containerAbiTrusted() ? 1 : 0, m_slots, m_boundsExact ? 1 : 0,
+        blockSlots, m_sessionIdentified ? 1 : 0);
 }
 
 void ChestStealerModule::onUpdate() {

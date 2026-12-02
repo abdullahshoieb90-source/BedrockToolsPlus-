@@ -157,16 +157,33 @@ The sound is a purely client-side overlay: the victim's own hurt sound is not ca
 - **Best Armor Only** (on by default) takes only the strongest piece of each armor slot: material first (leather … netherite, with an addon's own set ranking above the vanilla ones), then total durability, then the durability left. What a container showed and what it already handed over is remembered per container (its position and dimension), so reopening the same chest does not work its way down the leftovers — only a genuinely stronger find is taken. **Armor Upgrade Only** (off by default) additionally leaves behind anything that is not better than what you are already wearing.
 - **Auto Close** (on by default) closes the container once no item of the enabled categories is left. It asks the game's own container manager to close the screen first; only when that is unavailable does it fall back to the launcher's Back key, which is dispatched on the Android UI thread and refused anywhere else rather than risking a call from the game thread.
 
+### Game builds
+
+Field offsets and vtable slot numbers are read out of one specific `libminecraftpe.so`. On another build the same number points at something else — and while *reading* a wrong offset only gives a wrong value, *calling* a wrong vtable slot jumps into whatever sits there and takes the game down. Chest Stealer therefore checks which build is running (`include/bedrocktools/sdk/GameBuild.hpp`) and only uses the layout-derived paths on a build whose layout was actually read, currently **1.26.60.x**. Every deduced code pointer is additionally required to be an executable address inside the game library before it is called.
+
+On any other build — including **1.26.66** — the module runs in a reduced mode instead of guessing:
+
+| | 1.26.60.x | other builds (e.g. 1.26.66) |
+|---|---|---|
+| Container size from the game's manager/model | yes | not read (no manager, model or map access) |
+| Slot bound | game's size, intersected with the block you opened | the block you opened only |
+| Server-opened / virtual screens with no block | allowed, bounded | **no session** — nothing says how big the screen is |
+| Moving stacks (quick-move) and reading them | yes | yes — these are byte-pattern lookups, not offsets |
+| Durability in the armor comparison | yes | unknown (material and names still apply) |
+| Auto Close | game's own container manager | launcher Back key only |
+
+Each session logs one line under the `ChestStealer` tag with the detected build, the slot bound and where it came from, so a report of "it crashed" or "it does nothing" can be read instead of guessed. Supporting a new build properly means re-deriving the offsets for it and adding it to `kContainerAbiVerifiedBuilds` — listing a version in `levimod.json` does not make its layout verified.
+
 Limits worth knowing: every move is a *request*. The server decides whether it happens, so the module only treats a move as done when the container actually changed, skips a slot that refused, and ends the session once every matching slot has refused. The number of slots it touches is bounded by the container size the game reports when it can be read, and by a conservative cap when it cannot. Nothing is taken while the module is disabled, and closing the screen yourself ends the session immediately.
 
-The module's logic (categories, armor comparison and memory, bounded scanning, refusal handling and the Auto Close order) is covered by `tests/cheststealer_test.cpp`, and the Android key fallback by `tests/keyinjection_test.cpp`. Both run on the host; the native offsets they stand on still need a check against your game build.
+The module's logic (categories, armor comparison and memory, bounded scanning, refusal handling, the Auto Close order and the reduced mode on an unverified build) is covered by `tests/cheststealer_test.cpp`, the build gate and memory guards by `tests/gamebuild_test.cpp`, and the Android key fallback by `tests/keyinjection_test.cpp`. Both run on the host; the native offsets they stand on still need a check against your game build.
 
 ## System Requirements
 
 - Android 9 or newer
 - 64-bit ARM device (`arm64-v8a`)
 - [LeviLauncher](https://github.com/LiteLDev/LeviLaunchroid)
-- Minecraft Bedrock **1.26.50** (`1.26.50.4`) — the version declared in `levimod.json`; other builds may work but are untested
+- Minecraft Bedrock **1.26.60.x** — the build the offsets and signatures were derived from. `levimod.json` also declares **1.26.66.x**: the mod loads there, and Chest Stealer degrades to its reduced mode (see above) instead of calling into a layout nobody verified. Other modules still use 1.26.60 offsets on such a build and may misbehave
 
 ## Installation
 

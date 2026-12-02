@@ -98,7 +98,15 @@ class ModuleScopeTest(unittest.TestCase):
         manifest = json.loads((ROOT / "levimod.json").read_text())
         self.assertEqual(manifest["id"], "bedrocktoolsplus")
         self.assertEqual(manifest["version"], "1.5.9")
-        self.assertEqual(manifest["minecraft_versions"], ["1.26.60.X"])
+        self.assertEqual(manifest["minecraft_versions"], ["1.26.60.X", "1.26.66.X"])
+        # Only builds whose layout was actually read may enable the
+        # offset-derived container paths; the manifest listing a build is not
+        # the same claim (see include/bedrocktools/sdk/GameBuild.hpp).
+        gate = (ROOT / "include/bedrocktools/sdk/GameBuild.hpp").read_text()
+        verified = re.search(r"kContainerAbiVerifiedBuilds\[\] = \{(.*?)\};", gate, re.S)
+        self.assertIsNotNone(verified)
+        self.assertEqual(re.findall(r"\{\s*(\d+),\s*(\d+),\s*(\d+)\s*\}", verified.group(1)),
+                         [("1", "26", "60")])
         version = (ROOT / "include/bedrocktools/Version.hpp").read_text()
         self.assertIn('Version = "1.5.9"', version)
 
