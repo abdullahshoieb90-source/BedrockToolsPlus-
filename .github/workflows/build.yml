@@ -30,3 +30,33 @@ jobs:
           name: BedrockToolsPlus-levipack
           path: build/android/arm64-v8a/release/BedrockToolsPlus.levipack
           if-no-files-found: error
+
+      - uses: actions/upload-artifact@v5
+        with:
+          name: TrajectoryPreview-levipack
+          path: build/android/arm64-v8a/release/TrajectoryPreview.levipack
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v5
+        with:
+          name: ItemHighlighter-levipack
+          path: build/android/arm64-v8a/release/ItemHighlighter.levipack
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v5
+        with:
+          name: BetterF3-levipack
+          path: build/android/arm64-v8a/release/BetterF3.levipack
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v5
+        with:
+          name: ImmersivePortals-levipack
+          path: build/android/arm64-v8a/release/ImmersivePortals.levipack
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v5
+        with:
+          name: AutoArmor-levipack
+          path: build/android/arm64-v8a/release/AutoArmor.levipack
+          if-no-files-found: error

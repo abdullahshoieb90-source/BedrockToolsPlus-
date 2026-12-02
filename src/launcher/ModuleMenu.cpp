@@ -1,6 +1,7 @@
 #include "ModuleMenu.hpp"
 #include "ExternalButtonRefresh.hpp"
 #include "modules/ModuleRegistry.hpp"
+#include "modules/misc/autobow_aim.hpp"
 #include "modules/visual/hitrange_geometry.hpp"
 #include "config/ConfigManager.hpp"
 #include <pl/ModMenu.hpp>
@@ -212,6 +213,21 @@ void registerModulesWithLauncher() {
                     if (kLower.find("cps") != std::string::npos) {
                         minVal = 1;
                         maxVal = 30;
+                    } else if (kLower == "renderdepth") {
+                        minVal = 6;
+                        maxVal = 28;
+                    } else if (kLower == "portalrange") {
+                        minVal = 8;
+                        maxVal = 40;
+                    } else if (kLower == "maxportals") {
+                        minVal = 1;
+                        maxVal = 6;
+                    } else if (kLower == "equipdelayms") {
+                        minVal = 0;
+                        maxVal = 1000;
+                    } else if (kLower == "mindurabilitypercent") {
+                        minVal = 0;
+                        maxVal = 50;
                     } else if (kLower.find("time") != std::string::npos) {
                         maxVal = 24000;
                     } else if (kLower.find("red") != std::string::npos ||
@@ -269,6 +285,18 @@ void registerModulesWithLauncher() {
                     // command buttons.
                     minVal = 0.5f;
                     maxVal = 2.0f;
+                } else if (kLower == "fontscale") {
+                    // BetterF3 text scale multiplier.
+                    minVal = 0.5f;
+                    maxVal = 2.5f;
+                } else if (kLower == "animationspeed") {
+                    // BetterF3 slide-in/slide-out speed multiplier.
+                    minVal = 0.2f;
+                    maxVal = 3.0f;
+                } else if (kLower == "portalshimmer") {
+                    // Immersive Portals glass shimmer intensity (0 = crystal clear).
+                    minVal = 0.0f;
+                    maxVal = 0.4f;
                 } else if (kLower.find("scale") != std::string::npos) {
                     minVal = 0.1f;
                     maxVal = 5.0f;
@@ -284,6 +312,14 @@ void registerModulesWithLauncher() {
                            kLower.find("posx") != std::string::npos ||
                            kLower.find("posy") != std::string::npos) {
                     maxVal = 2000.0f;
+                } else if (kLower == "maxrange") {
+                    // AutoBow targeting range in blocks.
+                    minVal = autobow::minRange;
+                    maxVal = autobow::maxRange;
+                } else if (kLower == "fovangle") {
+                    // AutoBow cone half-angle in degrees (180 = full 360 surround).
+                    minVal = autobow::minFovAngle;
+                    maxVal = autobow::maxFovAngle;
                 } else if (kLower.find("fov") != std::string::npos) {
                     minVal = 1.0f;
                     maxVal = 179.0f;

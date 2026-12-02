@@ -41,11 +41,18 @@ for source in "${root}"/tests/*_test.cpp; do
         jumpcircle_test|damagecircle_test|hitrange_test)
             extra+=(-I "${root}/tests/fakepl" -I "${root}/tests/fakejson")
             ;;
-        paperdoll_test)
+        tradecycling_policy_test)
+            extra+=(-pthread)
+            ;;
+        autofishing_module_test)
+            extra+=(-I "${root}/tests/fakejson" -pthread)
+            extra_srcs+=("${root}/src/modules/misc/autofishing.cpp")
+            ;;
+        paperdoll_test|autobow_test|autoarmor_test|trajectory_test|itemhighlighter_test|betterf3_test|chest_diagnostics_test)
             extra+=(-I "${root}/tests/fakepl" -I "${root}/tests/fakejson")
             extra_srcs+=("${root}/src/core/events/Events.cpp")
             ;;
-        blockoutline_test)
+        blockoutline_test|immersiveportals_test)
             # Includes the production renderer with host substitutes for the
             # preloader hook API and the small JSON surface used by configs.
             extra+=(-I "${root}/tests/fakepl" -I "${root}/tests/fakejson")

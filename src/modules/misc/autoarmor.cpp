@@ -1,0 +1,1435 @@
+#include "autoarmor.hpp"
+
+#include "core/memory/Hooks.hpp"
+#include <bedrocktools/events/EventBus.hpp>
+#include <bedrocktools/events/LocalPlayerTickEvent.hpp>
+#include <bedrocktools/events/ScreenStateEvent.hpp>
+#include <bedrocktools/memory/Signatures.hpp>
+#include <bedrocktools/sdk/Offsets.hpp>
+#include <pl/memory/Vtable.hpp>
+
+#if __has_include(<entt/entt.hpp>)
+#include <bedrocktools/sdk/input/MoveInput.hpp>
+#include <bedrocktools/sdk/world/EquipmentComponent.hpp>
+#define BEDROCKTOOLS_AUTOARMOR_USE_ENTT 1
+#endif
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+#include <string>
+#include <string_view>
+
+#if defined(__linux__) || defined(__ANDROID__)
+#include <sys/syscall.h>
+#include <sys/uio.h>
+#include <unistd.h>
+#endif
+
+AutoArmorModule* g_autoArmorMod = nullptr;
+
+namespace {
+
+namespace off = bedrocktools::sdk::offsets;
+namespace aa = bedrocktools::autoarmor;
+
+constexpr const char* kMinecraftLibrary = "libminecraftpe.so";
+// Strip ARM64 TBI / Android Scudo / MTE pointer tag bits [63:56].
+constexpr std::uintptr_t kTbiAddressMask = 0x00FFFFFFFFFFFFFFULL;
+constexpr std::size_t kMaxContainerSlots = 64;
+constexpr std::size_t kMaxEnchantEntries = 32;
+constexpr std::uint64_t kContainerTickStaleMs = 350ULL;
+constexpr std::uint32_t kHandSlotMainhand = 0u;
+
+// Exact Android ARM64 libc++ std::string (24 bytes) layout, verified from
+// HumanoidArmorItem[95] (0x107A088C) and ContainerManagerController[9] (0x1012C714):
+//   SSO  (len <= 22): byte[0] = (len << 1), byte[1..len] = chars, byte[len+1] = '\0'
+//   Long (len >  22): qword[0] = ((len + 1) | 1), qword[1] = len, qword[2] = const char*
+// Non-owning for >22-byte static literals so there is ZERO cross-allocator coupling
+// with libminecraftpe.so (ContainerManagerController takes `const SlotData&` read-only).
+struct alignas(8) LibcxxStringBox {
+    std::uint8_t raw[24]{};
+
+    explicit LibcxxStringBox(std::string_view literal) noexcept {
+        if (literal.size() <= 22) {
+            raw[0] = static_cast<std::uint8_t>(literal.size() << 1);
+            if (!literal.empty()) {
+                std::memcpy(raw + 1, literal.data(), literal.size());
+            }
+            raw[1 + literal.size()] = 0;
+        } else {
+            const std::uint64_t capWord = (static_cast<std::uint64_t>(literal.size() + 1) | 1ULL);
+            const std::uint64_t sizeWord = static_cast<std::uint64_t>(literal.size());
+            const std::uint64_t ptrWord = reinterpret_cast<std::uintptr_t>(literal.data());
+            std::memcpy(raw + 0, &capWord, sizeof(capWord));
+            std::memcpy(raw + 8, &sizeWord, sizeof(sizeWord));
+            std::memcpy(raw + 16, &ptrWord, sizeof(ptrWord));
+        }
+    }
+};
+
+struct BedrockSlotData {
+    LibcxxStringBox collectionName;
+    int collectionIndex = 0;
+    int _pad = 0;
+
+    BedrockSlotData(std::string_view name, int index) noexcept
+        : collectionName(name), collectionIndex(index), _pad(0) {}
+};
+
+static_assert(sizeof(LibcxxStringBox) == 0x18);
+static_assert(offsetof(BedrockSlotData, collectionIndex) == off::Inventory::SlotDataCollectionIndex);
+static_assert(sizeof(BedrockSlotData) == 0x20);
+
+struct NbtTreeKey {
+    const char* data;
+    std::size_t len;
+};
+
+using NbtTreeFindFn = void* (*)(void* treeRoot, const NbtTreeKey* key);
+using ItemStackBaseGetRawNameIdFn = std::string (*)(void* stack);
+using ItemStackBaseGetDamageValueFn = short (*)(void* stack);
+using ItemGetMaxDamageFn = short (*)(void* item);
+using ItemGetDescriptionIdFn = const std::string& (*)(const void* item);
+using PlayerGetItemUseDurationFn = int (*)(void* player);
+using GameModeUseItemFn = bool (*)(void* gameMode, void* itemStack, std::uint32_t handSlot);
+
+using ContainerScreenTickFn = std::uint32_t (*)(void* screenController);
+using ContainerManagerCloseFn = void (*)(void* manager);
+using ContainerManagerGetTakeableFn = const void* (*)(void* manager, const BedrockSlotData& slot);
+using ContainerManagerHandleTakeAllFn = bool (*)(void* manager, const BedrockSlotData& dst, const BedrockSlotData& src);
+using ContainerManagerHandlePlaceOneFn = bool (*)(void* manager, const BedrockSlotData& src, const BedrockSlotData& dst);
+using ContainerManagerHandleSwapFn = bool (*)(void* manager, const BedrockSlotData& slotA, const BedrockSlotData& slotB);
+
+// Resolved game function pointers.
+NbtTreeFindFn s_nbtTreeFind = nullptr;
+ItemStackBaseGetRawNameIdFn s_getRawNameId = nullptr;
+ItemStackBaseGetDamageValueFn s_getDamageValue = nullptr;
+std::uintptr_t s_craftingManagerDtor = 0;
+std::uintptr_t s_baseManagerDtor = 0;
+std::uintptr_t s_gameModeUseItemFn = 0;
+std::uintptr_t s_survivalModeUseItemFn = 0;
+
+// Native container screen / manager hooks.
+ContainerScreenTickFn s_containerTickOrig = nullptr;
+ContainerScreenTickFn s_craftingTickOrig = nullptr;
+ContainerManagerCloseFn s_containerCloseOrig = nullptr;
+bedrocktools::hooks::Handle s_containerTickHook = nullptr;
+bedrocktools::hooks::Handle s_craftingTickHook = nullptr;
+bedrocktools::hooks::Handle s_containerCloseHook = nullptr;
+
+thread_local bool s_inContainerTick = false;
+
+AutoArmorModule::ClockFn s_clockOverride = nullptr;
+AutoArmorModule::ArmorContainerFn s_armorContainerOverride = nullptr;
+
+struct RuntimeState {
+    void* trackedPlayer = nullptr;
+    std::size_t gameModeOffset = 0;
+    bool gameModeScanDone = false;
+    int containerDepth = 0;
+    int chatDepth = 0;
+    bool sawContainerTick = false;
+    std::uint64_t lastContainerTickMs = 0;
+    void* activeScreenController = nullptr;
+    void* activeManager = nullptr;
+    void* rejectedManager = nullptr;
+    aa::CooldownTracker cooldown{};
+    aa::HotbarEquipStateMachine hotbarSm{};
+};
+
+std::mutex s_stateMutex;
+RuntimeState s_state{};
+
+std::uint64_t steadyNowMs() noexcept {
+    if (s_clockOverride) return s_clockOverride();
+    const auto now = std::chrono::steady_clock::now().time_since_epoch();
+    return static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(now).count());
+}
+
+std::uintptr_t untagAddress(const void* ptr) noexcept {
+    return reinterpret_cast<std::uintptr_t>(ptr) & kTbiAddressMask;
+}
+
+std::uintptr_t untagAddress(std::uintptr_t addr) noexcept {
+    return addr & kTbiAddressMask;
+}
+
+bool isValidPtr(const void* ptr) noexcept {
+    return untagAddress(ptr) >= 0x10000ULL;
+}
+
+template <typename T>
+bool safeReadProbe(const void* source, T& destination) noexcept {
+    const std::uintptr_t addr = untagAddress(source);
+    if (addr < 0x10000ULL || (addr % alignof(T)) != 0) return false;
+#if defined(__linux__) || defined(__ANDROID__)
+    iovec local{&destination, sizeof(T)};
+    iovec remote{reinterpret_cast<void*>(addr), sizeof(T)};
+    const long n = ::syscall(__NR_process_vm_readv, ::getpid(), &local, 1, &remote, 1, 0L);
+    return n == static_cast<long>(sizeof(T));
+#else
+    std::memcpy(&destination, reinterpret_cast<const void*>(addr), sizeof(T));
+    return true;
+#endif
+}
+
+template <typename T>
+bool readValue(const void* source, T& destination) noexcept {
+    if (!isValidPtr(source)) return false;
+    std::memcpy(&destination, source, sizeof(T));
+    return true;
+}
+
+template <typename T>
+bool readField(const void* object, std::size_t offset, T& destination) noexcept {
+    if (!isValidPtr(object)) return false;
+    const auto* base = static_cast<const std::byte*>(object);
+    std::memcpy(&destination, base + offset, sizeof(T));
+    return true;
+}
+
+template <typename T>
+bool writeField(void* object, std::size_t offset, const T& value) noexcept {
+    if (!isValidPtr(object)) return false;
+    auto* base = static_cast<std::byte*>(object);
+    std::memcpy(base + offset, &value, sizeof(T));
+    return true;
+}
+
+void** readVtable(const void* object) noexcept {
+    void** vtable = nullptr;
+    if (!readValue(object, vtable) || !isValidPtr(vtable)) return nullptr;
+    return vtable;
+}
+
+void* readVtableSlot(const void* object, std::size_t slot) noexcept {
+    void** vtable = readVtable(object);
+    if (!vtable) return nullptr;
+    void* fn = nullptr;
+    if (!readValue(vtable + slot, fn) || !isValidPtr(fn)) return nullptr;
+    return fn;
+}
+
+bool isActorRemoved(const void* actor) noexcept {
+    std::uint8_t removed = 0;
+    if (!readField(actor, off::Actor::mRemoved, removed)) return true;
+    return removed != 0;
+}
+
+void ensureSignaturesResolved() noexcept {
+    if (!s_nbtTreeFind) {
+        s_nbtTreeFind = reinterpret_cast<NbtTreeFindFn>(
+            bedrocktools::memory::resolve(bedrocktools::memory::SignatureId::NbtTreeFind));
+    }
+    if (!s_getRawNameId) {
+        s_getRawNameId = reinterpret_cast<ItemStackBaseGetRawNameIdFn>(
+            bedrocktools::memory::resolve(bedrocktools::memory::SignatureId::ItemStackBaseGetRawNameId));
+    }
+    if (!s_getDamageValue) {
+        s_getDamageValue = reinterpret_cast<ItemStackBaseGetDamageValueFn>(
+            bedrocktools::memory::resolve(bedrocktools::memory::SignatureId::ItemStackBaseGetDamageValue));
+    }
+    if (!s_craftingManagerDtor) {
+        s_craftingManagerDtor = pl::memory::resolveVtableFunction(
+            "34CraftingContainerManagerController", 0, kMinecraftLibrary);
+    }
+    if (!s_baseManagerDtor) {
+        s_baseManagerDtor = pl::memory::resolveVtableFunction(
+            "26ContainerManagerController", 0, kMinecraftLibrary);
+    }
+    if (!s_gameModeUseItemFn) {
+        s_gameModeUseItemFn = pl::memory::resolveVtableFunction(
+            "8GameMode", off::VTable::GameModeUseItem, kMinecraftLibrary);
+    }
+    if (!s_survivalModeUseItemFn) {
+        s_survivalModeUseItemFn = pl::memory::resolveVtableFunction(
+            "12SurvivalMode", off::VTable::GameModeUseItem, kMinecraftLibrary);
+    }
+}
+
+void* findNbtNode(void* compound, const char* keyName, std::size_t keyLen, std::uint32_t& outType) noexcept {
+    if (!s_nbtTreeFind || !isValidPtr(compound) || !keyName || keyLen == 0) return nullptr;
+    auto* base = static_cast<std::byte*>(compound);
+    const NbtTreeKey key{keyName, keyLen};
+    void* node = s_nbtTreeFind(base + off::ShulkerPreview::CompoundTagTreeRoot, &key);
+    if (!isValidPtr(node) || node == base + off::ShulkerPreview::CompoundTagTreeEnd) return nullptr;
+    if (!readField(node, off::ShulkerPreview::NbtNodeType, outType)) return nullptr;
+    return node;
+}
+
+bool readNbtInteger(void* node, std::uint32_t nodeType, int& outValue) noexcept {
+    if (!isValidPtr(node)) return false;
+    if (nodeType == 1u) { // ByteTag
+        std::int8_t v = 0;
+        if (!readField(node, off::ShulkerPreview::NbtNodeNumericValue, v)) return false;
+        outValue = static_cast<int>(v);
+        return true;
+    }
+    if (nodeType == 2u) { // ShortTag
+        std::int16_t v = 0;
+        if (!readField(node, off::ShulkerPreview::NbtNodeNumericValue, v)) return false;
+        outValue = static_cast<int>(v);
+        return true;
+    }
+    if (nodeType == 3u) { // IntTag
+        std::int32_t v = 0;
+        if (!readField(node, off::ShulkerPreview::NbtNodeNumericValue, v)) return false;
+        outValue = static_cast<int>(v);
+        return true;
+    }
+    return false;
+}
+
+std::string normalizeDescriptionId(std::string_view desc) {
+    // Converts "item.diamond_helmet.name" or "tile.carved_pumpkin.name" -> "diamond_helmet" / "carved_pumpkin".
+    if (desc.size() > 5 && desc.substr(0, 5) == "item.") {
+        desc.remove_prefix(5);
+    } else if (desc.size() > 5 && desc.substr(0, 5) == "tile.") {
+        desc.remove_prefix(5);
+    }
+    if (desc.size() > 5 && desc.substr(desc.size() - 5) == ".name") {
+        desc.remove_suffix(5);
+    }
+    return std::string(desc);
+}
+
+std::string readStackRawName(void* stack, void* item) {
+    if (s_getRawNameId) {
+        const std::string raw = s_getRawNameId(stack);
+        if (!raw.empty() && raw.size() <= 128) return raw;
+    }
+    if (void* descFn = readVtableSlot(item, off::Inventory::ItemGetDescriptionIdVtableIndex)) {
+        const std::string& desc = reinterpret_cast<ItemGetDescriptionIdFn>(descFn)(item);
+        if (!desc.empty() && desc.size() <= 128) {
+            return normalizeDescriptionId(desc);
+        }
+    }
+    return {};
+}
+
+int readStackDamage(void* stack) noexcept {
+    if (!isValidPtr(stack)) return 0;
+    if (s_nbtTreeFind) {
+        void* compound = nullptr;
+        if (!readField(stack, off::ShulkerPreview::ItemStackBaseUserData, compound) ||
+            !isValidPtr(compound)) {
+            return 0;
+        }
+        std::uint32_t dmgType = 0;
+        void* dmgNode = findNbtNode(compound, "Damage", 6, dmgType);
+        if (!dmgNode) return 0;
+        int dmg = 0;
+        if (readNbtInteger(dmgNode, dmgType, dmg)) {
+            return std::max(0, dmg);
+        }
+        return 0;
+    }
+    if (s_getDamageValue) {
+        return std::max(0, static_cast<int>(s_getDamageValue(stack)));
+    }
+    return 0;
+}
+
+void readStackEnchants(void* stack, aa::ArmorEnchants& outEnchants) noexcept {
+    if (!s_nbtTreeFind || !isValidPtr(stack)) return;
+    void* compound = nullptr;
+    if (!readField(stack, off::ShulkerPreview::ItemStackBaseUserData, compound) ||
+        !isValidPtr(compound)) {
+        return;
+    }
+
+    std::uint32_t enchType = 0;
+    void* enchNode = findNbtNode(compound, "ench", 4, enchType);
+    if (!enchNode || enchType != 9u) return; // Tag::Type::List == 9
+
+    std::uintptr_t vecBegin = 0;
+    std::uintptr_t vecEnd = 0;
+    if (!readField(enchNode, off::ShulkerPreview::NbtNodeNumericValue, vecBegin) ||
+        !readField(enchNode, off::ShulkerPreview::NbtNodeNumericValue + sizeof(void*), vecEnd)) {
+        return;
+    }
+    if (!isValidPtr(reinterpret_cast<const void*>(vecBegin)) || vecEnd < vecBegin) return;
+    const std::uintptr_t byteSpan = vecEnd - vecBegin;
+    if (byteSpan == 0 || (byteSpan % sizeof(void*)) != 0) return;
+
+    const std::size_t count = std::min(static_cast<std::size_t>(byteSpan / sizeof(void*)), kMaxEnchantEntries);
+    for (std::size_t i = 0; i < count; ++i) {
+        void* entryCompound = nullptr;
+        if (!readValue(reinterpret_cast<const void*>(vecBegin + i * sizeof(void*)), entryCompound) ||
+            !isValidPtr(entryCompound)) {
+            continue;
+        }
+        std::uint32_t idType = 0;
+        void* idNode = findNbtNode(entryCompound, "id", 2, idType);
+        int enchId = -1;
+        if (!idNode || !readNbtInteger(idNode, idType, enchId)) continue;
+
+        int enchLvl = 1;
+        std::uint32_t lvlType = 0;
+        if (void* lvlNode = findNbtNode(entryCompound, "lvl", 3, lvlType)) {
+            int parsedLvl = 0;
+            if (readNbtInteger(lvlNode, lvlType, parsedLvl) && parsedLvl > 0) {
+                enchLvl = parsedLvl;
+            }
+        }
+        outEnchants.applyEnchant(enchId, enchLvl);
+    }
+}
+
+bool isStackNonEmpty(const void* stack, void*& outItem) noexcept {
+    outItem = nullptr;
+    if (!isValidPtr(stack)) return false;
+    std::uint8_t validFlag = 0;
+    std::uint8_t count = 0;
+    if (!readField(stack, off::Inventory::ItemStackValid, validFlag) || validFlag == 0) return false;
+    if (!readField(stack, off::Inventory::ItemStackCount, count) || count == 0) return false;
+    void* counter = nullptr;
+    if (!readField(stack, off::Inventory::ItemStackItemCounter, counter) || !isValidPtr(counter)) return false;
+    void* item = nullptr;
+    if (!readField(counter, off::ShulkerPreview::SharedCounterPointer, item) || !isValidPtr(item)) return false;
+    outItem = item;
+    return true;
+}
+
+aa::ArmorPiece inspectItemStack(const void* constStack) {
+    void* stack = const_cast<void*>(constStack);
+    void* item = nullptr;
+    if (!isStackNonEmpty(stack, item)) return aa::ArmorPiece{};
+
+    const std::string rawName = readStackRawName(stack, item);
+    if (rawName.empty()) return aa::ArmorPiece{};
+
+    aa::ArmorPiece piece = aa::classifyArmorItem(rawName);
+    if (!piece.valid) return piece;
+
+    if (void* maxDmgFn = readVtableSlot(item, off::VTable::ItemGetMaxDamage)) {
+        const int liveMaxDmg = static_cast<int>(reinterpret_cast<ItemGetMaxDamageFn>(maxDmgFn)(item));
+        if (liveMaxDmg > 0 && liveMaxDmg <= 10000) {
+            piece.maxDurability = liveMaxDmg;
+        }
+    }
+
+    piece.damage = readStackDamage(stack);
+    readStackEnchants(stack, piece.enchants);
+    return piece;
+}
+
+struct ContainerSlice {
+    std::uintptr_t begin = 0;
+    std::size_t count = 0;
+
+    void* stack(std::size_t index) const noexcept {
+        if (!begin || index >= count) return nullptr;
+        return reinterpret_cast<void*>(begin + index * off::Inventory::ItemStackSize);
+    }
+};
+
+ContainerSlice readFillingContainer(void* container) noexcept {
+    ContainerSlice slice{};
+    if (!isValidPtr(container)) return slice;
+    std::uintptr_t begin = 0;
+    std::uintptr_t end = 0;
+    if (!readField(container, off::Inventory::FillingContainerItems, begin) ||
+        !readField(container, off::Inventory::FillingContainerItems + sizeof(void*), end)) {
+        return slice;
+    }
+    if (!isValidPtr(reinterpret_cast<const void*>(begin)) || end < begin || (begin % alignof(void*)) != 0) {
+        return slice;
+    }
+    const std::uintptr_t span = end - begin;
+    if (span == 0 || (span % off::Inventory::ItemStackSize) != 0) return slice;
+    const std::size_t count = static_cast<std::size_t>(span / off::Inventory::ItemStackSize);
+    if (count == 0 || count > kMaxContainerSlots) return slice;
+    slice.begin = begin;
+    slice.count = count;
+    return slice;
+}
+
+void* readPlayerInventoryProxy(void* player) noexcept {
+    void* proxy = nullptr;
+    if (!readField(player, off::Inventory::PlayerInventory, proxy) || !isValidPtr(proxy)) {
+        return nullptr;
+    }
+    return proxy;
+}
+
+ContainerSlice readPlayerInventorySlots(void* player) noexcept {
+    void* proxy = readPlayerInventoryProxy(player);
+    if (!proxy) return {};
+    void* container = nullptr;
+    if (!readField(proxy, off::Inventory::PlayerInventoryContainer, container) || !isValidPtr(container)) {
+        return {};
+    }
+    return readFillingContainer(container);
+}
+
+void* readPlayerArmorContainer(void* player) noexcept {
+    if (!isValidPtr(player)) return nullptr;
+    if (s_armorContainerOverride) {
+        return s_armorContainerOverride(player);
+    }
+#ifdef BEDROCKTOOLS_AUTOARMOR_USE_ENTT
+    auto* context = reinterpret_cast<EntityContext*>(
+        reinterpret_cast<std::uintptr_t>(player) + off::Actor::mEntityContext);
+    if (ActorEquipmentComponent* eq = context->tryGetComponent<ActorEquipmentComponent>()) {
+        return isValidPtr(eq->armorContainer) ? eq->armorContainer : nullptr;
+    }
+#endif
+    return nullptr;
+}
+
+bool readSelectedHotbarSlot(void* player, int& outSlot) noexcept {
+    void* proxy = readPlayerInventoryProxy(player);
+    if (!proxy) return false;
+    std::int32_t selected = -1;
+    if (!readField(proxy, off::Inventory::PlayerInventorySelectedSlot, selected)) return false;
+    if (selected < 0 || selected >= static_cast<int>(aa::kHotbarSlotCount)) return false;
+    outSlot = static_cast<int>(selected);
+    return true;
+}
+
+bool writeSelectedHotbarSlot(void* player, int slot) noexcept {
+    if (slot < 0 || slot >= static_cast<int>(aa::kHotbarSlotCount)) return false;
+    void* proxy = readPlayerInventoryProxy(player);
+    if (!proxy) return false;
+    const std::int32_t value = static_cast<std::int32_t>(slot);
+    return writeField(proxy, off::Inventory::PlayerInventorySelectedSlot, value);
+}
+
+bool isPlayerUsingItem(void* player) noexcept {
+    void* fn = readVtableSlot(player, off::VTable::PlayerGetItemUseDuration);
+    if (!fn) return false;
+    return reinterpret_cast<PlayerGetItemUseDurationFn>(fn)(player) > 0;
+}
+
+bool safeReadBytes(const void* source, void* destination, std::size_t len) noexcept {
+    if (len == 0) return true;
+    const std::uintptr_t addr = untagAddress(source);
+    if (addr < 0x10000ULL) return false;
+#if defined(__linux__) || defined(__ANDROID__)
+    iovec local{destination, len};
+    iovec remote{reinterpret_cast<void*>(addr), len};
+    const long n = ::syscall(__NR_process_vm_readv, ::getpid(), &local, 1, &remote, 1, 0L);
+    return n == static_cast<long>(len);
+#else
+    std::memcpy(destination, reinterpret_cast<const void*>(addr), len);
+    return true;
+#endif
+}
+
+bool decodeLibcxxStringAt(const void* strAddr, std::string& out) {
+    out.clear();
+    std::uint8_t raw[24]{};
+    if (!safeReadBytes(strAddr, raw, sizeof(raw))) return false;
+    if ((raw[0] & 1u) == 0u) {
+        const std::size_t len = static_cast<std::size_t>(raw[0] >> 1);
+        if (len == 0 || len > 22) return false;
+        for (std::size_t i = 0; i < len; ++i) {
+            const unsigned char c = raw[1 + i];
+            if (c < 0x20u || c >= 0x7Fu) return false;
+        }
+        out.assign(reinterpret_cast<const char*>(raw + 1), len);
+        return true;
+    }
+    std::uint64_t len = 0;
+    std::uint64_t ptr = 0;
+    std::memcpy(&len, raw + 8, sizeof(len));
+    std::memcpy(&ptr, raw + 16, sizeof(ptr));
+    if (len == 0 || len > 64 || !isValidPtr(reinterpret_cast<const void*>(ptr))) return false;
+    std::array<char, 64> buf{};
+    if (!safeReadBytes(reinterpret_cast<const void*>(ptr), buf.data(), static_cast<std::size_t>(len))) {
+        return false;
+    }
+    for (std::size_t i = 0; i < len; ++i) {
+        const unsigned char c = static_cast<unsigned char>(buf[i]);
+        if (c < 0x20u || c >= 0x7Fu) return false;
+    }
+    out.assign(buf.data(), static_cast<std::size_t>(len));
+    return true;
+}
+
+struct ManagerCollectionInfo {
+    bool inspectedMap = false;
+    bool hasArmor = false;
+    bool hasCursor = false;
+    bool hasCombined = false;
+    bool hasHotbar = false;
+    bool hasInventory = false;
+};
+
+// Safely walks ContainerManagerController::mContainers (+0x28, libc++ std::unordered_map)
+// to determine the exact UI collections present in this screen without ever invoking
+// ContainerManagerController::_transfer on a missing "armor_items" collection (which
+// would pass nullptr into ContainerController::getItem on Crafting Table screens).
+ManagerCollectionInfo inspectManagerCollections(void* manager) {
+    ManagerCollectionInfo info{};
+    if (!isValidPtr(manager)) return info;
+    const auto* base = static_cast<const std::byte*>(manager);
+
+    std::size_t mapSize = 0;
+    void* node = nullptr;
+    if (!safeReadProbe(base + off::Inventory::ContainerManagerControllerContainersSize, mapSize) ||
+        !safeReadProbe(base + off::Inventory::ContainerManagerControllerContainersFirstNode, node)) {
+        return info;
+    }
+    if (mapSize == 0 || mapSize > kMaxContainerSlots || !isValidPtr(node)) {
+        return info;
+    }
+
+    std::size_t visited = 0;
+    std::string key;
+    while (visited < mapSize && isValidPtr(node)) {
+        const auto* nodeBytes = static_cast<const std::byte*>(node);
+        void* nextNode = nullptr;
+        void* controllerPtr = nullptr;
+        if (!safeReadProbe(nodeBytes + off::Inventory::ContainerMapNodeNext, nextNode) ||
+            !safeReadProbe(nodeBytes + off::Inventory::ContainerMapNodeControllerPtr, controllerPtr) ||
+            !decodeLibcxxStringAt(nodeBytes + off::Inventory::ContainerMapNodeKey, key)) {
+            return ManagerCollectionInfo{};
+        }
+        if (isValidPtr(controllerPtr)) {
+            if (key == "armor_items") {
+                info.hasArmor = true;
+            } else if (key == "cursor_items") {
+                info.hasCursor = true;
+            } else if (key == "combined_hotbar_and_inventory_items") {
+                info.hasCombined = true;
+            } else if (key == "hotbar_items") {
+                info.hasHotbar = true;
+            } else if (key == "inventory_items") {
+                info.hasInventory = true;
+            }
+        }
+        node = nextNode;
+        ++visited;
+    }
+
+    if (visited == mapSize) {
+        info.inspectedMap = true;
+    }
+    return info;
+}
+
+bool validateGameModeObject(void* candidate, void* expectedPlayer, void*& outUseFn) noexcept {
+    outUseFn = nullptr;
+    if (!isValidPtr(candidate) || !isValidPtr(expectedPlayer)) return false;
+
+    const auto* gmBytes = static_cast<const std::byte*>(candidate);
+    void* ownerPlayer = nullptr;
+    if (!safeReadProbe(gmBytes + off::GameMode::mPlayer, ownerPlayer)) return false;
+    if (untagAddress(ownerPlayer) != untagAddress(expectedPlayer)) return false;
+
+    void** vtable = nullptr;
+    if (!safeReadProbe(candidate, vtable) || !isValidPtr(vtable)) return false;
+    void* useFn = nullptr;
+    if (!safeReadProbe(vtable + off::VTable::GameModeUseItem, useFn) || !isValidPtr(useFn)) return false;
+
+    if (s_gameModeUseItemFn != 0 || s_survivalModeUseItemFn != 0) {
+        const std::uintptr_t fnAddr = untagAddress(useFn);
+        const bool matchesBase =
+            s_gameModeUseItemFn != 0 && fnAddr == untagAddress(s_gameModeUseItemFn);
+        const bool matchesSurvival =
+            s_survivalModeUseItemFn != 0 && fnAddr == untagAddress(s_survivalModeUseItemFn);
+        if (!matchesBase && !matchesSurvival) return false;
+    }
+
+    outUseFn = useFn;
+    return true;
+}
+
+void* resolvePlayerGameMode(void* player, void*& outUseFn) noexcept {
+    outUseFn = nullptr;
+    if (!isValidPtr(player)) return nullptr;
+
+    std::size_t cachedOffset = 0;
+    bool scanDone = false;
+    {
+        std::lock_guard lock(s_stateMutex);
+        if (s_state.trackedPlayer == player) {
+            cachedOffset = s_state.gameModeOffset;
+            scanDone = s_state.gameModeScanDone;
+        }
+    }
+
+    const auto* playerBytes = static_cast<const std::byte*>(player);
+    auto tryOffset = [&](std::size_t offset) -> void* {
+        if (offset == 0) return nullptr;
+        void* candidate = nullptr;
+        if (!safeReadProbe(playerBytes + offset, candidate)) return nullptr;
+        if (!validateGameModeObject(candidate, player, outUseFn)) return nullptr;
+        std::lock_guard lock(s_stateMutex);
+        if (s_state.trackedPlayer == player) {
+            s_state.gameModeOffset = offset;
+            s_state.gameModeScanDone = true;
+        }
+        return candidate;
+    };
+
+    if (void* gm = tryOffset(cachedOffset)) return gm;
+
+    static constexpr std::size_t kCandidateOffsets[] = {
+        off::Player::mGameMode,
+        off::Player::mGameModeLegacy,
+        off::Player::mGameModeAlt,
+        0xAA0,
+    };
+    for (const std::size_t offset : kCandidateOffsets) {
+        if (offset == cachedOffset) continue;
+        if (void* gm = tryOffset(offset)) return gm;
+    }
+
+    if (!scanDone) {
+        {
+            std::lock_guard lock(s_stateMutex);
+            if (s_state.trackedPlayer == player) {
+                s_state.gameModeScanDone = true;
+            }
+        }
+        // One-shot bounded scan for future minor Bedrock patches shifting Player::mGameMode.
+        for (std::size_t offset = 0x960; offset < 0xB60; offset += sizeof(void*)) {
+            if (void* gm = tryOffset(offset)) return gm;
+        }
+    }
+
+    return nullptr;
+}
+
+bool invokeGameModeUseItem(void* player, void* itemStack) noexcept {
+    if (!isValidPtr(player) || !isValidPtr(itemStack)) return false;
+    void* useFn = nullptr;
+    void* gameMode = resolvePlayerGameMode(player, useFn);
+    if (!gameMode || !useFn) return false;
+    return reinterpret_cast<GameModeUseItemFn>(useFn)(gameMode, itemStack, kHandSlotMainhand);
+}
+
+bool parseBoolString(std::string_view value) noexcept {
+    return value == "true" || value == "1" || value == "True" || value == "TRUE";
+}
+
+bool parseIntString(std::string_view value, int& outValue) noexcept {
+    if (value.empty()) return false;
+    std::string copy(value);
+    char* end = nullptr;
+    const long parsed = std::strtol(copy.c_str(), &end, 10);
+    if (end == copy.c_str() || *end != '\0') return false;
+    outValue = static_cast<int>(parsed);
+    return true;
+}
+
+// Container screen tick detours (run directly on the UI thread owning the controller).
+std::uint32_t containerScreenTickDetour(void* self) {
+    const std::uint32_t res = s_containerTickOrig ? s_containerTickOrig(self) : 0u;
+    if (!s_inContainerTick) {
+        s_inContainerTick = true;
+        if (AutoArmorModule* mod = g_autoArmorMod) {
+            mod->onContainerTick(self);
+        }
+        s_inContainerTick = false;
+    }
+    return res;
+}
+
+std::uint32_t craftingScreenTickDetour(void* self) {
+    const std::uint32_t res = s_craftingTickOrig ? s_craftingTickOrig(self) : 0u;
+    if (!s_inContainerTick) {
+        s_inContainerTick = true;
+        if (AutoArmorModule* mod = g_autoArmorMod) {
+            mod->onContainerTick(self);
+        }
+        s_inContainerTick = false;
+    }
+    return res;
+}
+
+void containerManagerCloseDetour(void* manager) {
+    if (AutoArmorModule* mod = g_autoArmorMod) {
+        mod->onContainerLeave(manager);
+    }
+    if (s_containerCloseOrig) {
+        s_containerCloseOrig(manager);
+    }
+}
+
+} // namespace
+
+AutoArmorModule::AutoArmorModule()
+    : Module("Auto Armor", "Automatically equips and upgrades the best armor from your hotbar and inventory.") {
+    hideInHudEditor = true;
+    g_autoArmorMod = this;
+}
+
+AutoArmorModule::~AutoArmorModule() {
+    if (g_autoArmorMod == this) g_autoArmorMod = nullptr;
+}
+
+void AutoArmorModule::onInit() {
+    if (m_initialized.exchange(true, std::memory_order_acq_rel)) return;
+    ensureSignaturesResolved();
+    installNativeHooks();
+
+    auto& bus = bedrocktools::events::bus();
+    bus.subscribe<bedrocktools::events::LocalPlayerTickEvent>(
+        [](bedrocktools::events::LocalPlayerTickEvent& event) {
+            if (AutoArmorModule* mod = g_autoArmorMod) {
+                mod->onLocalPlayerTick(event.player);
+            }
+        });
+    bus.subscribe<bedrocktools::events::ScreenStateEvent>(
+        [](bedrocktools::events::ScreenStateEvent& event) {
+            if (AutoArmorModule* mod = g_autoArmorMod) {
+                mod->onScreenState(
+                    event.screen == bedrocktools::events::ScreenKind::Container,
+                    event.phase == bedrocktools::events::ScreenPhase::Opened,
+                    event.controller);
+            }
+        });
+}
+
+void AutoArmorModule::installNativeHooks() {
+    if (!s_containerTickHook) {
+        const std::uintptr_t baseTick = pl::memory::resolveVtableFunction(
+            "25ContainerScreenController",
+            off::VTable::ContainerScreenControllerTick,
+            kMinecraftLibrary);
+        if (baseTick) {
+            s_containerTickHook = bedrocktools::hooks::install(
+                reinterpret_cast<void*>(baseTick),
+                reinterpret_cast<void*>(containerScreenTickDetour),
+                reinterpret_cast<void**>(&s_containerTickOrig));
+        }
+
+        const std::uintptr_t craftTick = pl::memory::resolveVtableFunction(
+            "24CraftingScreenController",
+            off::VTable::ContainerScreenControllerTick,
+            kMinecraftLibrary);
+        if (craftTick && craftTick != baseTick) {
+            s_craftingTickHook = bedrocktools::hooks::install(
+                reinterpret_cast<void*>(craftTick),
+                reinterpret_cast<void*>(craftingScreenTickDetour),
+                reinterpret_cast<void**>(&s_craftingTickOrig));
+        }
+    }
+
+    if (!s_containerCloseHook) {
+        // ContainerScreenController::onLeave (vtable[16], 0x9DD1158) is a 16-byte leaf
+        // tail-call directly into ContainerManagerController::closeContainers (vtable[28],
+        // 0x10135B74, >160 bytes). Hook closeContainers for a clean, roomy ARM64 prologue.
+        const std::uintptr_t closeContainers = pl::memory::resolveVtableFunction(
+            "26ContainerManagerController",
+            off::VTable::ContainerManagerControllerCloseContainers,
+            kMinecraftLibrary);
+        if (closeContainers) {
+            s_containerCloseHook = bedrocktools::hooks::install(
+                reinterpret_cast<void*>(closeContainers),
+                reinterpret_cast<void*>(containerManagerCloseDetour),
+                reinterpret_cast<void**>(&s_containerCloseOrig));
+        }
+    }
+}
+
+void AutoArmorModule::resetRuntimeState() {
+    std::lock_guard lock(s_stateMutex);
+    s_state.hotbarSm.reset();
+    s_state.cooldown.reset();
+    s_state.rejectedManager = nullptr;
+}
+
+void AutoArmorModule::onEnable() {
+    ensureSignaturesResolved();
+    installNativeHooks();
+    resetRuntimeState();
+}
+
+void AutoArmorModule::onDisable() {
+    resetRuntimeState();
+}
+
+aa::Config AutoArmorModule::snapshotConfig() const {
+    std::lock_guard lock(m_configMutex);
+    aa::Config cfg{};
+    cfg.mode = static_cast<aa::OperatingMode>(std::clamp(mode, 0, 2));
+    cfg.equipDelayMs = aa::clampEquipDelayMs(equipDelayMs);
+    cfg.minDurabilityPercent = aa::clampMinDurabilityPercent(minDurabilityPercent);
+    cfg.enchantPriority = static_cast<aa::EnchantPriority>(std::clamp(enchantPriority, 0, 4));
+    cfg.keepElytra = keepElytra;
+    cfg.keepCarvedPumpkin = keepCarvedPumpkin;
+    cfg.avoidCurseOfBinding = avoidCurseOfBinding;
+    cfg.restoreHotbarSlot = restoreHotbarSlot;
+    cfg.equipWhileUsingItem = equipWhileUsingItem;
+    cfg.preferThorns = preferThorns;
+    return cfg;
+}
+
+void AutoArmorModule::onScreenState(bool isContainer, bool opened, void* controller) {
+    std::lock_guard lock(s_stateMutex);
+    if (isContainer) {
+        if (opened) {
+            if (!controller || controller != s_state.activeScreenController) {
+                ++s_state.containerDepth;
+            } else if (s_state.containerDepth == 0) {
+                s_state.containerDepth = 1;
+            }
+            s_state.activeScreenController = controller;
+            s_state.rejectedManager = nullptr;
+            s_state.cooldown.clearSlotBackoffs();
+        } else {
+            if (s_state.containerDepth > 0) --s_state.containerDepth;
+            if (s_state.containerDepth == 0 ||
+                (controller && controller == s_state.activeScreenController)) {
+                s_state.containerDepth = 0;
+                s_state.sawContainerTick = false;
+                s_state.activeScreenController = nullptr;
+                s_state.activeManager = nullptr;
+                s_state.rejectedManager = nullptr;
+            }
+        }
+    } else {
+        // Use boolean semantics for chat so duplicate ChatScreen::onOpen calls
+        // on a cached ChatScreenController cannot wedge chatDepth >= 2.
+        s_state.chatDepth = opened ? 1 : 0;
+    }
+}
+
+void AutoArmorModule::onContainerLeave(void* controllerOrManager) {
+    std::lock_guard lock(s_stateMutex);
+    if (!controllerOrManager ||
+        controllerOrManager == s_state.activeScreenController ||
+        controllerOrManager == s_state.activeManager) {
+        s_state.sawContainerTick = false;
+        s_state.activeScreenController = nullptr;
+        s_state.activeManager = nullptr;
+        s_state.rejectedManager = nullptr;
+        s_state.containerDepth = 0;
+    } else if (s_state.containerDepth > 0) {
+        --s_state.containerDepth;
+    }
+}
+
+bool AutoArmorModule::isContainerOpen() const noexcept {
+    std::lock_guard lock(s_stateMutex);
+    if (s_state.sawContainerTick) {
+        const std::uint64_t nowMs = steadyNowMs();
+        if (nowMs >= s_state.lastContainerTickMs &&
+            (nowMs - s_state.lastContainerTickMs) < kContainerTickStaleMs) {
+            return true;
+        }
+        // ContainerScreenController::tick() runs every frame while open; once it
+        // stops ticking past kContainerTickStaleMs, auto-recover from any missed close.
+        s_state.sawContainerTick = false;
+        s_state.containerDepth = 0;
+        s_state.activeScreenController = nullptr;
+        s_state.activeManager = nullptr;
+        return false;
+    }
+    return s_state.containerDepth > 0;
+}
+
+bool AutoArmorModule::isChatOpen() const noexcept {
+    std::lock_guard lock(s_stateMutex);
+    return s_state.chatDepth > 0;
+}
+
+std::uint64_t AutoArmorModule::equipCount() const noexcept {
+    return m_equipCount.load(std::memory_order_acquire);
+}
+
+void AutoArmorModule::onLocalPlayerTick(void* localPlayer) {
+    if (!enabled || !isValidPtr(localPlayer) || isActorRemoved(localPlayer)) return;
+    ensureSignaturesResolved();
+
+    const aa::Config cfg = snapshotConfig();
+    const std::uint64_t nowMs = steadyNowMs();
+
+    // Detect player/world change and reset transient state safely.
+    {
+        std::lock_guard lock(s_stateMutex);
+        if (s_state.trackedPlayer != localPlayer) {
+            s_state.trackedPlayer = localPlayer;
+            s_state.gameModeOffset = 0;
+            s_state.gameModeScanDone = false;
+            s_state.hotbarSm.reset();
+            s_state.cooldown.reset();
+            s_state.containerDepth = 0;
+            s_state.chatDepth = 0;
+            s_state.sawContainerTick = false;
+            s_state.activeScreenController = nullptr;
+            s_state.activeManager = nullptr;
+            s_state.rejectedManager = nullptr;
+        }
+    }
+
+    // Hotbar auto-equip runs only in Smart or HotbarOnly mode while no screen/chat is open.
+    const bool screenBlocked = isContainerOpen() || isChatOpen();
+    const bool usingItemBlocked = !cfg.equipWhileUsingItem && isPlayerUsingItem(localPlayer);
+
+    if (cfg.mode == aa::OperatingMode::InventoryOnly || screenBlocked || usingItemBlocked) {
+        int curSlot = -1;
+        if (readSelectedHotbarSlot(localPlayer, curSlot)) {
+            aa::HotbarStep abortStep{};
+            {
+                std::lock_guard lock(s_stateMutex);
+                if (s_state.hotbarSm.isPending()) {
+                    abortStep = s_state.hotbarSm.abortAndRestore(curSlot, cfg.restoreHotbarSlot);
+                }
+            }
+            if (abortStep.kind == aa::HotbarStepKind::RestoreSlotOnly) {
+                writeSelectedHotbarSlot(localPlayer, abortStep.slotToRestore);
+            }
+        }
+        return;
+    }
+
+    // Validate Player::mGameMode BEFORE switching hotbar slots so we never
+    // flicker the hotbar or dereference a stale/unvalidated pointer on Tick 2.
+    void* validatedUseFn = nullptr;
+    if (!resolvePlayerGameMode(localPlayer, validatedUseFn)) {
+        int curSlot = -1;
+        if (readSelectedHotbarSlot(localPlayer, curSlot)) {
+            aa::HotbarStep abortStep{};
+            {
+                std::lock_guard lock(s_stateMutex);
+                if (s_state.hotbarSm.isPending()) {
+                    abortStep = s_state.hotbarSm.abortAndRestore(curSlot, cfg.restoreHotbarSlot);
+                }
+            }
+            if (abortStep.kind == aa::HotbarStepKind::RestoreSlotOnly) {
+                writeSelectedHotbarSlot(localPlayer, abortStep.slotToRestore);
+            }
+        }
+        return;
+    }
+
+    int currentSlot = -1;
+    if (!readSelectedHotbarSlot(localPlayer, currentSlot)) return;
+
+    const ContainerSlice invSlots = readPlayerInventorySlots(localPlayer);
+    if (invSlots.count < aa::kHotbarSlotCount) return;
+
+    void* armorContainer = readPlayerArmorContainer(localPlayer);
+    if (!isValidPtr(armorContainer)) return;
+    const ContainerSlice armorSlots = readFillingContainer(armorContainer);
+    if (armorSlots.count < aa::kArmorSlotCount) return;
+
+    std::array<aa::ArmorPiece, aa::kArmorSlotCount> equipped{};
+    for (std::size_t i = 0; i < aa::kArmorSlotCount; ++i) {
+        equipped[i] = inspectItemStack(armorSlots.stack(i));
+    }
+
+    std::array<aa::ArmorPiece, aa::kTotalInventorySlots> hotbar{};
+    for (std::size_t i = 0; i < aa::kHotbarSlotCount; ++i) {
+        hotbar[i] = inspectItemStack(invSlots.stack(i));
+    }
+
+    aa::HotbarStep step{};
+    {
+        std::lock_guard lock(s_stateMutex);
+        if (s_state.hotbarSm.isPending()) {
+            // Complete the second tick of the 2-tick hotbar equip sequence.
+            step = s_state.hotbarSm.step(currentSlot, hotbar, aa::EquipAction{}, cfg.restoreHotbarSlot);
+        } else {
+            if (!s_state.cooldown.canAct(nowMs, cfg.equipDelayMs)) return;
+            const auto blocked = s_state.cooldown.blockedMask(nowMs);
+            const aa::EquipAction action = aa::selectBestAction(
+                equipped, hotbar, aa::kHotbarSlotCount, cfg, blocked);
+            if (!action.valid) return;
+            step = s_state.hotbarSm.step(currentSlot, hotbar, action, cfg.restoreHotbarSlot);
+        }
+    }
+
+    if (step.kind == aa::HotbarStepKind::SelectSlot) {
+        // Tick N: switch mSelected so LocalPlayer::normalTick naturally sends MobEquipmentPacket.
+        writeSelectedHotbarSlot(localPlayer, step.slotToSelect);
+        return;
+    }
+
+    if (step.kind == aa::HotbarStepKind::RestoreSlotOnly) {
+        writeSelectedHotbarSlot(localPlayer, step.slotToRestore);
+        return;
+    }
+
+    if (step.kind == aa::HotbarStepKind::UseItemNow) {
+        void* stackPtr = invSlots.stack(static_cast<std::size_t>(step.slotToUse));
+        const bool ok = invokeGameModeUseItem(localPlayer, stackPtr);
+        if (step.slotToRestore >= 0) {
+            writeSelectedHotbarSlot(localPlayer, step.slotToRestore);
+        }
+
+        std::lock_guard lock(s_stateMutex);
+        s_state.cooldown.recordAction(nowMs);
+        if (ok) {
+            m_equipCount.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            s_state.cooldown.recordSlotFailure(step.targetArmorSlot, nowMs);
+        }
+    }
+}
+
+void AutoArmorModule::onContainerTick(void* screenController) {
+    if (!isValidPtr(screenController)) return;
+
+    const std::uint64_t nowMs = steadyNowMs();
+    {
+        std::lock_guard lock(s_stateMutex);
+        if (s_state.activeScreenController != screenController) {
+            s_state.activeScreenController = screenController;
+            s_state.rejectedManager = nullptr;
+            s_state.cooldown.clearSlotBackoffs();
+        }
+        s_state.sawContainerTick = true;
+        s_state.lastContainerTickMs = nowMs;
+    }
+
+    if (!enabled) return;
+    ensureSignaturesResolved();
+
+    const aa::Config cfg = snapshotConfig();
+    if (cfg.mode == aa::OperatingMode::HotbarOnly) return;
+
+    // Resolve ContainerManagerController* from ContainerScreenController + 0xE80.
+    void* manager = nullptr;
+    if (!readField(screenController, off::Inventory::ContainerScreenControllerManager, manager) ||
+        !isValidPtr(manager)) {
+        return;
+    }
+
+    {
+        std::lock_guard lock(s_stateMutex);
+        s_state.activeManager = manager;
+        if (s_state.rejectedManager == manager) return;
+        if (!s_state.cooldown.canAct(nowMs, cfg.equipDelayMs)) return;
+    }
+
+    // Filter out non-inventory container managers (Chest, Furnace, Anvil, Shulker, Horse,
+    // Hud, Trade, etc.) when RTTI resolved CraftingContainerManagerController / base
+    // ContainerManagerController destructors. Both Survival and Creative player inventories
+    // use CraftingContainerManagerController (or base ContainerManagerController), and we
+    // further require "armor_items" in mContainers below to distinguish Player Inventory
+    // from Crafting Table.
+    if (s_craftingManagerDtor && s_baseManagerDtor && s_craftingManagerDtor != s_baseManagerDtor) {
+        void* managerDtor = readVtableSlot(manager, 0);
+        const std::uintptr_t dtorAddr = untagAddress(managerDtor);
+        const bool isCraftingOrBase =
+            dtorAddr == untagAddress(s_craftingManagerDtor) ||
+            dtorAddr == untagAddress(s_baseManagerDtor);
+        if (!isCraftingOrBase) {
+            std::lock_guard lock(s_stateMutex);
+            s_state.rejectedManager = manager;
+            return;
+        }
+    }
+
+    // NOTE: On Bedrock Android 1.26.60.X client, ContainerManagerController::mSimulation
+    // (+0x88) is always nullptr. handlePlaceOne/handleTakeAll/handleSwap all run the
+    // non-simulation _transfer() path directly and flush ItemStackRequestScope automatically,
+    // so we must NOT require +0x88 to be non-null.
+
+    // Inspect ContainerManagerController::mContainers (+0x28) to confirm "armor_items"
+    // actually exists in this screen BEFORE calling any transfer method. On a Crafting Table,
+    // "armor_items" is absent and calling _transfer("armor_items") would pass nullptr into
+    // ContainerController::getItem and crash.
+    const ManagerCollectionInfo collections = inspectManagerCollections(manager);
+    if (collections.inspectedMap && !collections.hasArmor) {
+        std::lock_guard lock(s_stateMutex);
+        s_state.rejectedManager = manager;
+        return;
+    }
+
+    void* getTakeableRaw = readVtableSlot(manager, off::VTable::ContainerManagerControllerGetTakeableItemStackBase);
+    void* handlePlaceOneRaw = readVtableSlot(manager, off::VTable::ContainerManagerControllerHandlePlaceOne);
+    void* handleTakeAllRaw = readVtableSlot(manager, off::VTable::ContainerManagerControllerHandleTakeAll);
+    void* handleSwapRaw = readVtableSlot(manager, off::VTable::ContainerManagerControllerHandleSwap);
+    if (!getTakeableRaw || !handlePlaceOneRaw || !handleSwapRaw) return;
+
+    auto getTakeable = reinterpret_cast<ContainerManagerGetTakeableFn>(getTakeableRaw);
+    auto handlePlaceOne = reinterpret_cast<ContainerManagerHandlePlaceOneFn>(handlePlaceOneRaw);
+    auto handleTakeAll = reinterpret_cast<ContainerManagerHandleTakeAllFn>(handleTakeAllRaw);
+    auto handleSwap = reinterpret_cast<ContainerManagerHandleSwapFn>(handleSwapRaw);
+
+    static constexpr std::string_view kMissingCollection = "__aa_missing__";
+    static constexpr std::string_view kArmorCollection = "armor_items";
+    static constexpr std::string_view kCursorCollection = "cursor_items";
+    static constexpr std::string_view kHotbarCollection = "hotbar_items";
+    static constexpr std::string_view kInventoryCollection = "inventory_items";
+    static constexpr std::string_view kCombinedCollection = "combined_hotbar_and_inventory_items";
+
+    const void* missingSentinel = getTakeable(manager, BedrockSlotData{kMissingCollection, 0});
+
+    // Never interfere while the player is holding/dragging an item on their cursor.
+    if (!collections.inspectedMap || collections.hasCursor) {
+        const void* cursorStack = getTakeable(manager, BedrockSlotData{kCursorCollection, 0});
+        void* cursorItem = nullptr;
+        if (isValidPtr(cursorStack) && cursorStack != missingSentinel && isStackNonEmpty(cursorStack, cursorItem)) {
+            return;
+        }
+    }
+
+    // Read currently equipped armor (slots 0..3) from armor_items. Track raw non-empty
+    // presence separately from classifyArmorItem().valid so wearing a non-armor head item
+    // (mob skull, etc.) never false-triggers the Crafting Table fallback check.
+    std::array<aa::ArmorPiece, aa::kArmorSlotCount> equipped{};
+    std::array<bool, aa::kArmorSlotCount> armorSlotNonEmpty{};
+    bool sawArmorCollectionPtr = collections.inspectedMap && collections.hasArmor;
+    for (std::size_t i = 0; i < aa::kArmorSlotCount; ++i) {
+        const void* stack = getTakeable(manager, BedrockSlotData{kArmorCollection, static_cast<int>(i)});
+        if (isValidPtr(stack) && stack != missingSentinel) {
+            sawArmorCollectionPtr = true;
+            void* ctrlItem = nullptr;
+            armorSlotNonEmpty[i] = isStackNonEmpty(stack, ctrlItem);
+            equipped[i] = inspectItemStack(stack);
+        }
+    }
+
+    // Fallback Crafting Table guard when mContainers map was not populated (e.g. host tests).
+    if (!collections.inspectedMap) {
+        void* trackedPlayer = nullptr;
+        {
+            std::lock_guard lock(s_stateMutex);
+            trackedPlayer = s_state.trackedPlayer;
+        }
+        if (isValidPtr(trackedPlayer) && !isActorRemoved(trackedPlayer)) {
+            if (void* liveArmor = readPlayerArmorContainer(trackedPlayer)) {
+                const ContainerSlice liveSlots = readFillingContainer(liveArmor);
+                if (liveSlots.count >= aa::kArmorSlotCount) {
+                    for (std::size_t i = 0; i < aa::kArmorSlotCount; ++i) {
+                        void* liveItem = nullptr;
+                        if (isStackNonEmpty(liveSlots.stack(i), liveItem) && !armorSlotNonEmpty[i]) {
+                            std::lock_guard lock(s_stateMutex);
+                            s_state.rejectedManager = manager;
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Scan all 36 slots using the screen's UI collection layout:
+    // Pocket UI ("combined_hotbar_and_inventory_items") vs Classic UI ("hotbar_items" + "inventory_items").
+    std::array<aa::ArmorPiece, aa::kTotalInventorySlots> inventory{};
+    bool useCombined = false;
+    const bool tryCombined = !collections.inspectedMap || collections.hasCombined;
+    if (tryCombined) {
+        for (std::size_t rawSlot = 0; rawSlot < aa::kTotalInventorySlots; ++rawSlot) {
+            const void* stack = getTakeable(manager, BedrockSlotData{kCombinedCollection, static_cast<int>(rawSlot)});
+            if (isValidPtr(stack) && stack != missingSentinel) {
+                useCombined = true;
+                inventory[rawSlot] = inspectItemStack(stack);
+            }
+        }
+    }
+
+    if (!useCombined) {
+        bool sawClassic = false;
+        if (!collections.inspectedMap || collections.hasHotbar) {
+            for (std::size_t rawSlot = 0; rawSlot < aa::kHotbarSlotCount; ++rawSlot) {
+                const void* stack = getTakeable(manager, BedrockSlotData{kHotbarCollection, static_cast<int>(rawSlot)});
+                if (isValidPtr(stack) && stack != missingSentinel) {
+                    sawClassic = true;
+                    inventory[rawSlot] = inspectItemStack(stack);
+                }
+            }
+        }
+        if (!collections.inspectedMap || collections.hasInventory) {
+            for (std::size_t invIdx = 0; invIdx < aa::kTotalInventorySlots - aa::kHotbarSlotCount; ++invIdx) {
+                const void* stack = getTakeable(manager, BedrockSlotData{kInventoryCollection, static_cast<int>(invIdx)});
+                if (isValidPtr(stack) && stack != missingSentinel) {
+                    sawClassic = true;
+                    inventory[aa::kHotbarSlotCount + invIdx] = inspectItemStack(stack);
+                }
+            }
+        }
+        if (!sawClassic) return;
+    }
+
+    std::array<bool, aa::kArmorSlotCount> blocked{};
+    {
+        std::lock_guard lock(s_stateMutex);
+        blocked = s_state.cooldown.blockedMask(nowMs);
+    }
+
+    const aa::EquipAction action = aa::selectBestAction(
+        equipped, inventory, aa::kTotalInventorySlots, cfg, blocked);
+    if (!action.valid) return;
+
+    // Build source & target BedrockSlotData matching this screen's exact UI collection layout.
+    BedrockSlotData srcSlot = [&]() -> BedrockSlotData {
+        if (useCombined) {
+            return BedrockSlotData{kCombinedCollection, action.sourceInventorySlot};
+        }
+        if (action.sourceInventorySlot < static_cast<int>(aa::kHotbarSlotCount)) {
+            return BedrockSlotData{kHotbarCollection, action.sourceInventorySlot};
+        }
+        return BedrockSlotData{
+            kInventoryCollection,
+            action.sourceInventorySlot - static_cast<int>(aa::kHotbarSlotCount)};
+    }();
+    BedrockSlotData dstArmorSlot{kArmorCollection, static_cast<int>(action.targetArmorSlot)};
+
+    bool ok = false;
+    if (action.targetWasEmpty) {
+        // Empty armor slot: move 1 item cleanly into armor_items via handlePlaceOne (slot 14),
+        // falling back to handleTakeAll (slot 11). handleSwap requires both slots non-empty.
+        ok = handlePlaceOne(manager, srcSlot, dstArmorSlot);
+        if (!ok && handleTakeAll) {
+            ok = handleTakeAll(manager, dstArmorSlot, srcSlot);
+        }
+    } else {
+        // Occupied armor slot: atomic server-authoritative swap via handleSwap (slot 22).
+        ok = handleSwap(manager, srcSlot, dstArmorSlot);
+    }
+
+    std::lock_guard lock(s_stateMutex);
+    s_state.cooldown.recordAction(nowMs);
+    if (ok) {
+        m_equipCount.fetch_add(1, std::memory_order_relaxed);
+    } else {
+        if (!sawArmorCollectionPtr) {
+            // None of armor_items[0..3] existed and equipping into armor_items failed -> non-armor container.
+            s_state.rejectedManager = manager;
+        }
+        s_state.cooldown.recordSlotFailure(action.targetArmorSlot, nowMs);
+    }
+}
+
+bool AutoArmorModule::onMenuConfigChanged(std::string_view key, std::string_view value) {
+    bool handled = false;
+    bool clearBackoffs = false;
+    {
+        std::lock_guard lock(m_configMutex);
+        if (key == "mode") {
+            mode = static_cast<int>(aa::parseModeRadio(value, static_cast<aa::OperatingMode>(mode)));
+            handled = true;
+            clearBackoffs = true;
+        } else if (key == "equipDelayMs") {
+            int v = 0;
+            if (parseIntString(value, v)) {
+                equipDelayMs = aa::clampEquipDelayMs(v);
+            }
+            handled = true;
+            clearBackoffs = true;
+        } else if (key == "minDurabilityPercent") {
+            int v = 0;
+            if (parseIntString(value, v)) {
+                minDurabilityPercent = aa::clampMinDurabilityPercent(v);
+            }
+            handled = true;
+            clearBackoffs = true;
+        } else if (key == "enchantPriority") {
+            enchantPriority = static_cast<int>(
+                aa::parseEnchantPriorityRadio(value, static_cast<aa::EnchantPriority>(enchantPriority)));
+            handled = true;
+            clearBackoffs = true;
+        } else if (key == "keepElytra") {
+            keepElytra = parseBoolString(value);
+            handled = true;
+            clearBackoffs = true;
+        } else if (key == "keepCarvedPumpkin") {
+            keepCarvedPumpkin = parseBoolString(value);
+            handled = true;
+            clearBackoffs = true;
+        } else if (key == "avoidCurseOfBinding") {
+            avoidCurseOfBinding = parseBoolString(value);
+            handled = true;
+            clearBackoffs = true;
+        } else if (key == "restoreHotbarSlot") {
+            restoreHotbarSlot = parseBoolString(value);
+            handled = true;
+        } else if (key == "equipWhileUsingItem") {
+            equipWhileUsingItem = parseBoolString(value);
+            handled = true;
+        } else if (key == "preferThorns") {
+            preferThorns = parseBoolString(value);
+            handled = true;
+            clearBackoffs = true;
+        }
+    }
+    if (clearBackoffs) {
+        std::lock_guard lock(s_stateMutex);
+        s_state.cooldown.clearSlotBackoffs();
+        s_state.rejectedManager = nullptr;
+    }
+    return handled;
+}
+
+void AutoArmorModule::saveConfig(nlohmann::json& j) {
+    Module::saveConfig(j);
+    std::lock_guard lock(m_configMutex);
+    j["mode"] = aa::modeRadioValue(static_cast<aa::OperatingMode>(std::clamp(mode, 0, 2)));
+    j["equipDelayMs"] = aa::clampEquipDelayMs(equipDelayMs);
+    j["minDurabilityPercent"] = aa::clampMinDurabilityPercent(minDurabilityPercent);
+    j["enchantPriority"] = aa::enchantPriorityRadioValue(
+        static_cast<aa::EnchantPriority>(std::clamp(enchantPriority, 0, 4)));
+    j["keepElytra"] = keepElytra;
+    j["keepCarvedPumpkin"] = keepCarvedPumpkin;
+    j["avoidCurseOfBinding"] = avoidCurseOfBinding;
+    j["restoreHotbarSlot"] = restoreHotbarSlot;
+    j["equipWhileUsingItem"] = equipWhileUsingItem;
+    j["preferThorns"] = preferThorns;
+}
+
+void AutoArmorModule::loadConfig(const nlohmann::json& j) {
+    Module::loadConfig(j);
+    std::lock_guard lock(m_configMutex);
+
+    auto loadBool = [&](const char* k, bool& dst) {
+        if (j.contains(k) && j[k].is_boolean()) dst = j[k].get<bool>();
+    };
+    auto loadInt = [&](const char* k, int& dst, int lo, int hi) {
+        if (!j.contains(k) || !j[k].is_number_integer()) return;
+        dst = std::clamp(j[k].get<int>(), lo, hi);
+    };
+
+    if (j.contains("mode")) {
+        if (j["mode"].is_string()) {
+            mode = static_cast<int>(
+                aa::parseModeRadio(j["mode"].get<std::string>(), static_cast<aa::OperatingMode>(mode)));
+        } else if (j["mode"].is_number_integer()) {
+            mode = std::clamp(j["mode"].get<int>(), 0, 2);
+        }
+    }
+    loadInt("equipDelayMs", equipDelayMs, aa::kMinEquipDelayMs, aa::kMaxEquipDelayMs);
+    loadInt("minDurabilityPercent", minDurabilityPercent,
+            aa::kMinDurabilityPercentMin, aa::kMinDurabilityPercentMax);
+    if (j.contains("enchantPriority")) {
+        if (j["enchantPriority"].is_string()) {
+            enchantPriority = static_cast<int>(aa::parseEnchantPriorityRadio(
+                j["enchantPriority"].get<std::string>(),
+                static_cast<aa::EnchantPriority>(enchantPriority)));
+        } else if (j["enchantPriority"].is_number_integer()) {
+            enchantPriority = std::clamp(j["enchantPriority"].get<int>(), 0, 4);
+        }
+    }
+    loadBool("keepElytra", keepElytra);
+    loadBool("keepCarvedPumpkin", keepCarvedPumpkin);
+    loadBool("avoidCurseOfBinding", avoidCurseOfBinding);
+    loadBool("restoreHotbarSlot", restoreHotbarSlot);
+    loadBool("equipWhileUsingItem", equipWhileUsingItem);
+    loadBool("preferThorns", preferThorns);
+}
+
+void AutoArmorModule::setClockOverrideForTest(ClockFn fn) noexcept {
+    s_clockOverride = fn;
+}
+
+void AutoArmorModule::setArmorContainerOverrideForTest(ArmorContainerFn fn) noexcept {
+    s_armorContainerOverride = fn;
+}
+
+void AutoArmorModule::resetRuntimeForTest() noexcept {
+    std::lock_guard lock(s_stateMutex);
+    s_state = RuntimeState{};
+    s_nbtTreeFind = nullptr;
+    s_getRawNameId = nullptr;
+    s_getDamageValue = nullptr;
+    s_craftingManagerDtor = 0;
+    s_baseManagerDtor = 0;
+    s_gameModeUseItemFn = 0;
+    s_survivalModeUseItemFn = 0;
+}

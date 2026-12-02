@@ -47,11 +47,24 @@ inline constexpr std::size_t mTimeRemaining = 0xC;
 }
 
 namespace UIControl {
-// Verified from HudPlayerRenderer::render:
-//   UIControl::getPosition (0x9A60F70: add x0, x19, #0x10)
-//   UIControl::getSize     (0x9A60F68: add x0, x0, #0x40)
+// Verified from HudPlayerRenderer::render and InventoryItemRenderer::render:
+//   UIControl::getPosition    (0x9A60F70: add x0, x19, #0x10)
+//   UIControl::getSize        (0x9A60F68: add x0, x0, #0x40)
+//   UIControl::getPropertyBag (0x9A5FF48: ldr x0, [x0, #0x70])
 inline constexpr std::size_t mPosition = 0x10;
 inline constexpr std::size_t mSize = 0x40;
+inline constexpr std::size_t mPropertyBag = 0x70;
+inline constexpr std::size_t PropertyBagJsonOffset = 0x8;
+}
+
+namespace InventoryItemRenderer {
+// Verified from InventoryItemRenderer::render (0x9A26804) and _render (0x9A25EE8):
+//   0x9A26840: ldrb w8, [x0, #0x69]  (hidden/disabled flag)
+//   0x9A26830: ldr  x8, [x0, #0xf0]  (SharedCounter<Item>*)
+//   0x9A25FA8: add  x0, x20, #0xf8   (ItemStackBase)
+inline constexpr std::size_t mHidden = 0x69;
+inline constexpr std::size_t mItemCounter = 0xF0;
+inline constexpr std::size_t mItemStack = 0xF8;
 }
 
 namespace ShulkerPreview {

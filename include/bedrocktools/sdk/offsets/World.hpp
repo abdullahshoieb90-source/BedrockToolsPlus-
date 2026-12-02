@@ -8,12 +8,18 @@ namespace bedrocktools::sdk::offsets {
 namespace Player {
 inline constexpr std::size_t mName = 0xB28;
 inline constexpr std::size_t mSkin = 0xA18;
-// Player-owned GameMode pointer on the supported 1.26.60 client. The two
-// older positions are kept as candidates for minor game patches; readers must
-// validate the pointed-to object's vtable before using any of them.
-inline constexpr std::size_t mGameMode = 0xAC8;
-inline constexpr std::size_t mGameModeLegacy = 0xAA0;
+// Player-owned GameMode pointer on the supported 1.26.60 client (verified from
+// Player::getGameMode @ 0x1020A1F8, Player::setPlayerGameType @ 0x101ED5F4,
+// and Player::~Player @ 0x101EE1C0). Older positions are kept as candidates for
+// minor game patches; readers must validate the pointed-to object before use.
+inline constexpr std::size_t mGameMode = 0xA08;
+inline constexpr std::size_t mGameModeLegacy = 0xAC8;
 inline constexpr std::size_t mGameModeAlt = 0xAB8;
+}
+
+namespace GameMode {
+// Back-pointer to the owning Player (verified from GameMode::useItem @ 0x100A0CEC).
+inline constexpr std::size_t mPlayer = 0x8;
 }
 
 namespace Mob {
@@ -33,6 +39,7 @@ inline constexpr std::size_t mLevel = 0x1F0;
 inline constexpr std::size_t mDimension = 0x1E0;
 inline constexpr std::size_t mHurtTime = 0x1B4;
 inline constexpr std::size_t mCategories = 0x220;
+inline constexpr std::size_t mRemoved = 0x269;
 inline constexpr std::size_t mNameTagHash = 0x1A0;
 inline constexpr std::size_t mFilteredNameTag = 0x2E0;
 }
@@ -106,6 +113,26 @@ inline constexpr std::size_t mAABB = 0;
 namespace Level {
 inline constexpr std::size_t mActorManager = 0x478;
 inline constexpr std::size_t mHitResultWrapper = 0x1D0;
+inline constexpr std::size_t mPortalForcer = 0x180;
+}
+
+namespace PortalForcer {
+inline constexpr std::size_t mLevel = 0x28;
+inline constexpr std::size_t mDimListHead = 0xA40;
+inline constexpr std::size_t mDimCount = 0xA48;
+inline constexpr std::size_t DimNodeNext = 0x00;
+inline constexpr std::size_t DimNodeDimId = 0x10;
+inline constexpr std::size_t DimNodeRecordHead = 0x28;
+inline constexpr std::size_t DimNodeRecordCount = 0x30;
+inline constexpr std::size_t RecordNext = 0x00;
+inline constexpr std::size_t RecordTpX = 0x10;
+inline constexpr std::size_t RecordTpY = 0x14;
+inline constexpr std::size_t RecordTpZ = 0x18;
+// Bedrock serializes Span, Xa, Za via CompoundTag::getByte (signed 8-bit fields
+// packed sequentially right after BlockPos mTpPos).
+inline constexpr std::size_t RecordByte0 = 0x1C;
+inline constexpr std::size_t RecordByte1 = 0x1D;
+inline constexpr std::size_t RecordByte2 = 0x1E;
 }
 
 namespace GameMode {
@@ -140,7 +167,11 @@ inline constexpr std::size_t mHitResult = 0;
 }
 
 namespace Dimension {
+inline constexpr std::size_t mLevel = 0xA0;
 inline constexpr std::size_t mBlockSource = 208;
+// Verified from OverworldDimension/NetherDimension/TheEndDimension vtable[4]
+// (getDimensionId @ 0x10B3F808: ldr w0, [x0, #0x170]; ret).
+inline constexpr std::size_t mId = 0x170;
 inline constexpr std::size_t mWeather = 0x1B8;
 }
 

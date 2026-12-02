@@ -1,4 +1,5 @@
 #include <bedrocktools/memory/Signatures.hpp>
+#include <bedrocktools/sdk/offsets/Core.hpp>
 
 #include <array>
 #include <string>
@@ -154,7 +155,140 @@ const std::array<SignatureDefinition, SignatureCount> definitions{{
     SignatureDefinition{SignatureId::ActorSetHeadRotation, "? ? ? F9 ? ? ? 52 ? ? ? 72 ? ? ? A9 08 01 0B CB ? ? ? D3 ? ? ? 51 0C 01 0A 8A ? ? ? B9 6B 0D 0C 8B ? ? ? F9 ? ? ? F9 ? ? ? B1 ? ? ? 54 8B 15 0B 8B ? ? ? B9 BF 01 0A 6B ? ? ? 54 ? ? ? F9 7F 01 09 EB ? ? ? 54 ? ? ? F9 ? ? ? B4 ? ? ? A9 ? ? ? D3 8C 01 0A CB 7F 0D 8C EB ? ? ? 54 ? ? ? F8 ? ? ? B4 ? ? ? 92 ? ? ? 12 ? ? ? 92 ? ? ? B8 ? ? ? 32 48 01 08 4A 1F 01 0B 6B ? ? ? 54 ? ? ? D3 ? ? ? F9 ? ? ? 92 ? ? ? F8 ? ? ? B4 ? ? ? 92 ? ? ? 92 08 0D 09 8B ? ? ? 2D C0 03 5F D6"},
     SignatureDefinition{SignatureId::NameTagThirdPersonPatch, "? ? ? 54 ? ? ? F9 ? ? ? F9 E0 03 1A AA 00 01 3F D6 ? ? ? 37 ? ? ? F9 ? ? ? A9"},
     SignatureDefinition{SignatureId::ItemInHandFirstPersonTransformPatch, "? ? ? 2D ? ? ? 2D ? ? ? ? ? ? ? 71 ? ? ? 54 ? ? ? 91 ? ? ? ? 0C 00 22 1E"},
+    SignatureDefinition{SignatureId::ServerPlayerNormalTick, "", "12ServerPlayer", bedrocktools::sdk::offsets::VTable::ActorNormalTick},
+    SignatureDefinition{SignatureId::ServerPlayerDtor, "", "12ServerPlayer", bedrocktools::sdk::offsets::VTable::ActorDtor},
+    SignatureDefinition{SignatureId::ContainerScreenControllerHandleSelectSlot, "FD 7B BD A9 F6 57 01 A9 F4 4F 02 A9 FD 03 00 91 F3 03 00 AA 00 E0 31 91 F5 03 02 2A F6 03 01 AA ? ? ? ? 28 00 80 52 69 02 40 F9 E0 03 13 AA 68 AA 35 39 28 ED 40 F9 00 01 3F D6"},
+    SignatureDefinition{SignatureId::ContainerScreenControllerGetSelectedSlotInfo, "FD 7B BD A9 F5 0B 00 F9 F4 4F 02 A9 FD 03 00 91 ? ? ? ? ? ? ? ? F4 03 00 AA 22 18 40 B9 ? ? ? ? 93 E2 31 91 F5 03 00 AA E0 03 13 AA ? ? ? ? ? ? ? ? E0 03 15 AA ? ? ? ? ? ? ? ? 88 A2 6F 39 89 FA 45 F9"},
+    SignatureDefinition{SignatureId::InventoryItemRendererRenderInternal, "EC 0F 17 FC EB 2B 01 6D E9 23 02 6D FD 7B 03 A9 FC 6F 04 A9 FA 67 05 A9 F8 5F 06 A9 F6 57 07 A9 F4 4F 08 A9 FD C3 00 91 FF 03 06 D1 5A D0 3B D5"},
+    SignatureDefinition{SignatureId::CameraPortalDistortionTick, "FF 03 03 D1 EA 23 00 FD E9 23 05 6D FD 7B 06 A9 FC 6F 07 A9 FA 67 08 A9 F8 5F 09 A9 F6 57 0A A9 F4 4F 0B A9 FD 83 01 91 54 D0 3B D5 F3 03 00 AA"},
+    SignatureDefinition{SignatureId::DimensionTransitionTickPortal, "FF C3 02 D1 FD 7B 05 A9 FC 6F 06 A9 FA 67 07 A9 F8 5F 08 A9 F6 57 09 A9 F4 4F 0A A9 FD 43 01 91 48 D0 3B D5 F4 03 01 AA F3 03 00 AA E8 03 00 F9"},
 }};
+
+#ifdef BEDROCKTOOLS_TRAJECTORY_ONLY
+bool shouldResolveSignature(SignatureId id) noexcept {
+    switch (id) {
+        case SignatureId::NormalTick:
+        case SignatureId::LevelDtor:
+        case SignatureId::ServerPlayerNormalTick:
+        case SignatureId::ServerPlayerDtor:
+        case SignatureId::ContainerScreenControllerOpen:
+        case SignatureId::ContainerScreenControllerDtor:
+        case SignatureId::ChatScreenOpen:
+        case SignatureId::ChatScreenDtor:
+        case SignatureId::RenderLevel:
+        case SignatureId::TessellatorBegin:
+        case SignatureId::TessellatorColor:
+        case SignatureId::TessellatorVertex:
+        case SignatureId::MeshHelpersRenderMeshImmediately:
+        case SignatureId::MeshHelpersRenderMeshImmediately2:
+        case SignatureId::RenderMaterialGroupCommon:
+        case SignatureId::ActorFetchNearbyActorsSorted:
+        case SignatureId::ActorIsPlayer:
+        case SignatureId::ActorIsInvisible:
+        case SignatureId::ActorGetOffhandSlot:
+        case SignatureId::BlockSourceIsSolidBlockingBlock:
+        case SignatureId::ItemStackBaseGetRawNameId:
+        case SignatureId::NbtTreeFind:
+            return true;
+        default:
+            return false;
+    }
+}
+#elif defined(BEDROCKTOOLS_ITEMHIGHLIGHTER_ONLY)
+bool shouldResolveSignature(SignatureId id) noexcept {
+    switch (id) {
+        case SignatureId::NormalTick:
+        case SignatureId::ClientInstanceUpdate:
+        case SignatureId::ContainerScreenControllerOpen:
+        case SignatureId::ContainerScreenControllerDtor:
+        case SignatureId::ContainerScreenControllerOnContainerSlotSelected:
+        case SignatureId::ContainerScreenControllerHandleSelectSlot:
+        case SignatureId::ContainerScreenControllerGetSelectedSlotInfo:
+        case SignatureId::ContainerScreenControllerHandleAutoPlace:
+        case SignatureId::InventoryItemRendererRenderInternal:
+        case SignatureId::ChatScreenOpen:
+        case SignatureId::ChatScreenDtor:
+        case SignatureId::ItemStackBaseGetRawNameId:
+        case SignatureId::NbtTreeFind:
+            return true;
+        default:
+            return false;
+    }
+}
+#elif defined(BEDROCKTOOLS_BETTERF3_ONLY)
+bool shouldResolveSignature(SignatureId id) noexcept {
+    switch (id) {
+        case SignatureId::NormalTick:
+        case SignatureId::ClientInstanceUpdate:
+        case SignatureId::ContainerScreenControllerOpen:
+        case SignatureId::ContainerScreenControllerDtor:
+        case SignatureId::ChatScreenOpen:
+        case SignatureId::ChatScreenDtor:
+        case SignatureId::VersionString:
+        case SignatureId::GetFov:
+        case SignatureId::GetPerspective:
+        case SignatureId::RaknetUpdate:
+        case SignatureId::LoopbackPacketSenderSendToServer:
+        case SignatureId::ServerPlayerNormalTick:
+        case SignatureId::BlockSourceGetBiome:
+        case SignatureId::BlockSourceGetBlock:
+        case SignatureId::BlockSourceGetBrightness:
+        case SignatureId::BlockSourceIsSolidBlockingBlock:
+        case SignatureId::Time:
+        case SignatureId::LevelGetHitResult:
+        case SignatureId::HitResultGetEntity:
+        case SignatureId::ActorFetchNearbyActorsSorted:
+        case SignatureId::ActorIsPlayer:
+        case SignatureId::MinecraftUIRenderContextDrawText:
+        case SignatureId::ScreenViewRender:
+            return true;
+        default:
+            return false;
+    }
+}
+#elif defined(BEDROCKTOOLS_IMMERSIVEPORTALS_ONLY)
+bool shouldResolveSignature(SignatureId id) noexcept {
+    switch (id) {
+        case SignatureId::NormalTick:
+        case SignatureId::LevelDtor:
+        case SignatureId::ServerPlayerNormalTick:
+        case SignatureId::ServerPlayerDtor:
+        case SignatureId::ContainerScreenControllerOpen:
+        case SignatureId::ContainerScreenControllerDtor:
+        case SignatureId::ChatScreenOpen:
+        case SignatureId::ChatScreenDtor:
+        case SignatureId::RenderLevel:
+        case SignatureId::TessellatorBegin:
+        case SignatureId::TessellatorColor:
+        case SignatureId::TessellatorVertex:
+        case SignatureId::MeshHelpersRenderMeshImmediately:
+        case SignatureId::MeshHelpersRenderMeshImmediately2:
+        case SignatureId::RenderMaterialGroupCommon:
+        case SignatureId::BlockSourceGetBlock:
+        case SignatureId::CameraPortalDistortionTick:
+        case SignatureId::DimensionTransitionTickPortal:
+            return true;
+        default:
+            return false;
+    }
+}
+#elif defined(BEDROCKTOOLS_AUTOARMOR_ONLY)
+bool shouldResolveSignature(SignatureId id) noexcept {
+    switch (id) {
+        case SignatureId::NormalTick:
+        case SignatureId::ContainerScreenControllerOpen:
+        case SignatureId::ContainerScreenControllerDtor:
+        case SignatureId::ChatScreenOpen:
+        case SignatureId::ChatScreenDtor:
+        case SignatureId::ItemStackBaseGetRawNameId:
+        case SignatureId::ItemStackBaseGetDamageValue:
+        case SignatureId::NbtTreeFind:
+            return true;
+        default:
+            return false;
+    }
+}
+#endif
 }
 
 bool resolveAll(std::string_view libraryName) {
@@ -162,12 +296,18 @@ bool resolveAll(std::string_view libraryName) {
     std::vector<std::string> patterns;
     patterns.reserve(definitions.size());
     for (const auto& definition : definitions) {
+#if defined(BEDROCKTOOLS_TRAJECTORY_ONLY) || defined(BEDROCKTOOLS_ITEMHIGHLIGHTER_ONLY) || defined(BEDROCKTOOLS_BETTERF3_ONLY) || defined(BEDROCKTOOLS_IMMERSIVEPORTALS_ONLY) || defined(BEDROCKTOOLS_AUTOARMOR_ONLY)
+        if (!shouldResolveSignature(definition.id)) continue;
+#endif
         if (!definition.pattern.empty()) patterns.emplace_back(definition.pattern);
     }
     const auto resolved = pl::memory::resolveSignatures(patterns, library.c_str());
     addresses.fill(0);
     bool any = false;
     for (const auto& definition : definitions) {
+#if defined(BEDROCKTOOLS_TRAJECTORY_ONLY) || defined(BEDROCKTOOLS_ITEMHIGHLIGHTER_ONLY) || defined(BEDROCKTOOLS_BETTERF3_ONLY) || defined(BEDROCKTOOLS_IMMERSIVEPORTALS_ONLY) || defined(BEDROCKTOOLS_AUTOARMOR_ONLY)
+        if (!shouldResolveSignature(definition.id)) continue;
+#endif
         std::uintptr_t address = 0;
         if (!definition.rtti.empty()) {
             const std::string rtti(definition.rtti);
