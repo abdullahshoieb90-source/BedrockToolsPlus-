@@ -139,10 +139,12 @@ enum class SessionRefusal {
     // block, so it is left alone.
     ScreenIsNotTheArmedBlock,
     // No local block interaction identified this screen (the server opened it,
-    // or it is a plugin's virtual container) and this build is not one the
-    // container offsets were read from, so the native manager cannot supply a
-    // bound either. Nothing says how many slots the screen has.
-    UnverifiedBuildWithoutLocalBlock,
+    // or it is a plugin's virtual container), this build is not one the
+    // container offsets were read from - and the screen does not show a
+    // container grid either, so it is not a storage screen at all. An empty
+    // container looks the same from here and is refused too, which costs
+    // nothing: there is nothing in it to take.
+    UnverifiedScreenShowsNoContainer,
     // The manager map was understood on a verified build and holds no container
     // collection: a screen that is not a storage container at all.
     ManagerHasNoContainer,
@@ -162,8 +164,9 @@ inline const char* describeRefusal(SessionRefusal reason) {
             return "screen event carried no controller";
         case SessionRefusal::ScreenIsNotTheArmedBlock:
             return "manager holds no container collection: not the block that was used";
-        case SessionRefusal::UnverifiedBuildWithoutLocalBlock:
-            return "server/virtual screen on an unverified build: no slot bound exists";
+        case SessionRefusal::UnverifiedScreenShowsNoContainer:
+            return "server/virtual screen on an unverified build shows no container grid "
+                   "(or the container is empty)";
         case SessionRefusal::ManagerHasNoContainer:
             return "manager holds no container collection and no block identified the screen";
         case SessionRefusal::EmptyBound:

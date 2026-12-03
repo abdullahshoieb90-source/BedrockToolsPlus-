@@ -168,7 +168,8 @@ Shipped as its own `ChestStealer.levipack` (entry `libChestStealer.so`); it is n
 
 **Chest Stealer** empties the storage container you open into your inventory, one stack at a time, using the game's own quick-move (the same "auto place" a shift-click runs) instead of hand-built packets.
 
-- A session only starts when **you** use a storage block — chest, trapped chest, copper chest, ender chest, barrel, shulker box, hopper, dispenser or dropper — and the container screen that follows belongs to that block. Your own inventory, a crafting table, an anvil or a villager trade screen is never touched, and entity containers (chest boats, minecart chests) are left alone because they never go through a block interaction.
+- On a **dedicated server** the chest is usually opened by the server, not by your own click, so nothing identifies the block. The module then asks the screen itself — through the same byte-pattern lookups it reads and moves stacks with, never through a version-specific offset — whether it really binds a container grid, and runs under the 54-slot defensive cap if it does. A screen that is not a container (crafting table, anvil, trade screen) answers that question with the game's own "no such collection" object and is left alone.
+- A session otherwise starts when **you** use a storage block — chest, trapped chest, copper chest, ender chest, barrel, shulker box, hopper, dispenser or dropper — and the container screen that follows belongs to that block. Your own inventory, a crafting table, an anvil or a villager trade screen is never touched, and entity containers (chest boats, minecart chests) are left alone because they never go through a block interaction.
 - **Blocks**, **Armor**, **Tools & Weapons** and **Other** are independent toggles (all on by default), so any combination can be taken. **Delay** (1–1000 ms, 50 ms by default — one game tick) paces the moves; raise it on servers that rate-limit inventory transactions.
 - **Best Armor Only** (on by default) takes only the strongest piece of each armor slot: material first (leather … netherite, with an addon's own set ranking above the vanilla ones), then total durability, then the durability left. What a container showed and what it already handed over is remembered per container (its position and dimension), so reopening the same chest does not work its way down the leftovers — only a genuinely stronger find is taken. **Armor Upgrade Only** (off by default) additionally leaves behind anything that is not better than what you are already wearing.
 - **Auto Close** (on by default) closes the container once no item of the enabled categories is left. It asks the game's own container manager to close the screen first; only when that is unavailable does it fall back to the launcher's Back key, which is dispatched on the Android UI thread and refused anywhere else rather than risking a call from the game thread.
@@ -183,7 +184,7 @@ On any other build — including **1.26.66** — the module runs in a reduced mo
 |---|---|---|
 | Container size from the game's manager/model | yes | not read (no manager, model or map access) |
 | Slot bound | game's size, intersected with the block you opened | the block you opened only |
-| Server-opened / virtual screens with no block | allowed, bounded | **no session** — nothing says how big the screen is |
+| Server-opened / virtual screens with no block | allowed, bounded | allowed, bounded — the screen is asked whether it binds the container grid, with no offset involved |
 | Moving stacks (quick-move) and reading them | yes | yes — these are byte-pattern lookups, not offsets |
 | Durability in the armor comparison | yes | unknown (material and names still apply) |
 | Worn armor for **Armor Upgrade Only** | read from the equipment component | not read — the rule takes the best piece instead |
@@ -212,7 +213,7 @@ The reasons a screen is turned away:
 | `another session is already running` | a second screen opened on top of the first |
 | `screen event carried no controller` | the game handed over no controller |
 | `manager holds no container collection: not the block that was used` | the screen that opened is not the block you clicked |
-| `server/virtual screen on an unverified build: no slot bound exists` | **the usual server case** — no local interaction identified the screen and this build is not `1.26.60.x`, so nothing says how many slots it has |
+| `server/virtual screen on an unverified build shows no container grid (or the container is empty)` | the screen is not a storage container at all (or it is empty, which costs nothing to skip) |
 | `manager holds no container collection and no block identified the screen` | not a storage container at all (crafting table, anvil, trade screen) |
 | `slot bound worked out to zero` | every bound that applied came out empty |
 

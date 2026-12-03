@@ -422,6 +422,42 @@ BlockPos containerIdentity(bedrocktools::sdk::Actor* player, const BlockPos& pos
     return identity;
 }
 
+// Does this screen actually bind the container grid?
+//
+// On a build whose layout was read, the manager's collection map answers this.
+// On any other build that map may not be touched, and a server-opened or
+// plugin-served screen has no local block either - which used to mean no
+// session at all. The question can still be answered without a single offset:
+// the stack accessor is resolved by byte pattern, and the game returns one
+// shared "no such collection" object for a collection a screen does not bind.
+// Asking for a collection that cannot exist yields that object, so anything
+// else coming back from "container_items" is evidence the grid is really there.
+//
+// An empty container is indistinguishable from a missing collection this way
+// and is therefore refused - which costs nothing, because an empty container
+// has nothing to take. A crafting table, anvil or trade screen is refused for
+// the same reason, which is the point: this is evidence, not an assumption.
+bool screenBindsContainer(const ContainerScreenController& controller) {
+    if (!controller.valid()) return false;
+
+    // A name no behavior pack and no screen can bind, so whatever comes back
+    // is the game's "missing collection" answer on this build.
+    static const std::string missingCollection("__bedrocktools_missing__");
+    const void* sentinel = controller.stack(missingCollection, 0).native();
+
+    const std::string& collection = containerCollection();
+    for (int slot = 0; slot < ContainerScreenController::MaxContainerSlots; ++slot) {
+        const ItemStack stack = controller.stack(collection, slot);
+        const void* native = stack.native();
+        if (!native || native == sentinel) continue;
+        // A slot object that is not the missing-collection answer: the screen
+        // binds this collection. An occupied slot is the strongest form of
+        // that evidence, so it ends the search immediately.
+        if (!stack.empty()) return true;
+    }
+    return false;
+}
+
 // How many slots may be accessed on an open container screen?
 //
 // The native manager's container map and model provide a bound when their
@@ -759,17 +795,25 @@ void ChestStealerModule::onScreenState(const bedrocktools::events::ScreenStateEv
             exactBounds = true;
         }
     } else if (!bedrocktools::sdk::containerAbiTrusted()) {
-        // No local storage block, and this game build is not one the container
-        // offsets were derived from, so the native manager cannot supply a
-        // bound either. There is nothing left that says how many slots this
-        // screen has - do not probe it.
-        //
-        // This is the gate a server-opened chest hits on an unverified build:
+        // No local storage block, and this build is not one the container
+        // offsets were derived from, so the native manager may not be asked
+        // for a bound either. This is what a server-opened chest looks like:
         // the server sends the screen without the client running its own
-        // UseItemOn, so nothing armed the session and nothing bounds it.
-        noteRefusedScreen(SessionRefusal::UnverifiedBuildWithoutLocalBlock, armedValid, blockSlots,
-                          nativeBounds);
-        return;
+        // UseItemOn, so nothing armed the session.
+        //
+        // The screen is still asked - without any offset - whether it binds
+        // the container grid at all. When it does, the session runs under the
+        // defensive cap, exactly as it already does on a verified build whose
+        // manager cannot be read: the stack accessor and the quick-move are
+        // byte-pattern lookups and do not depend on the build. When it does
+        // not, nothing here is a container and the screen is left alone.
+        if (!screenBindsContainer(controller)) {
+            noteRefusedScreen(SessionRefusal::UnverifiedScreenShowsNoContainer, armedValid,
+                              blockSlots, nativeBounds);
+            return;
+        }
+        slots = ContainerScreenController::MaxContainerSlots;
+        exactBounds = false;
     } else if (nativeBounds.accessible()) {
         slots = nativeBounds.slots;
         exactBounds = nativeBounds.exact;

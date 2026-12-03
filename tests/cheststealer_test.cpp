@@ -141,10 +141,20 @@ struct FakeScreen {
     std::vector<int> autoPlaceCalls;
     bool autoPlaceSucceeds = true;
     int removedPerMove = 1;
+    // A screen that does not bind the container grid at all (a crafting table,
+    // an anvil, a trade screen). The game answers such a request with its one
+    // shared "no such collection" object, which this models with a single
+    // stack every unbound lookup returns.
+    bool bindsContainer = true;
+    FakeStack missingCollectionStack{};
 
     static FakeScreen* current;
     static const void* getItemStack(void*, const std::string& collection, int slot) {
-        if (!current || collection != "container_items") return nullptr;
+        if (!current) return nullptr;
+        if (collection != "container_items" || !current->bindsContainer) {
+            // Every collection the screen does not bind yields the same object.
+            return current->missingCollectionStack.bytes.data();
+        }
         if (slot < 0 || slot >= static_cast<int>(current->slots.size())) return nullptr;
         current->stackCalls.push_back(slot);
         return current->slots[static_cast<std::size_t>(slot)].bytes.data();
@@ -920,7 +930,9 @@ void testUnverifiedBuildTakesNoOffsetDerivedPath() {
     assert(stack.maxDamage() == 0);
 
     // A server/virtual screen has no local block and no trustworthy native
-    // bound left, so no session starts at all.
+    // bound. The session still runs - the stack accessor and the quick-move
+    // are byte-pattern lookups - but under the defensive cap, and the bound is
+    // explicitly not proven.
     FakeDimension dimension(reinterpret_cast<void*>(0x1));
     FakePlayer player(&dimension);
     FakeClient client(&player);
@@ -929,16 +941,132 @@ void testUnverifiedBuildTakesNoOffsetDerivedPath() {
     ChestStealerModule unidentified;
     unidentified.onInit();
     unidentified.setMasterEnabled(true);
-    const std::size_t readsBefore = screen.stackCalls.size();
     bedrocktools::events::ScreenStateEvent serverScreen{
         bedrocktools::events::ScreenKind::Container,
         bedrocktools::events::ScreenPhase::Opened,
         controller.ptr()};
     bedrocktools::events::bus().publish(serverScreen);
-    assert(!unidentified.m_active);
-    assert(screen.stackCalls.size() == readsBefore); // the screen was not probed
+    assert(unidentified.m_active);
+    assert(unidentified.m_slots == ContainerScreenController::MaxContainerSlots);
+    assert(!unidentified.m_boundsExact);   // a cap on our own reads, not a size
+    assert(!unidentified.m_sessionIdentified); // no block, so no armor memory
+    assert(manager.closeCalls == 0);       // still no offset-derived call
+    bedrocktools::events::bus().clear();
 
     std::cout << "[PASS] unverified build takes no offset-derived path\n";
+}
+
+// The case this whole gate exists for: a dedicated server opens the chest
+// itself, so no local UseItemOn ever arms a session and the build is not one
+// the container offsets were read from. Reading a slot and quick-moving it are
+// byte-pattern lookups, so both still work - and that is what V-Client's
+// ChestStealer relies on too, having no build gate at all. The difference kept
+// here is that the bound stays a declared cap instead of a size inferred from
+// the highest occupied slot.
+void testServerOpenedChestStealsOnAnUnverifiedBuild() {
+    resetGame();
+    clearWorld();
+    g_gameVersion = "1.26.66.2";
+    assert(!bedrocktools::sdk::containerAbiTrusted());
+
+    FakeItem diamond = makeItem();
+    FakeScreen screen;
+    FakeScreen::current = &screen;
+    // Beyond a single chest, to show the walk is not capped at an inferred 27.
+    screen.slots[40].set(diamond, "minecraft:diamond", 4);
+
+    FakeManager manager;
+    FakeScreenController controller(&manager);
+
+    FakeDimension dimension(reinterpret_cast<void*>(0x1));
+    FakePlayer player(&dimension);
+    FakeClient client(&player);
+    g_client = &client;
+
+    ChestStealerModule module;
+    module.onInit();
+    module.setMasterEnabled(true);
+
+    // No GameModeActionEvent at all: the screen simply appears.
+    bedrocktools::events::ScreenStateEvent opened{
+        bedrocktools::events::ScreenKind::Container,
+        bedrocktools::events::ScreenPhase::Opened,
+        controller.ptr()};
+    bedrocktools::events::bus().publish(opened);
+
+    assert(module.m_active);
+    assert(module.m_lastRefusal == cheststealer::SessionRefusal::None);
+    assert(module.m_slots == ContainerScreenController::MaxContainerSlots);
+    assert(!module.m_boundsExact);
+    assert(!module.m_sessionIdentified);
+
+    // And it actually takes the stack the server's screen is showing.
+    module.m_nextStepAt = {};
+    module.step();
+    assert((screen.autoPlaceCalls == std::vector<int>{40}));
+    assert(module.m_movesRequested == 1);
+
+    module.m_nextStepAt = {};
+    module.step();
+    assert(module.m_movesApplied == 1);
+
+    // Nothing offset-derived was used to get there.
+    assert(manager.closeCalls == 0);
+    assert(manager.fakeCloseCalls == 0);
+    bedrocktools::events::bus().clear();
+
+    std::cout << "[PASS] server-opened chest steals on an unverified build\n";
+}
+
+// The counterpart of the session above: a screen that does not bind the
+// container grid at all - a crafting table, an anvil, a trade screen - must
+// still be left alone on a build where the manager's collection map may not
+// be read. The evidence is the game's own "no such collection" answer, so no
+// offset is involved in telling the two apart.
+void testUnverifiedBuildLeavesANonContainerScreenAlone() {
+    resetGame();
+    clearWorld();
+    g_gameVersion = "1.26.66.2";
+    assert(!bedrocktools::sdk::containerAbiTrusted());
+
+    FakeScreen screen;
+    FakeScreen::current = &screen;
+    screen.bindsContainer = false; // every lookup yields the missing-collection object
+
+    FakeManager manager;
+    FakeScreenController controller(&manager);
+
+    FakeDimension dimension(reinterpret_cast<void*>(0x1));
+    FakePlayer player(&dimension);
+    FakeClient client(&player);
+    g_client = &client;
+
+    ChestStealerModule module;
+    module.onInit();
+    module.setMasterEnabled(true);
+    bedrocktools::events::ScreenStateEvent opened{
+        bedrocktools::events::ScreenKind::Container,
+        bedrocktools::events::ScreenPhase::Opened,
+        controller.ptr()};
+    bedrocktools::events::bus().publish(opened);
+
+    assert(!module.m_active);
+    assert(module.m_lastRefusal == cheststealer::SessionRefusal::UnverifiedScreenShowsNoContainer);
+    assert(screen.autoPlaceCalls.empty()); // nothing was moved on a foreign screen
+    bedrocktools::events::bus().clear();
+
+    // An empty container answers exactly like a screen with no grid, and is
+    // refused for the same reason. That costs nothing: there is nothing in it.
+    screen.bindsContainer = true;
+    ChestStealerModule onEmpty;
+    onEmpty.onInit();
+    onEmpty.setMasterEnabled(true);
+    bedrocktools::events::bus().publish(opened);
+    assert(!onEmpty.m_active);
+    assert(onEmpty.m_lastRefusal == cheststealer::SessionRefusal::UnverifiedScreenShowsNoContainer);
+    bedrocktools::events::bus().clear();
+
+    std::cout << "[PASS] unverified build leaves a non-container screen alone\n";
 }
 
 void testUnverifiedBuildStillStealsFromAnIdentifiedBlock() {
@@ -1124,19 +1252,21 @@ void testRefusedScreensNameTheGateThatFired() {
         bedrocktools::events::bus().clear();
     }
 
-    // 3. The server/virtual screen on an unverified build - the gate this
-    //    whole diagnostic exists for. No local block armed the session and the
-    //    native manager may not be read on this build, so nothing bounds it.
+    // 3. A screen on an unverified build that shows no container grid. The
+    //    server-opened chest that does show one is covered separately; this is
+    //    the screen that is genuinely not a container.
     {
         g_gameVersion = "1.26.66.2";
         assert(!bedrocktools::sdk::containerAbiTrusted());
+        screen.bindsContainer = false;
         ChestStealerModule module;
         module.onInit();
         module.setMasterEnabled(true);
         bedrocktools::events::bus().publish(opened);
         assert(!module.m_active);
         assert(module.m_lastRefusal ==
-               cheststealer::SessionRefusal::UnverifiedBuildWithoutLocalBlock);
+               cheststealer::SessionRefusal::UnverifiedScreenShowsNoContainer);
+        screen.bindsContainer = true;
         bedrocktools::events::bus().clear();
     }
 
@@ -1191,7 +1321,7 @@ void testRefusedScreensNameTheGateThatFired() {
         cheststealer::SessionRefusal::SessionActive,
         cheststealer::SessionRefusal::NoController,
         cheststealer::SessionRefusal::ScreenIsNotTheArmedBlock,
-        cheststealer::SessionRefusal::UnverifiedBuildWithoutLocalBlock,
+        cheststealer::SessionRefusal::UnverifiedScreenShowsNoContainer,
         cheststealer::SessionRefusal::ManagerHasNoContainer,
         cheststealer::SessionRefusal::EmptyBound,
     };
@@ -1217,6 +1347,8 @@ int main() {
     testAutoCloseUsesManagerThenGatedKeyFallback();
     testBoundedStealMovesAndRefusal();
     testUnverifiedBuildTakesNoOffsetDerivedPath();
+    testServerOpenedChestStealsOnAnUnverifiedBuild();
+    testUnverifiedBuildLeavesANonContainerScreenAlone();
     testUnverifiedBuildStillStealsFromAnIdentifiedBlock();
     testWornArmorIsOnlyReadOnAVerifiedBuild();
     testRefusedScreensNameTheGateThatFired();
