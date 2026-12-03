@@ -827,6 +827,192 @@ void testOpenInventoryPocketAndClassicUi() {
     std::cout << "[PASS] Open-inventory Pocket UI, Classic UI, cursor pause & Crafting Table rejection\n";
 }
 
+// --- Clean Up Armor ---------------------------------------------------------
+//
+// Giving a player's item away cannot be undone, so every rule in the disposal
+// decision is written to fail towards keeping the piece. These cases pin that
+// down: what it refuses to touch, what it keeps, and the one case where it
+// really does hand something over.
+void testCleanUpArmorDecisionRules() {
+    aa::Config on{};
+    on.cleanUpArmor = true;
+
+    std::array<aa::ArmorPiece, aa::kArmorSlotCount> worn{};
+    worn[static_cast<std::size_t>(aa::ArmorSlot::Chestplate)] =
+        aa::classifyArmorItem("netherite_chestplate");
+    worn[static_cast<std::size_t>(aa::ArmorSlot::Helmet)] =
+        aa::classifyArmorItem("diamond_helmet");
+
+    const auto leatherChest = aa::classifyArmorItem("leather_chestplate");
+    const auto diamondChest = aa::classifyArmorItem("diamond_chestplate");
+
+    // 1. The rule is off by default: nothing is ever given away by accident.
+    {
+        aa::Config off{};
+        assert(!off.cleanUpArmor);
+        assert(aa::judgeDisposal(leatherChest, worn, true, off) == aa::DisposalVerdict::RuleOff);
+    }
+
+    // 2. A piece clearly beaten by what is worn, in scope, is handed back.
+    assert(aa::judgeDisposal(leatherChest, worn, true, on) == aa::DisposalVerdict::Dispose);
+
+    // 3. The same piece out of scope is kept: the default scope only covers
+    //    what arrived during this container visit.
+    assert(aa::judgeDisposal(leatherChest, worn, false, on) == aa::DisposalVerdict::OutOfScope);
+
+    // 4. ...unless the scope is widened to any weaker piece.
+    {
+        aa::Config anyWeaker = on;
+        anyWeaker.disposalScope = aa::DisposalScope::AnyWeaker;
+        assert(aa::judgeDisposal(leatherChest, worn, false, anyWeaker) ==
+               aa::DisposalVerdict::Dispose);
+    }
+
+    // 5. A real gap is a real gap: diamond under netherite is given away, the
+    //    answer the feature was asked for.
+    const std::size_t chestIdx = static_cast<std::size_t>(aa::ArmorSlot::Chestplate);
+    assert(aa::scoreArmorPiece(diamondChest, on) < aa::scoreArmorPiece(worn[chestIdx], on));
+    assert(aa::judgeDisposal(diamondChest, worn, true, on) == aa::DisposalVerdict::Dispose);
+
+    // 6. A near-tie is kept as a spare. Gold and chainmail have the same
+    //    defense and differ only by the tier tie-break, which is not a reason
+    //    to give a player's armor away.
+    {
+        std::array<aa::ArmorPiece, aa::kArmorSlotCount> chainWorn{};
+        chainWorn[chestIdx] = aa::classifyArmorItem("chainmail_chestplate");
+        const auto goldChest = aa::classifyArmorItem("gold_chestplate");
+        assert(aa::scoreArmorPiece(goldChest, on) <
+               aa::scoreArmorPiece(chainWorn[chestIdx], on));
+        assert(aa::judgeDisposal(goldChest, chainWorn, true, on) ==
+               aa::DisposalVerdict::NotClearlyBeaten);
+    }
+
+    // 7. An empty armor slot means the piece is about to be worn, not binned.
+    {
+        std::array<aa::ArmorPiece, aa::kArmorSlotCount> bare{};
+        assert(aa::judgeDisposal(leatherChest, bare, true, on) == aa::DisposalVerdict::SlotEmpty);
+    }
+
+    // 8. Things that are not wearable armor are never this rule's business,
+    //    however worthless they look next to netherite.
+    assert(aa::judgeDisposal(aa::classifyArmorItem("elytra"), worn, true, on) ==
+           aa::DisposalVerdict::NotArmor);
+    assert(aa::judgeDisposal(aa::classifyArmorItem("carved_pumpkin"), worn, true, on) ==
+           aa::DisposalVerdict::NotArmor);
+    assert(aa::judgeDisposal(aa::classifyArmorItem("netherite_sword"), worn, true, on) ==
+           aa::DisposalVerdict::NotArmor);
+
+    // 9. Mending, Thorns and real Protection keep a piece whatever the score
+    //    says; a throwaway Protection I roll does not.
+    {
+        auto mending = aa::classifyArmorItem("leather_chestplate");
+        mending.enchants.applyEnchant(aa::kEnchantMending, 1);
+        assert(aa::judgeDisposal(mending, worn, true, on) == aa::DisposalVerdict::Protected);
+
+        auto thorns = aa::classifyArmorItem("leather_chestplate");
+        thorns.enchants.applyEnchant(aa::kEnchantThorns, 1);
+        assert(aa::judgeDisposal(thorns, worn, true, on) == aa::DisposalVerdict::Protected);
+
+        auto prot3 = aa::classifyArmorItem("leather_chestplate");
+        prot3.enchants.applyEnchant(aa::kEnchantProtection, aa::kKeepProtectionAtLeast);
+        assert(aa::judgeDisposal(prot3, worn, true, on) == aa::DisposalVerdict::Protected);
+
+        auto prot1 = aa::classifyArmorItem("leather_chestplate");
+        prot1.enchants.applyEnchant(aa::kEnchantProtection, 1);
+        assert(aa::judgeDisposal(prot1, worn, true, on) == aa::DisposalVerdict::Dispose);
+
+        // Turning the protection off lets even a Mending piece go.
+        aa::Config noKeep = on;
+        noKeep.keepEnchantedArmor = false;
+        assert(aa::judgeDisposal(mending, worn, true, noKeep) == aa::DisposalVerdict::Dispose);
+    }
+
+    std::cout << "[PASS] Clean Up Armor decision rules\n";
+}
+
+// Picking which piece to hand over, and the one case that must never happen:
+// giving away the very piece that is about to be equipped.
+void testCleanUpArmorSelection() {
+    aa::Config cfg{};
+    cfg.cleanUpArmor = true;
+
+    std::array<aa::ArmorPiece, aa::kArmorSlotCount> worn{};
+    worn[static_cast<std::size_t>(aa::ArmorSlot::Chestplate)] =
+        aa::classifyArmorItem("netherite_chestplate");
+    worn[static_cast<std::size_t>(aa::ArmorSlot::Boots)] =
+        aa::classifyArmorItem("netherite_boots");
+
+    std::array<aa::ArmorPiece, aa::kTotalInventorySlots> inventory{};
+    std::array<bool, aa::kTotalInventorySlots> inScope{};
+
+    inventory[2] = aa::classifyArmorItem("iron_chestplate");   // beaten
+    inventory[5] = aa::classifyArmorItem("leather_chestplate"); // beaten harder
+    inventory[7] = aa::classifyArmorItem("leather_boots");      // beaten, out of scope
+    inScope[2] = true;
+    inScope[5] = true;
+    inScope[7] = false;
+
+    // The worst piece goes first, so the junk clears fastest.
+    const aa::DisposalAction first =
+        aa::selectDisposalAction(worn, inventory, inScope, aa::kTotalInventorySlots, cfg);
+    assert(first.valid);
+    assert(first.sourceInventorySlot == 5);
+    assert(first.expectedRawNameId == "leather_chestplate");
+    assert(first.candidateScore < first.wornScore);
+
+    // With that one gone the iron is next; the out-of-scope boots are not.
+    inventory[5] = aa::ArmorPiece{};
+    inScope[5] = false;
+    const aa::DisposalAction second =
+        aa::selectDisposalAction(worn, inventory, inScope, aa::kTotalInventorySlots, cfg);
+    assert(second.valid);
+    assert(second.sourceInventorySlot == 2);
+
+    inventory[2] = aa::ArmorPiece{};
+    inScope[2] = false;
+    const aa::DisposalAction none =
+        aa::selectDisposalAction(worn, inventory, inScope, aa::kTotalInventorySlots, cfg);
+    assert(!none.valid); // slot 7 stays: it never arrived this session
+
+    // A piece the equip step is about to put on is never handed over in the
+    // same breath, even when it is in scope and beaten on paper.
+    {
+        std::array<aa::ArmorPiece, aa::kArmorSlotCount> bareChest{};
+        bareChest[static_cast<std::size_t>(aa::ArmorSlot::Boots)] =
+            aa::classifyArmorItem("netherite_boots");
+
+        std::array<aa::ArmorPiece, aa::kTotalInventorySlots> inv{};
+        std::array<bool, aa::kTotalInventorySlots> scope{};
+        inv[3] = aa::classifyArmorItem("leather_boots");
+        scope[3] = true;
+
+        aa::EquipAction equipping{};
+        equipping.valid = true;
+        equipping.sourceInventorySlot = 3;
+
+        const aa::DisposalAction blocked = aa::selectDisposalAction(
+            bareChest, inv, scope, aa::kTotalInventorySlots, cfg, equipping);
+        assert(!blocked.valid);
+
+        // Without the pending equip the same piece is fair game.
+        const aa::DisposalAction allowed =
+            aa::selectDisposalAction(bareChest, inv, scope, aa::kTotalInventorySlots, cfg);
+        assert(allowed.valid && allowed.sourceInventorySlot == 3);
+    }
+
+    // The rule switched off selects nothing at all.
+    {
+        aa::Config off{};
+        std::array<aa::ArmorPiece, aa::kTotalInventorySlots> inv{};
+        std::array<bool, aa::kTotalInventorySlots> scope{};
+        inv[0] = aa::classifyArmorItem("leather_chestplate");
+        scope[0] = true;
+        assert(!aa::selectDisposalAction(worn, inv, scope, aa::kTotalInventorySlots, off).valid);
+    }
+
+    std::cout << "[PASS] Clean Up Armor selection order and equip precedence\n";
+}
+
 void testConfigPersistenceAndMenuCallbacks() {
     AutoArmorModule mod;
     assert(mod.onMenuConfigChanged("mode", "Inventory Only"));
@@ -839,6 +1025,9 @@ void testConfigPersistenceAndMenuCallbacks() {
     assert(mod.onMenuConfigChanged("restoreHotbarSlot", "false"));
     assert(mod.onMenuConfigChanged("equipWhileUsingItem", "true"));
     assert(mod.onMenuConfigChanged("preferThorns", "false"));
+    assert(mod.onMenuConfigChanged("cleanUpArmor", "true"));
+    assert(mod.onMenuConfigChanged("disposalScope", "Any Weaker"));
+    assert(mod.onMenuConfigChanged("keepEnchantedArmor", "false"));
 
     nlohmann::json saved;
     mod.saveConfig(saved);
@@ -847,6 +1036,7 @@ void testConfigPersistenceAndMenuCallbacks() {
     assert(saved["enchantPriority"].get<std::string>() == "2,Balanced,Protection,Blast,Fire,Projectile");
     assert(saved["equipDelayMs"].get<int>() == 250);
     assert(saved["minDurabilityPercent"].get<int>() == 15);
+    assert(saved["disposalScope"].get<std::string>() == "1,This Chest Only,Any Weaker");
 
     AutoArmorModule restored;
     restored.loadConfig(saved);
@@ -861,6 +1051,24 @@ void testConfigPersistenceAndMenuCallbacks() {
     assert(!cfg.restoreHotbarSlot);
     assert(cfg.equipWhileUsingItem);
     assert(!cfg.preferThorns);
+    assert(cfg.cleanUpArmor);
+    assert(cfg.disposalScope == aa::DisposalScope::AnyWeaker);
+    assert(!cfg.keepEnchantedArmor);
+
+    // Clean Up Armor must be off on a config that predates it, so updating
+    // never silently starts giving a player's spare armor away.
+    {
+        nlohmann::json legacy = saved;
+        legacy.erase("cleanUpArmor");
+        legacy.erase("disposalScope");
+        legacy.erase("keepEnchantedArmor");
+        AutoArmorModule upgraded;
+        upgraded.loadConfig(legacy);
+        const auto legacyCfg = upgraded.snapshotConfig();
+        assert(!legacyCfg.cleanUpArmor);
+        assert(legacyCfg.disposalScope == aa::DisposalScope::SessionLoot);
+        assert(legacyCfg.keepEnchantedArmor);
+    }
 
     // Verify numeric index radio updates (as sent by LeviLauncher) and legacy label configs.
     assert(restored.onMenuConfigChanged("mode", "0"));
@@ -1099,6 +1307,8 @@ int main() {
     testSafetyGuardsAndDurabilityRescue();
     testHotbarTwoTickEquipAndRestore();
     testOpenInventoryPocketAndClassicUi();
+    testCleanUpArmorDecisionRules();
+    testCleanUpArmorSelection();
     testConfigPersistenceAndMenuCallbacks();
     testRealDeviceRegressions();
     std::cout << "ALL AUTO ARMOR TESTS PASSED\n";

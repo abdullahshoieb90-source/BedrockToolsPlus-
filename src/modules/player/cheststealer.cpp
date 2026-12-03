@@ -6,6 +6,7 @@
 
 #include <bedrocktools/events/EventBus.hpp>
 #include <bedrocktools/memory/Signatures.hpp>
+#include <bedrocktools/sdk/ArmorLedger.hpp>
 #include <bedrocktools/sdk/GameBuild.hpp>
 #include <bedrocktools/sdk/Memory.hpp>
 #include <bedrocktools/sdk/Offsets.hpp>
@@ -142,11 +143,21 @@ bool armorIsWanted(const ArmorPolicy& policy,
                    const ArmorSet& worn,
                    bool wornKnown,
                    ArmorSlot slot,
-                   const ArmorScore& score) {
+                   const ArmorScore& score,
+                   std::string_view identity = {},
+                   int identityDamage = 0) {
     // Not one of the four slots the player wears (the elytra, horse and wolf
     // armor, an addon item that only calls itself armor): there is no strength
     // to compare it by, so it is left to the Armor toggle as before.
     if (!isArmorSlot(slot)) return true;
+
+    // Auto Armor handed this exact piece back to the container during this
+    // session. Taking it again is the loop the two modules would otherwise
+    // run forever, so it stays where it is whatever the policy says.
+    if (!identity.empty() &&
+        bedrocktools::sdk::armorledger::wasDisposed(identity, identityDamage)) {
+        return false;
+    }
 
     if (policy.bestOnly) {
         const std::size_t index = armorIndex(slot);
@@ -486,6 +497,11 @@ bedrocktools::sdk::ContainerBounds detectContainerBounds(
 struct ArmorPiece {
     ArmorSlot slot = ArmorSlot::None;
     ArmorScore score;
+    // What the shared armor ledger names this piece by. Auto Armor reads the
+    // same two values off the stack, so the two modules agree on which piece
+    // is which without sharing a classification.
+    std::string rawNameId;
+    int damage = 0;
 };
 
 // What one look at the container found: which slots hold an item matching the
@@ -560,6 +576,8 @@ ContainerSnapshot scanContainer(
             // strength worth reading; the rest is taken without being compared.
             if (isArmorSlot(candidate.armor.slot)) {
                 candidate.armor.score = armorScoreOf(stack, classification.name);
+                candidate.armor.rawNameId = stack.rawNameId();
+                candidate.armor.damage = stack.damage();
             }
         }
     }
@@ -579,7 +597,8 @@ ContainerSnapshot scanContainer(
     for (int index = 0; index < candidateCount; ++index) {
         const Candidate& candidate = candidates[index];
         if (!armorIsWanted(context.armorPolicy, context.targets, context.worn, context.wornKnown,
-                           candidate.armor.slot, candidate.armor.score)) {
+                           candidate.armor.slot, candidate.armor.score,
+                           candidate.armor.rawNameId, candidate.armor.damage)) {
             continue;
         }
         snapshot.occupied[snapshot.stacks] = candidate.slot;
@@ -839,6 +858,11 @@ void ChestStealerModule::onScreenState(const bedrocktools::events::ScreenStateEv
         return;
     }
 
+    // A fresh visit starts with a clean ledger: nothing in the inventory has
+    // come out of *this* container yet, so Auto Armor's Clean Up rule has
+    // nothing in scope until a move actually lands.
+    bedrocktools::sdk::armorledger::clearSession();
+
     m_controller = event.controller;
     m_active = true;
     m_slots = slots;
@@ -1032,7 +1056,15 @@ void ChestStealerModule::step() {
                 // piece was still in flight, so the container is looked at once
                 // more before the next piece is picked.
                 m_armorTargets.taken.remember(m_pendingArmorSlot, m_pendingArmorScore);
+                // Auto Armor's Clean Up rule only gives away armor that came
+                // out of a container during this session; this is where that
+                // becomes true of this piece.
+                if (!m_pendingArmorName.empty()) {
+                    bedrocktools::sdk::armorledger::recordArrived(
+                        m_pendingArmorName, m_pendingArmorDamage);
+                }
                 m_pendingArmorSlot = ArmorSlot::None;
+                m_pendingArmorName.clear();
                 m_nextStepAt = Clock::now() + std::chrono::milliseconds(clampedDelayMs());
                 return;
             }
@@ -1096,6 +1128,8 @@ void ChestStealerModule::step() {
     m_pendingItems = before.items;
     m_pendingArmorSlot = piece.slot;
     m_pendingArmorScore = piece.score;
+    m_pendingArmorName = piece.rawNameId;
+    m_pendingArmorDamage = piece.damage;
     m_nextStepAt = Clock::now() + std::chrono::milliseconds(clampedDelayMs());
 }
 
@@ -1159,6 +1193,8 @@ void ChestStealerModule::endSession() {
     m_pendingStacks = 0;
     m_pendingItems = 0;
     m_pendingArmorSlot = ArmorSlot::None;
+    m_pendingArmorName.clear();
+    m_pendingArmorDamage = 0;
     m_preferredSlot = 0;
     m_refusedSlots = 0;
     m_movesRequested = 0;
@@ -1172,4 +1208,7 @@ void ChestStealerModule::endSession() {
     m_armorTargets.reset();
     m_wornArmor.reset();
     m_nextStepAt = TimePoint{};
+
+    // The shared ledger only ever describes the container visit in progress.
+    bedrocktools::sdk::armorledger::clearSession();
 }

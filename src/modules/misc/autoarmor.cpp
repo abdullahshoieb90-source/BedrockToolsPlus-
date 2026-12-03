@@ -5,6 +5,7 @@
 #include <bedrocktools/events/LocalPlayerTickEvent.hpp>
 #include <bedrocktools/events/ScreenStateEvent.hpp>
 #include <bedrocktools/memory/Signatures.hpp>
+#include <bedrocktools/sdk/ArmorLedger.hpp>
 #include <bedrocktools/sdk/Offsets.hpp>
 #include <pl/memory/Vtable.hpp>
 
@@ -562,6 +563,9 @@ struct ManagerCollectionInfo {
     bool hasCombined = false;
     bool hasHotbar = false;
     bool hasInventory = false;
+    // The chest/barrel grid. Present on a storage screen, absent on the player
+    // inventory. It is the only place the Clean Up rule may put a piece.
+    bool hasContainer = false;
 };
 
 // Safely walks ContainerManagerController::mContainers (+0x28, libc++ std::unordered_map)
@@ -605,6 +609,8 @@ ManagerCollectionInfo inspectManagerCollections(void* manager) {
                 info.hasHotbar = true;
             } else if (key == "inventory_items") {
                 info.hasInventory = true;
+            } else if (key == "container_items") {
+                info.hasContainer = true;
             }
         }
         node = nextNode;
@@ -864,6 +870,9 @@ aa::Config AutoArmorModule::snapshotConfig() const {
     cfg.restoreHotbarSlot = restoreHotbarSlot;
     cfg.equipWhileUsingItem = equipWhileUsingItem;
     cfg.preferThorns = preferThorns;
+    cfg.cleanUpArmor = cleanUpArmor;
+    cfg.disposalScope = static_cast<aa::DisposalScope>(std::clamp(disposalScope, 0, 1));
+    cfg.keepEnchantedArmor = keepEnchantedArmor;
     return cfg;
 }
 
@@ -938,6 +947,10 @@ bool AutoArmorModule::isChatOpen() const noexcept {
 
 std::uint64_t AutoArmorModule::equipCount() const noexcept {
     return m_equipCount.load(std::memory_order_acquire);
+}
+
+std::uint64_t AutoArmorModule::disposeCount() const noexcept {
+    return m_disposeCount.load(std::memory_order_acquire);
 }
 
 void AutoArmorModule::onLocalPlayerTick(void* localPlayer) {
@@ -1071,6 +1084,177 @@ void AutoArmorModule::onLocalPlayerTick(void* localPlayer) {
     }
 }
 
+namespace {
+
+// Hands one clearly-beaten armor piece back to the open container.
+//
+// This runs on a storage screen, where "armor_items" does not exist, so the
+// worn set is read from the player instead of from the screen. Nothing new is
+// called into the game: the transfer uses the same handlePlaceOne/handleTakeAll
+// the equip path already uses, with "container_items" as the destination.
+//
+// Every collection touched is confirmed present in the manager's map first,
+// for the same reason the equip path does it: _transfer on a collection this
+// screen does not have would hand nullptr to ContainerController::getItem.
+bool runCleanUpOnContainerScreen(
+    void* manager,
+    const ManagerCollectionInfo& collections,
+    const aa::Config& cfg,
+    std::uint64_t nowMs) {
+    if (!cfg.cleanUpArmor) return false;
+    if (!collections.inspectedMap || !collections.hasContainer) return false;
+
+    void* getTakeableRaw =
+        readVtableSlot(manager, off::VTable::ContainerManagerControllerGetTakeableItemStackBase);
+    void* handlePlaceOneRaw =
+        readVtableSlot(manager, off::VTable::ContainerManagerControllerHandlePlaceOne);
+    void* handleTakeAllRaw =
+        readVtableSlot(manager, off::VTable::ContainerManagerControllerHandleTakeAll);
+    if (!getTakeableRaw || !handlePlaceOneRaw) return false;
+
+    auto getTakeable = reinterpret_cast<ContainerManagerGetTakeableFn>(getTakeableRaw);
+    auto handlePlaceOne = reinterpret_cast<ContainerManagerHandlePlaceOneFn>(handlePlaceOneRaw);
+    auto handleTakeAll = handleTakeAllRaw
+        ? reinterpret_cast<ContainerManagerHandleTakeAllFn>(handleTakeAllRaw)
+        : nullptr;
+
+    static constexpr std::string_view kMissingCollection = "__aa_missing__";
+    static constexpr std::string_view kCursorCollection = "cursor_items";
+    static constexpr std::string_view kHotbarCollection = "hotbar_items";
+    static constexpr std::string_view kInventoryCollection = "inventory_items";
+    static constexpr std::string_view kCombinedCollection = "combined_hotbar_and_inventory_items";
+    static constexpr std::string_view kContainerCollection = "container_items";
+
+    const void* missingSentinel = getTakeable(manager, BedrockSlotData{kMissingCollection, 0});
+
+    // Never act while the player is dragging something on the cursor.
+    if (collections.hasCursor) {
+        const void* cursorStack = getTakeable(manager, BedrockSlotData{kCursorCollection, 0});
+        void* cursorItem = nullptr;
+        if (isValidPtr(cursorStack) && cursorStack != missingSentinel &&
+            isStackNonEmpty(cursorStack, cursorItem)) {
+            return false;
+        }
+    }
+
+    // The armor the player is wearing, read from the player: this screen has
+    // no armor_items collection to read it from.
+    void* trackedPlayer = nullptr;
+    {
+        std::lock_guard lock(s_stateMutex);
+        trackedPlayer = s_state.trackedPlayer;
+    }
+    if (!isValidPtr(trackedPlayer) || isActorRemoved(trackedPlayer)) return false;
+    void* armorContainer = readPlayerArmorContainer(trackedPlayer);
+    if (!isValidPtr(armorContainer)) return false;
+    const ContainerSlice armorSlots = readFillingContainer(armorContainer);
+    // Without a readable worn set there is nothing to compare against, and a
+    // comparison that cannot be made must never end in giving an item away.
+    if (armorSlots.count < aa::kArmorSlotCount) return false;
+
+    std::array<aa::ArmorPiece, aa::kArmorSlotCount> equipped{};
+    for (std::size_t i = 0; i < aa::kArmorSlotCount; ++i) {
+        equipped[i] = inspectItemStack(armorSlots.stack(i));
+    }
+
+    // The player's 36 slots as this screen lays them out.
+    std::array<aa::ArmorPiece, aa::kTotalInventorySlots> inventory{};
+    bool useCombined = false;
+    if (collections.hasCombined) {
+        for (std::size_t rawSlot = 0; rawSlot < aa::kTotalInventorySlots; ++rawSlot) {
+            const void* stack =
+                getTakeable(manager, BedrockSlotData{kCombinedCollection, static_cast<int>(rawSlot)});
+            if (isValidPtr(stack) && stack != missingSentinel) {
+                useCombined = true;
+                inventory[rawSlot] = inspectItemStack(stack);
+            }
+        }
+    }
+    if (!useCombined) {
+        bool sawClassic = false;
+        if (collections.hasHotbar) {
+            for (std::size_t rawSlot = 0; rawSlot < aa::kHotbarSlotCount; ++rawSlot) {
+                const void* stack =
+                    getTakeable(manager, BedrockSlotData{kHotbarCollection, static_cast<int>(rawSlot)});
+                if (isValidPtr(stack) && stack != missingSentinel) {
+                    sawClassic = true;
+                    inventory[rawSlot] = inspectItemStack(stack);
+                }
+            }
+        }
+        if (collections.hasInventory) {
+            const std::size_t mainCount = aa::kTotalInventorySlots - aa::kHotbarSlotCount;
+            for (std::size_t invIdx = 0; invIdx < mainCount; ++invIdx) {
+                const void* stack =
+                    getTakeable(manager, BedrockSlotData{kInventoryCollection, static_cast<int>(invIdx)});
+                if (isValidPtr(stack) && stack != missingSentinel) {
+                    sawClassic = true;
+                    inventory[aa::kHotbarSlotCount + invIdx] = inspectItemStack(stack);
+                }
+            }
+        }
+        if (!sawClassic) return false;
+    }
+
+    // Which of those pieces the rule is allowed to touch. With the default
+    // scope only what entered the inventory during this container visit is in
+    // scope, which the shared ledger answers.
+    std::array<bool, aa::kTotalInventorySlots> inScope{};
+    for (std::size_t i = 0; i < aa::kTotalInventorySlots; ++i) {
+        const aa::ArmorPiece& piece = inventory[i];
+        inScope[i] = piece.valid && !piece.rawNameId.empty() &&
+                     bedrocktools::sdk::armorledger::arrivedThisSession(piece.rawNameId, piece.damage);
+    }
+
+    const aa::DisposalAction action =
+        aa::selectDisposalAction(equipped, inventory, inScope, aa::kTotalInventorySlots, cfg);
+    if (!action.valid) return false;
+
+    // A free slot in the container to put it in. Placing onto an occupied slot
+    // would either stack or swap; neither is wanted here.
+    int freeContainerSlot = -1;
+    for (int slot = 0; slot < static_cast<int>(kMaxContainerSlots); ++slot) {
+        const void* stack = getTakeable(manager, BedrockSlotData{kContainerCollection, slot});
+        if (!isValidPtr(stack) || stack == missingSentinel) break; // past the end of this grid
+        void* item = nullptr;
+        if (!isStackNonEmpty(stack, item)) {
+            freeContainerSlot = slot;
+            break;
+        }
+    }
+    if (freeContainerSlot < 0) return false; // the container is full: keep the piece
+
+    const BedrockSlotData srcSlot = [&]() -> BedrockSlotData {
+        if (useCombined) {
+            return BedrockSlotData{kCombinedCollection, action.sourceInventorySlot};
+        }
+        if (action.sourceInventorySlot < static_cast<int>(aa::kHotbarSlotCount)) {
+            return BedrockSlotData{kHotbarCollection, action.sourceInventorySlot};
+        }
+        return BedrockSlotData{kInventoryCollection,
+                               action.sourceInventorySlot - static_cast<int>(aa::kHotbarSlotCount)};
+    }();
+    const BedrockSlotData dstSlot{kContainerCollection, freeContainerSlot};
+
+    bool ok = handlePlaceOne(manager, srcSlot, dstSlot);
+    if (!ok && handleTakeAll) {
+        ok = handleTakeAll(manager, dstSlot, srcSlot);
+    }
+
+    std::lock_guard lock(s_stateMutex);
+    s_state.cooldown.recordAction(nowMs);
+    if (!ok) return false;
+
+    // Chest Stealer must not pick this straight back up: that is the loop the
+    // two modules would otherwise run between them.
+    bedrocktools::sdk::armorledger::recordDisposed(
+        action.expectedRawNameId,
+        inventory[static_cast<std::size_t>(action.sourceInventorySlot)].damage);
+    return true;
+}
+
+} // namespace
+
 void AutoArmorModule::onContainerTick(void* screenController) {
     if (!isValidPtr(screenController)) return;
 
@@ -1136,6 +1320,16 @@ void AutoArmorModule::onContainerTick(void* screenController) {
     // ContainerController::getItem and crash.
     const ManagerCollectionInfo collections = inspectManagerCollections(manager);
     if (collections.inspectedMap && !collections.hasArmor) {
+        // A storage screen: the player's armor slots are not part of it, so
+        // nothing can be equipped here. It is, however, the only screen the
+        // Clean Up rule can hand a piece back on, and the armor the player
+        // wears is read from the player rather than from the screen.
+        if (cfg.cleanUpArmor && collections.hasContainer) {
+            if (runCleanUpOnContainerScreen(manager, collections, cfg, nowMs)) {
+                m_disposeCount.fetch_add(1, std::memory_order_relaxed);
+            }
+            return;
+        }
         std::lock_guard lock(s_stateMutex);
         s_state.rejectedManager = manager;
         return;
@@ -1283,6 +1477,18 @@ void AutoArmorModule::onContainerTick(void* screenController) {
     } else {
         // Occupied armor slot: atomic server-authoritative swap via handleSwap (slot 22).
         ok = handleSwap(manager, srcSlot, dstArmorSlot);
+        if (ok) {
+            // The piece that just came off is now loose in the inventory. It
+            // entered the inventory during this session exactly as a looted
+            // piece did, so the Clean Up rule may consider it - which is the
+            // "then throw away what it took off" half of the feature.
+            const aa::ArmorPiece& displaced =
+                equipped[static_cast<std::size_t>(action.targetArmorSlot)];
+            if (displaced.valid && !displaced.rawNameId.empty()) {
+                bedrocktools::sdk::armorledger::recordArrived(
+                    displaced.rawNameId, displaced.damage);
+            }
+        }
     }
 
     std::lock_guard lock(s_stateMutex);
@@ -1348,6 +1554,19 @@ bool AutoArmorModule::onMenuConfigChanged(std::string_view key, std::string_view
             preferThorns = parseBoolString(value);
             handled = true;
             clearBackoffs = true;
+        } else if (key == "cleanUpArmor") {
+            cleanUpArmor = parseBoolString(value);
+            handled = true;
+            clearBackoffs = true;
+        } else if (key == "disposalScope") {
+            disposalScope = static_cast<int>(aa::parseDisposalScopeRadio(
+                value, static_cast<aa::DisposalScope>(disposalScope)));
+            handled = true;
+            clearBackoffs = true;
+        } else if (key == "keepEnchantedArmor") {
+            keepEnchantedArmor = parseBoolString(value);
+            handled = true;
+            clearBackoffs = true;
         }
     }
     if (clearBackoffs) {
@@ -1372,6 +1591,10 @@ void AutoArmorModule::saveConfig(nlohmann::json& j) {
     j["restoreHotbarSlot"] = restoreHotbarSlot;
     j["equipWhileUsingItem"] = equipWhileUsingItem;
     j["preferThorns"] = preferThorns;
+    j["cleanUpArmor"] = cleanUpArmor;
+    j["disposalScope"] = aa::disposalScopeRadioValue(
+        static_cast<aa::DisposalScope>(std::clamp(disposalScope, 0, 1)));
+    j["keepEnchantedArmor"] = keepEnchantedArmor;
 }
 
 void AutoArmorModule::loadConfig(const nlohmann::json& j) {
@@ -1412,6 +1635,17 @@ void AutoArmorModule::loadConfig(const nlohmann::json& j) {
     loadBool("restoreHotbarSlot", restoreHotbarSlot);
     loadBool("equipWhileUsingItem", equipWhileUsingItem);
     loadBool("preferThorns", preferThorns);
+    loadBool("cleanUpArmor", cleanUpArmor);
+    loadBool("keepEnchantedArmor", keepEnchantedArmor);
+    if (j.contains("disposalScope")) {
+        if (j["disposalScope"].is_string()) {
+            disposalScope = static_cast<int>(aa::parseDisposalScopeRadio(
+                j["disposalScope"].get<std::string>(),
+                static_cast<aa::DisposalScope>(disposalScope)));
+        } else if (j["disposalScope"].is_number_integer()) {
+            disposalScope = std::clamp(j["disposalScope"].get<int>(), 0, 1);
+        }
+    }
 }
 
 void AutoArmorModule::setClockOverrideForTest(ClockFn fn) noexcept {

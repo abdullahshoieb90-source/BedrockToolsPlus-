@@ -41,6 +41,12 @@ static const ExplicitDependency kExplicitDependencies[] = {
     // Effect Display: the potion-icon size only matters while the icons are
     // shown at all.
     {"m_iconScale", "m_showIcons"},
+
+    // Auto Armor: what the Clean Up rule may give away, and what it must keep,
+    // only matter while Clean Up Armor itself is on. Neither name begins with
+    // the owning toggle, so the prefix heuristic cannot find it.
+    {"disposalScope", "cleanUpArmor"},
+    {"keepEnchantedArmor", "cleanUpArmor"},
 };
 
 static const char* explicitParentFor(const std::string& key) {

@@ -21,6 +21,9 @@ public:
     bool restoreHotbarSlot = true;
     bool equipWhileUsingItem = false;
     bool preferThorns = true;
+    bool cleanUpArmor = false;
+    int disposalScope = static_cast<int>(bedrocktools::autoarmor::DisposalScope::SessionLoot);
+    bool keepEnchantedArmor = true;
 
     AutoArmorModule();
     ~AutoArmorModule() override;
@@ -43,6 +46,7 @@ public:
     bool isContainerOpen() const noexcept;
     bool isChatOpen() const noexcept;
     std::uint64_t equipCount() const noexcept;
+    std::uint64_t disposeCount() const noexcept;
 
     // Test seams (unused in production Android builds).
     using ClockFn = std::uint64_t (*)();
@@ -58,6 +62,7 @@ private:
     mutable std::mutex m_configMutex;
     std::atomic<bool> m_initialized{false};
     std::atomic<std::uint64_t> m_equipCount{0};
+    std::atomic<std::uint64_t> m_disposeCount{0};
 };
 
 extern AutoArmorModule* g_autoArmorMod;

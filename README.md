@@ -223,6 +223,32 @@ Limits worth knowing: every move is a *request*. The server decides whether it h
 
 The module's logic (categories, armor comparison and memory, bounded scanning, refusal handling, the Auto Close order and the reduced mode on an unverified build) is covered by `tests/cheststealer_test.cpp`, the build gate and memory guards by `tests/gamebuild_test.cpp`, and the Android key fallback by `tests/keyinjection_test.cpp`. Both run on the host; the native offsets they stand on still need a check against your game build.
 
+## Auto Armor
+
+Shipped as its own `AutoArmor.levipack` (entry `libAutoArmor.so`). It equips the best helmet, chestplate, leggings and boots it can find in your hotbar and inventory, and — when you ask it to — clears away the pieces that lost the comparison.
+
+- Equipping works both from the open inventory screen, through the game's own swap, and from the closed-screen hotbar path. Elytra, carved pumpkins and anything carrying Curse of Binding are left alone, and a piece below **Min Durability** is not worn.
+- **Clean Up Armor** (off by default) is the chest-raid companion: with a storage screen open, every armor piece that is clearly beaten by what you already wear is put **back into that open container**, so a chest run ends with the best set worn and no leftovers filling your inventory. The piece an upgrade just took off goes the same way.
+
+### What Clean Up Armor will and will not give away
+
+The rule is deliberately narrow — it hands items away, so every doubt resolves towards keeping them.
+
+| Guard | Behaviour |
+|---|---|
+| Only with a container open | It runs only on a storage screen that is open in front of you. With no screen, or on your own inventory, nothing is ever disposed of. |
+| Only this session's armor | By default (**Disposal Scope** = `This Chest Only`) only pieces that arrived during this visit — Chest Stealer's loot, plus the piece an upgrade just removed — may go. Armor you brought with you is never touched. Switch to `Any Weaker` to let it consider your whole inventory. |
+| Only a clear loss | The worn piece must beat the candidate by a real margin, not the hair's breadth that decides an upgrade. A near-tie is kept as a spare. |
+| Enchantments win | **Keep Enchanted Armor** (on by default) keeps anything with Mending, Thorns or Protection III and above, whatever its score. |
+| Only armor | Only a wearable armor piece is ever disposed of. Elytra, pumpkins, tools and blocks are not this rule's business. |
+| An unreadable worn set stops it | If the armor you are wearing cannot be read, nothing is given away — "no answer" never becomes "wearing nothing". |
+| A full chest stops it | With no free slot in the open container the piece stays in your inventory. |
+| Nothing is dropped on the ground | Phase 1 only moves items into the open container, using the game's own place/take calls. A true ground drop needs a vtable slot that has not been read from a real build, so it is not guessed. |
+
+One piece moves per tick, weakest first, and a piece the equip path is about to wear is skipped. Each disposal is remembered for the session, so an item returned to a chest is not picked straight back up by Chest Stealer — the two modules share one ledger (`include/bedrocktools/sdk/ArmorLedger.hpp`) instead of chasing each other in a loop.
+
+The decision rules, the selection order and the ledger are covered on the host by `tests/autoarmor_test.cpp` and `tests/armorledger_test.cpp`.
+
 ## System Requirements
 
 - Android 9 or newer

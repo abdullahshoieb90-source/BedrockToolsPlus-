@@ -409,6 +409,10 @@ private:
     // holds.
     cheststealer::ArmorSlot m_pendingArmorSlot = cheststealer::ArmorSlot::None;
     cheststealer::ArmorScore m_pendingArmorScore;
+    // How the shared armor ledger names the piece currently in flight, so it
+    // can be recorded as "came out of a container" once the move lands.
+    std::string m_pendingArmorName;
+    int m_pendingArmorDamage = 0;
 
     // Where the next attempt starts, and how many slots refused in a row.
     int m_preferredSlot = 0;
