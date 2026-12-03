@@ -844,6 +844,13 @@ void ChestStealerModule::refreshWornArmor() {
     m_wornArmor.reset();
     if (!m_armorUpgradeOnly) return;
 
+    // The equipment component is reached through Actor::mEntityContext and the
+    // component layout of one specific build. On a build whose layout was not
+    // verified that walk would dereference whatever those offsets happen to
+    // point at, so it is not attempted: no worn piece is found, and the rule
+    // falls back to taking the best piece instead of blocking on a bad read.
+    if (!bedrocktools::sdk::containerAbiTrusted()) return;
+
     auto* player = localPlayer();
     if (!player) return;
 

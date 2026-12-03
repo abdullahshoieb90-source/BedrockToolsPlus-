@@ -15,7 +15,7 @@ The source is public so people can study how a real LeviLauncher mod is structur
 ## Features
 
 - Native C++20 mod built for LeviLauncher and Preloader
-- 14 configurable modules
+- 13 configurable modules in the main pack, plus single-module packs built from the same tree
 - Public headers for Minecraft wrappers, offsets, signatures, and utilities
 - Typed event system with runtime subscriptions for other native mods
 - LeviLauncher mod-menu integration and persistent configuration
@@ -29,7 +29,20 @@ The source is public so people can study how a real LeviLauncher mod is structur
 
 **Misc:** Hit Sound, CommentKey, Command Hotkey
 
-**Player:** Chest Stealer
+### Standalone packs
+
+Some modules are not part of `BedrockToolsPlus.levipack` at all: they are built from the same source tree into their own single-module package, so they can be installed on their own without the rest. Each one is a separate target in `xmake.lua` and a separate artifact of the build workflow.
+
+| Pack | Module |
+|---|---|
+| `ChestStealer.levipack` | Chest Stealer |
+| `AutoArmor.levipack` | Auto Armor |
+| `BetterF3.levipack` | Better F3 |
+| `TrajectoryPreview.levipack` | Trajectory Preview |
+| `ItemHighlighter.levipack` | Item Highlighter |
+| `ImmersivePortals.levipack` | Immersive Portals |
+
+A standalone pack carries only the hooks its own module needs, keeps its settings in its own `config.json` (for example `/sdcard/games/ChestStealer/config.json`), and shows up as its own entry in the launcher's mod list — it does not add anything to the BedrockToolsPlus menu.
 
 ## Hitbox
 
@@ -150,6 +163,8 @@ The sound is a purely client-side overlay: the victim's own hurt sound is not ca
 
 ## Chest Stealer
 
+Shipped as its own `ChestStealer.levipack` (entry `libChestStealer.so`); it is not included in `BedrockToolsPlus.levipack` and does not appear in that pack's module list. Install it from LeviLauncher's mod manager like any other pack — alongside BedrockToolsPlus if you want both.
+
 **Chest Stealer** empties the storage container you open into your inventory, one stack at a time, using the game's own quick-move (the same "auto place" a shift-click runs) instead of hand-built packets.
 
 - A session only starts when **you** use a storage block — chest, trapped chest, copper chest, ender chest, barrel, shulker box, hopper, dispenser or dropper — and the container screen that follows belongs to that block. Your own inventory, a crafting table, an anvil or a villager trade screen is never touched, and entity containers (chest boats, minecart chests) are left alone because they never go through a block interaction.
@@ -170,6 +185,7 @@ On any other build — including **1.26.66** — the module runs in a reduced mo
 | Server-opened / virtual screens with no block | allowed, bounded | **no session** — nothing says how big the screen is |
 | Moving stacks (quick-move) and reading them | yes | yes — these are byte-pattern lookups, not offsets |
 | Durability in the armor comparison | yes | unknown (material and names still apply) |
+| Worn armor for **Armor Upgrade Only** | read from the equipment component | not read — the rule takes the best piece instead |
 | Auto Close | game's own container manager | launcher Back key only |
 
 Each session logs one line under the `ChestStealer` tag with the detected build, the slot bound and where it came from, so a report of "it crashed" or "it does nothing" can be read instead of guessed. Supporting a new build properly means re-deriving the offsets for it and adding it to `kContainerAbiVerifiedBuilds` — listing a version in `levimod.json` does not make its layout verified.
@@ -188,8 +204,8 @@ The module's logic (categories, armor comparison and memory, bounded scanning, r
 ## Installation
 
 1. Install LeviLauncher.
-2. Download the latest `BedrockToolsPlus.levipack` release.
-3. Import the package from LeviLauncher's mod manager and enable it.
+2. Download the latest `BedrockToolsPlus.levipack` release, and any standalone pack you want (for example `ChestStealer.levipack`).
+3. Import the package(s) from LeviLauncher's mod manager and enable them.
 4. Launch Minecraft through LeviLauncher.
 
 ## Development Setup
@@ -207,7 +223,7 @@ xmake f -y -p android -a arm64-v8a -m release --ndk=/path/to/android-ndk-r28c
 xmake -y
 ```
 
-The release build produces `libBedrockToolsPlus.so` and `BedrockToolsPlus.levipack` in the xmake target directory.
+The release build produces `libBedrockToolsPlus.so` and `BedrockToolsPlus.levipack` in the xmake target directory, plus one `.so` and one `.levipack` per standalone target (`ChestStealer`, `AutoArmor`, `BetterF3`, `TrajectoryPreview`, `ItemHighlighter`, `ImmersivePortals`). Build a single one with `xmake -y ChestStealer`.
 
 Public SDK headers are under `include/bedrocktools`. Shared runtime code lives under `src/core`, while features are kept under `src/modules` by category. Minecraft signatures and offsets are version-specific, so those are the main pieces that normally need updating for a new game build.
 

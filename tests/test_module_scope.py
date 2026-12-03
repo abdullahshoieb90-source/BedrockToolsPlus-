@@ -31,8 +31,7 @@ class ModuleScopeTest(unittest.TestCase):
             "BlockOutlineModule", "CommentKey", "CommandHotkeyModule",
             "CrosshairModule", "WingsModule", "InventoryHudModule",
             "ArmorModule", "PaperDollModule", "JumpCircleModule",
-            "DamageCircleModule", "HitRangeModule", "ChestStealerModule",
-            "AutoBowModule",
+            "DamageCircleModule", "HitRangeModule", "AutoBowModule",
         ]
         self.assertEqual(registered(), plus)
         diagnostics = registered("BEDROCKTOOLS_CHEST_DIAGNOSTICS")
@@ -44,6 +43,7 @@ class ModuleScopeTest(unittest.TestCase):
             "BEDROCKTOOLS_BETTERF3_ONLY": "BetterF3Module",
             "BEDROCKTOOLS_IMMERSIVEPORTALS_ONLY": "ImmersivePortalsModule",
             "BEDROCKTOOLS_AUTOARMOR_ONLY": "AutoArmorModule",
+            "BEDROCKTOOLS_CHESTSTEALER_ONLY": "ChestStealerModule",
         }.items():
             with self.subTest(target=macro):
                 self.assertEqual(registered(macro), [module])
@@ -59,6 +59,7 @@ class ModuleScopeTest(unittest.TestCase):
             "BetterF3": "src/modules/hud/betterf3.cpp",
             "ImmersivePortals": "src/modules/visual/immersiveportals.cpp",
             "AutoArmor": "src/modules/misc/autoarmor.cpp",
+            "ChestStealer": "src/modules/player/cheststealer.cpp",
         }
         self.assertEqual(set(re.findall(r'"(src/modules/[^"]+\.cpp)"', removed.group(1))), set(standalone.values()))
         workflow = (ROOT / ".github/workflows/build.yml").read_text()
@@ -189,6 +190,77 @@ class ModuleScopeTest(unittest.TestCase):
             self.assertEqual(pkg_manifest["name"], "Auto Armor")
             self.assertEqual(pkg_manifest["version"], "1.0.0")
             self.assertEqual(pkg_manifest["entry"], "libAutoArmor.so")
+
+    def test_cheststealer_standalone_package_version(self):
+        import subprocess
+        import tempfile
+        import zipfile
+
+        xmake = (ROOT / "xmake.lua").read_text()
+        match = re.search(r'target\("ChestStealer"\).*?os\.vrunv\(python\.program, args\)', xmake, re.S)
+        self.assertIsNotNone(match)
+        block = match.group(0)
+        self.assertIn('add_defines("BEDROCKTOOLS_CHESTSTEALER_ONLY=1")', block)
+        self.assertIn('table.insert(args, "libChestStealer.so")', block)
+        # The build gate decides whether the offset-derived container paths may
+        # run at all, so the standalone pack must link it like the Plus target
+        # does through its src/core glob.
+        self.assertIn('"src/core/GameBuild.cpp"', block)
+        self.assertIn('"src/core/ContainerScreenController.cpp"', block)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            fake_lib = tmp_path / "libChestStealer.so"
+            fake_lib.write_bytes(b"ELF")
+            out_pack = tmp_path / "ChestStealer.levipack"
+            subprocess.run(
+                [
+                    "python3",
+                    str(ROOT / "scripts/package_levipack.py"),
+                    "--library", str(fake_lib),
+                    "--icon", str(ROOT / "assets/bedrocktoolsplus.png"),
+                    "--version-header", str(ROOT / "include/bedrocktools/Version.hpp"),
+                    "--name", "Chest Stealer",
+                    "--version", "1.0.0",
+                    "--description", "Empties an opened chest into your inventory with the game's own quick-move, with item filters and an armor upgrade rule.",
+                    "--entry", "libChestStealer.so",
+                    "--output", str(out_pack),
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            with zipfile.ZipFile(out_pack, "r") as zf:
+                pkg_manifest = json.loads(zf.read("manifest.json"))
+            self.assertEqual(pkg_manifest["name"], "Chest Stealer")
+            self.assertEqual(pkg_manifest["version"], "1.0.0")
+            self.assertEqual(pkg_manifest["entry"], "libChestStealer.so")
+
+    def test_cheststealer_target_signature_scope(self):
+        """The standalone pack must resolve every signature its own code calls."""
+        signatures = (ROOT / "src/core/memory/Signatures.cpp").read_text()
+        arm = signatures.split('#elif defined(BEDROCKTOOLS_CHESTSTEALER_ONLY)', 1)[1]
+        arm = arm.split('#elif defined(', 1)[0]
+        resolved = set(re.findall(r"case SignatureId::(\w+):", arm))
+        required = {
+            # hooked in core/GameHooks.cpp for this target
+            "NormalTick", "ClientInstanceUpdate", "VersionString",
+            "ContainerScreenControllerOpen", "ContainerScreenControllerDtor",
+            "ChatScreenOpen", "ChatScreenDtor",
+            "GameModeUseItemOn", "SurvivalModeUseItemOn",
+            # called by the module and the container adapter
+            "BlockSourceGetBlock", "ContainerScreenControllerGetItemStack",
+            "ContainerScreenControllerHandleAutoPlace",
+            "ItemStackBaseGetRawNameId", "ItemStackBaseGetDamageValue",
+        }
+        self.assertEqual(resolved, required)
+        # VersionString in particular: without it the build gate never sees a
+        # version and Chest Stealer would sit in reduced mode forever.
+        hooks = (ROOT / "src/core/GameHooks.cpp").read_text()
+        arm = hooks.split('#elif defined(BEDROCKTOOLS_CHESTSTEALER_ONLY)', 1)[1].split('#elif defined(', 1)[0]
+        self.assertIn("SignatureId::VersionString", arm)
+        version_accessor = hooks.split("std::string gameVersion() {", 1)[1].split("#else", 1)[0]
+        self.assertNotIn("BEDROCKTOOLS_CHESTSTEALER_ONLY", version_accessor)
 
 
 if __name__ == "__main__":

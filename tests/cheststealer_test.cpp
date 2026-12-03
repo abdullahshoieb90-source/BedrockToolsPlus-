@@ -374,6 +374,10 @@ void* bareControllerForTest() {
 // drive that gate explicitly.
 std::string g_gameVersion = "1.26.60.4";
 
+// How often the production code walked the game's equipment component. That
+// walk is offset-derived, so it must not happen on an unverified build.
+int g_equipmentReads = 0;
+
 void resetGame() {
     // Modules subscribe to the shared bus in onInit() and the registry owns
     // them for the whole process, so nothing unsubscribes. Each test builds
@@ -381,6 +385,7 @@ void resetGame() {
     // publish would reach the previous test's destroyed module.
     bedrocktools::events::bus().clear();
     g_gameVersion = "1.26.60.4";
+    g_equipmentReads = 0;
     pl::memory::clearFakeVtableFunctions();
     // ContainerModel::getContainerSize is only called when the model's slot 5
     // really is that class's implementation; the fake RTTI table says so.
@@ -418,6 +423,7 @@ std::string gameVersion() { return g_gameVersion; }
 
 namespace bedrocktools::huditems {
 EquipmentStacks getEquipmentStacks(void* player) {
+    ++g_equipmentReads;
     EquipmentStacks result;
     if (!g_client || !g_client->player || player != g_client->player->ptr()) return result;
     // Tests can populate this directly when they need the Armor Upgrade rule.
@@ -994,6 +1000,71 @@ void testUnverifiedBuildStillStealsFromAnIdentifiedBlock() {
     std::cout << "[PASS] unverified build still steals from an identified block\n";
 }
 
+// The Armor Upgrade rule needs the armor the player wears, which is reached
+// through Actor::mEntityContext and the component layout of one build. That
+// walk has to be skipped on a build those offsets were not read from, exactly
+// like every other offset-derived path.
+void testWornArmorIsOnlyReadOnAVerifiedBuild() {
+    resetGame();
+    clearWorld();
+
+    FakeItem dirt = makeItem();
+    FakeScreen screen;
+    FakeScreen::current = &screen;
+    screen.slots[0].set(dirt, "minecraft:dirt", 2);
+
+    FakeManager manager;
+    FakeContainerModel model(27);
+    FakeContainerController containerController(&model);
+    manager.setCollections({{"container_items", &containerController}});
+    FakeScreenController controller(&manager);
+
+    FakeDimension dimension(reinterpret_cast<void*>(0x1));
+    FakePlayer player(&dimension);
+    FakeClient client(&player);
+    g_client = &client;
+    const bedrocktools::sdk::BlockPos barrel{9, 64, 9};
+    setBlock(barrel, "minecraft:barrel");
+
+    g_gameVersion = "1.26.66.2";
+
+    ChestStealerModule module;
+    module.onInit();
+    module.setMasterEnabled(true);
+    module.m_armorUpgradeOnly = true;
+
+    bedrocktools::events::GameModeActionEvent action(
+        bedrocktools::events::GameModeType::SurvivalMode,
+        bedrocktools::events::GameModeAction::UseItemOn,
+        nullptr,
+        false,
+        false,
+        &barrel);
+    bedrocktools::events::bus().publish(action);
+    bedrocktools::events::ScreenStateEvent opened{
+        bedrocktools::events::ScreenKind::Container,
+        bedrocktools::events::ScreenPhase::Opened,
+        controller.ptr()};
+    bedrocktools::events::bus().publish(opened);
+    assert(module.m_active);
+
+    module.m_nextStepAt = {};
+    module.step();
+    assert(g_equipmentReads == 0); // no component walk on this build
+    // The take itself is unaffected: a missing worn piece means "nothing to
+    // compare against", so the best piece is still taken.
+    assert((screen.autoPlaceCalls == std::vector<int>{0}));
+
+    // The same module on the build the offsets were read from does read it.
+    g_gameVersion = "1.26.60.4";
+    module.m_pending = false;
+    module.m_nextStepAt = {};
+    module.step();
+    assert(g_equipmentReads == 1);
+
+    std::cout << "[PASS] worn armor is only read on a verified build\n";
+}
+
 } // namespace
 
 int main() {
@@ -1008,6 +1079,7 @@ int main() {
     testBoundedStealMovesAndRefusal();
     testUnverifiedBuildTakesNoOffsetDerivedPath();
     testUnverifiedBuildStillStealsFromAnIdentifiedBlock();
+    testWornArmorIsOnlyReadOnAVerifiedBuild();
     bedrocktools::events::bus().clear();
     std::cout << "All ChestStealer host tests passed\n";
     return 0;
