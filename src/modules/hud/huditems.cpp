@@ -310,6 +310,7 @@ EquipmentStacks getEquipmentStacks(void* player) {
         const ContainerSlots armor = containerSlots(equipment->armorContainer);
         if (armor.count >= 4) {
             for (std::size_t i = 0; i < 4; ++i) stacks.armor[i] = armor.stack(i);
+            stacks.armorContainerRead = true;
         }
         // The hand container holds both hands: slot 0 is the main hand and
         // slot 1 the offhand. This is how the upstream ArmorHUD reads the

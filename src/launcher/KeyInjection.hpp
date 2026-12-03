@@ -1,13 +1,20 @@
 #pragma once
 
-// Best-effort Android launcher key bridge used only as a fallback when the
-// native ContainerManagerController::closeContainers() path did not close a
-// finished container screen promptly.
+// Android key bridge used when the native
+// ContainerManagerController::closeContainers() path is unavailable or did not
+// close a finished container screen promptly - which is every build the
+// container ABI was not verified on, so this is the close path that normally
+// runs.
 //
-// The launcher exposes MainActivity.mInstance and the same nativeKeyHandler()
-// entry point that its dispatchKeyEvent() calls. This is deliberately not the
-// primary close mechanism: neither the game's close behavior nor the calling
-// thread is proven by the launcher sources. Host builds return false.
+// Two routes, both through MainActivity.mInstance:
+//   * On Android's UI thread: Activity.dispatchKeyEvent(KeyEvent), so the
+//     launcher's own Kotlin override sees the event too.
+//   * Anywhere else - the usual case, since a close is requested from the game
+//     update hook: MainActivity.nativeKeyHandler(keyCode, action), the game's
+//     own key entry point that dispatchKeyEvent() itself calls. It is a native
+//     method, so Android's UI-thread rule for View dispatch does not apply.
+// Neither route uses an offset or a vtable slot, so both work on any build.
+// Host builds return false.
 
 namespace bedrocktools::launcher {
 

@@ -316,9 +316,19 @@ struct FakeDimension {
 
 struct FakePlayer {
     alignas(8) std::array<std::byte, 0x400> bytes{};
-    explicit FakePlayer(FakeDimension* dim = nullptr) {
+    // Actor::mEntityContext is an inline EntityContext: two registry
+    // references then the entity id. The worn-armor walk checks those two
+    // words before handing anything to the component lookup, so a fake that
+    // left them zero would model a build whose layout does not hold.
+    alignas(8) std::array<std::byte, 0x80> entityRegistry{};
+    alignas(8) std::array<std::byte, 0x80> enttRegistry{};
+    explicit FakePlayer(FakeDimension* dim = nullptr, bool withEntityContext = true) {
         writeAt(bytes.data(), off::Actor::mDimension,
                 dim ? dim->ptr() : nullptr);
+        if (withEntityContext) {
+            writeAt(bytes.data(), off::Actor::mEntityContext, entityRegistry.data());
+            writeAt(bytes.data(), off::Actor::mEntityContext + sizeof(void*), enttRegistry.data());
+        }
     }
     void* ptr() { return bytes.data(); }
 };
@@ -384,9 +394,14 @@ void* bareControllerForTest() {
 // drive that gate explicitly.
 std::string g_gameVersion = "1.26.60.4";
 
-// How often the production code walked the game's equipment component. That
-// walk is offset-derived, so it must not happen on an unverified build.
+// How often the production code walked the game's equipment component.
 int g_equipmentReads = 0;
+
+// What the fake game reports the player is wearing, and whether that armor
+// container could be read at all. The two are different answers: an unread
+// container must not be mistaken for an empty one.
+bool g_wornArmorReadable = true;
+void* g_wornArmor[4] = {};
 
 void resetGame() {
     // Modules subscribe to the shared bus in onInit() and the registry owns
@@ -396,6 +411,8 @@ void resetGame() {
     bedrocktools::events::bus().clear();
     g_gameVersion = "1.26.60.4";
     g_equipmentReads = 0;
+    g_wornArmorReadable = true;
+    for (void*& worn : g_wornArmor) worn = nullptr;
     pl::memory::clearFakeVtableFunctions();
     // ContainerModel::getContainerSize is only called when the model's slot 5
     // really is that class's implementation; the fake RTTI table says so.
@@ -436,8 +453,12 @@ EquipmentStacks getEquipmentStacks(void* player) {
     ++g_equipmentReads;
     EquipmentStacks result;
     if (!g_client || !g_client->player || player != g_client->player->ptr()) return result;
-    // Tests can populate this directly when they need the Armor Upgrade rule.
-    for (int i = 0; i < 4; ++i) result.armor[i] = nullptr;
+    // Whether the game exposes a readable armor container at all, and what it
+    // holds. A test that leaves g_wornArmorReadable false models a build whose
+    // component layout could not be validated.
+    result.armorContainerRead = g_wornArmorReadable;
+    if (!result.armorContainerRead) return result;
+    for (int i = 0; i < 4; ++i) result.armor[i] = g_wornArmor[i];
     return result;
 }
 }
@@ -581,10 +602,21 @@ void testArmorPolicyAndClassification() {
     cs::ArmorTargets targets;
     targets.strongest.remember(cs::ArmorSlot::Helmet, cs::ArmorScore{7, 300, 300});
     targets.taken.remember(cs::ArmorSlot::Helmet, cs::ArmorScore{7, 300, 300});
-    assert(!armorIsWanted(cs::ArmorPolicy{true, false}, targets, worn,
+    assert(!armorIsWanted(cs::ArmorPolicy{true, false}, targets, worn, true,
                           cs::ArmorSlot::Helmet, cs::ArmorScore{5, 165, 165}));
-    assert(!armorIsWanted(cs::ArmorPolicy{true, false}, targets, worn,
+    assert(!armorIsWanted(cs::ArmorPolicy{true, false}, targets, worn, true,
                           cs::ArmorSlot::Helmet, cs::ArmorScore{7, 300, 300}));
+
+    // Upgrade-only with no answer about the worn armor leaves the piece, while
+    // the same unread state without the option is not allowed to block a take.
+    cs::ArmorTargets fresh;
+    assert(!armorIsWanted(cs::ArmorPolicy{false, true}, fresh, worn, false,
+                          cs::ArmorSlot::Boots, cs::ArmorScore{7, 300, 300}));
+    assert(armorIsWanted(cs::ArmorPolicy{false, false}, fresh, worn, false,
+                         cs::ArmorSlot::Boots, cs::ArmorScore{7, 300, 300}));
+    // An item that is not one of the four worn slots is never gated by it.
+    assert(armorIsWanted(cs::ArmorPolicy{true, true}, fresh, worn, false,
+                         cs::ArmorSlot::None, cs::ArmorScore{}));
 
     std::cout << "[PASS] armor policy and classification\n";
 }
@@ -1128,18 +1160,26 @@ void testUnverifiedBuildStillStealsFromAnIdentifiedBlock() {
     std::cout << "[PASS] unverified build still steals from an identified block\n";
 }
 
-// The Armor Upgrade rule needs the armor the player wears, which is reached
-// through Actor::mEntityContext and the component layout of one build. That
-// walk has to be skipped on a build those offsets were not read from, exactly
-// like every other offset-derived path.
-void testWornArmorIsOnlyReadOnAVerifiedBuild() {
+// The Armor Upgrade rule needs the armor the player wears. That read used to
+// be gated on the verified build list, which meant the rule compared against
+// nothing on any other build: every piece looked like an upgrade and all armor
+// was taken - the opposite of what the option asks for. The walk is the one
+// the Armor HUD already performs on every build, so it now runs everywhere,
+// and the two answers it can give are kept apart: "wearing nothing" allows a
+// take, "could not read" does not.
+void testArmorUpgradeRuleComparesAgainstWornArmor() {
     resetGame();
     clearWorld();
 
-    FakeItem dirt = makeItem();
+    // An iron helmet in the container, and a diamond one on the player's head.
+    FakeItem ironHelmet = makeItem();
+    FakeItem diamondHelmet = makeItem();
     FakeScreen screen;
     FakeScreen::current = &screen;
-    screen.slots[0].set(dirt, "minecraft:dirt", 2);
+    screen.slots[0].set(ironHelmet, "minecraft:iron_helmet", 1);
+
+    FakeStack wornDiamond;
+    wornDiamond.set(diamondHelmet, "minecraft:diamond_helmet", 1);
 
     FakeManager manager;
     FakeContainerModel model(27);
@@ -1154,43 +1194,125 @@ void testWornArmorIsOnlyReadOnAVerifiedBuild() {
     const bedrocktools::sdk::BlockPos barrel{9, 64, 9};
     setBlock(barrel, "minecraft:barrel");
 
-    g_gameVersion = "1.26.66.2";
+    // Each case starts from a clean game: clearWorld() drops the client and
+    // the current screen, so both are put back before the case runs.
+    const auto prepare = [&](const char* version) {
+        resetGame();
+        clearWorld();
+        g_client = &client;
+        FakeScreen::current = &screen;
+        setBlock(barrel, "minecraft:barrel");
+        screen.autoPlaceCalls.clear();
+        screen.slots[0].set(ironHelmet, "minecraft:iron_helmet", 1);
+        g_gameVersion = version;
+    };
 
-    ChestStealerModule module;
-    module.onInit();
-    module.setMasterEnabled(true);
-    module.m_armorUpgradeOnly = true;
+    // Fresh event objects every time: the bus hands the payload to handlers by
+    // non-const pointer, so a published event must not be reused.
+    const auto openBarrel = [&] {
+        bedrocktools::events::GameModeActionEvent action(
+            bedrocktools::events::GameModeType::SurvivalMode,
+            bedrocktools::events::GameModeAction::UseItemOn,
+            nullptr, false, false, &barrel);
+        bedrocktools::events::bus().publish(action);
+        bedrocktools::events::ScreenStateEvent opened{
+            bedrocktools::events::ScreenKind::Container,
+            bedrocktools::events::ScreenPhase::Opened,
+            controller.ptr()};
+        bedrocktools::events::bus().publish(opened);
+    };
 
-    bedrocktools::events::GameModeActionEvent action(
-        bedrocktools::events::GameModeType::SurvivalMode,
-        bedrocktools::events::GameModeAction::UseItemOn,
-        nullptr,
-        false,
-        false,
-        &barrel);
-    bedrocktools::events::bus().publish(action);
-    bedrocktools::events::ScreenStateEvent opened{
-        bedrocktools::events::ScreenKind::Container,
-        bedrocktools::events::ScreenPhase::Opened,
-        controller.ptr()};
-    bedrocktools::events::bus().publish(opened);
-    assert(module.m_active);
+    // 1. On the build the offsets were read from, a weaker piece is left.
+    {
+        prepare("1.26.60.4");
+        g_wornArmor[0] = wornDiamond.bytes.data();
+        ChestStealerModule module;
+        module.onInit();
+        module.setMasterEnabled(true);
+        module.m_armorUpgradeOnly = true;
+        openBarrel();
+        assert(module.m_active);
+        module.m_nextStepAt = {};
+        module.step();
+        assert(g_equipmentReads > 0);
+        assert(module.m_wornArmorKnown);
+        assert(screen.autoPlaceCalls.empty()); // iron does not beat diamond
+        bedrocktools::events::bus().clear();
+    }
 
-    module.m_nextStepAt = {};
-    module.step();
-    assert(g_equipmentReads == 0); // no component walk on this build
-    // The take itself is unaffected: a missing worn piece means "nothing to
-    // compare against", so the best piece is still taken.
-    assert((screen.autoPlaceCalls == std::vector<int>{0}));
+    // 2. The same situation on an unverified build. This used to skip the read
+    //    and take the iron helmet anyway; now it compares and leaves it.
+    {
+        prepare("1.26.66.2");
+        assert(!bedrocktools::sdk::containerAbiTrusted());
+        g_wornArmor[0] = wornDiamond.bytes.data();
+        ChestStealerModule module;
+        module.onInit();
+        module.setMasterEnabled(true);
+        module.m_armorUpgradeOnly = true;
+        openBarrel();
+        assert(module.m_active);
+        module.m_nextStepAt = {};
+        module.step();
+        assert(g_equipmentReads > 0); // the walk is no longer skipped
+        assert(module.m_wornArmorKnown);
+        assert(screen.autoPlaceCalls.empty());
+        bedrocktools::events::bus().clear();
+    }
 
-    // The same module on the build the offsets were read from does read it.
-    g_gameVersion = "1.26.60.4";
-    module.m_pending = false;
-    module.m_nextStepAt = {};
-    module.step();
-    assert(g_equipmentReads == 1);
+    // 3. Wearing nothing is a read answer, so the piece is an upgrade and is
+    //    taken. This is what keeps the rule from blocking an empty slot.
+    {
+        prepare("1.26.66.2");
+        ChestStealerModule module;
+        module.onInit();
+        module.setMasterEnabled(true);
+        module.m_armorUpgradeOnly = true;
+        openBarrel();
+        module.m_nextStepAt = {};
+        module.step();
+        assert(module.m_wornArmorKnown);
+        assert((screen.autoPlaceCalls == std::vector<int>{0}));
+        bedrocktools::events::bus().clear();
+    }
 
-    std::cout << "[PASS] worn armor is only read on a verified build\n";
+    // 4. An armor container that cannot be read is not an empty one. The rule
+    //    asks for upgrades only and nothing can be shown to be one, so the
+    //    piece stays instead of all armor being taken.
+    {
+        prepare("1.26.66.2");
+        g_wornArmorReadable = false;
+        ChestStealerModule module;
+        module.onInit();
+        module.setMasterEnabled(true);
+        module.m_armorUpgradeOnly = true;
+        openBarrel();
+        module.m_nextStepAt = {};
+        module.step();
+        assert(!module.m_wornArmorKnown);
+        assert(screen.autoPlaceCalls.empty());
+        bedrocktools::events::bus().clear();
+    }
+
+    // 5. With the rule off, the read is not performed at all and the piece is
+    //    taken as before - an unreadable armor container cannot block a take
+    //    nobody asked to gate.
+    {
+        prepare("1.26.66.2");
+        g_wornArmorReadable = false;
+        ChestStealerModule module;
+        module.onInit();
+        module.setMasterEnabled(true);
+        module.m_armorUpgradeOnly = false;
+        openBarrel();
+        module.m_nextStepAt = {};
+        module.step();
+        assert(g_equipmentReads == 0);
+        assert((screen.autoPlaceCalls == std::vector<int>{0}));
+        bedrocktools::events::bus().clear();
+    }
+
+    std::cout << "[PASS] armor upgrade rule compares against worn armor\n";
 }
 
 // A refused container screen used to leave no trace at all, so "ChestStealer
@@ -1350,7 +1472,7 @@ int main() {
     testServerOpenedChestStealsOnAnUnverifiedBuild();
     testUnverifiedBuildLeavesANonContainerScreenAlone();
     testUnverifiedBuildStillStealsFromAnIdentifiedBlock();
-    testWornArmorIsOnlyReadOnAVerifiedBuild();
+    testArmorUpgradeRuleComparesAgainstWornArmor();
     testRefusedScreensNameTheGateThatFired();
     bedrocktools::events::bus().clear();
     std::cout << "All ChestStealer host tests passed\n";

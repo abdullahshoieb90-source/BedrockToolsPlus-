@@ -1,13 +1,18 @@
 // Unit tests for the launcher key bridge (Android JNI path).
 //
 // Chest Stealer's Auto Close asks the native ContainerManagerController to
-// close the screen first; this bridge is only the fallback for the case where
-// the native close did not happen. Because it synthesizes Android input, the
-// risky parts are the ones tested here:
+// close the screen first; this bridge takes over whenever that path is not
+// available, which is every build the container ABI was not verified on - so
+// it is the close path that normally runs. Because it synthesizes Android
+// input, the risky parts are the ones tested here:
 //
-//   * Activity.dispatchKeyEvent() is UI-thread-only. A call from the game's
-//     update thread must be refused instead of assumed safe, and it must not
-//     even look the activity up.
+//   * Activity.dispatchKeyEvent() is UI-thread-only, and a close is requested
+//     from the game update thread. Refusing there is what made "Auto Close
+//     does not work": the key must instead go to MainActivity.nativeKeyHandler,
+//     the game's own entry point that dispatchKeyEvent() itself calls, which
+//     is a native method with no UI-thread rule. On the UI thread the fuller
+//     Activity path is still preferred, and a launcher override that declines
+//     the event must not end the attempt.
 //   * MainActivity.mInstance can be null (no activity yet) or point at an
 //     activity that is already finishing; neither may be dispatched to.
 //   * every JNI local reference the bridge creates has to be released on all
@@ -79,6 +84,7 @@ _jmethodID g_mMyLooper;
 _jmethodID g_mEquals;
 _jmethodID g_mIsFinishing;
 _jmethodID g_mDispatchKeyEvent;
+_jmethodID g_mNativeKeyHandler;
 _jmethodID g_mKeyEventCtor;
 _jfieldID g_fInstance;
 
@@ -107,15 +113,22 @@ struct World {
     bool keyEventCtorFound = true;
     bool dispatchAccepts = true;
     bool throwOnSecondDispatch = false;
+    // MainActivity.nativeKeyHandler(int keyCode, int action): the game's own
+    // key entry point. `found` models a build that does not declare it.
+    bool keyHandlerFound = true;
+    bool keyHandlerConsumes = true;
+    bool dispatchKeyEventFound = true;
 
     // Observations.
     std::vector<std::string> classLookups;
-    std::vector<Dispatched> dispatched;
+    std::vector<Dispatched> dispatched;   // Activity.dispatchKeyEvent
+    std::vector<Dispatched> gameKeys;     // MainActivity.nativeKeyHandler
     std::vector<jobject> created;  // local refs handed to the bridge
     std::vector<jobject> released; // local refs it deleted
     int attachCalls = 0;
     int detachCalls = 0;
     int dispatchCalls = 0;
+    int keyHandlerCalls = 0;
     bool pendingException = false;
     bool exceptionLeftPending = false;
 
@@ -179,10 +192,22 @@ jmethodID hk_GetStaticMethodID(JNIEnv*, jclass, const char* name, const char*) {
     return nullptr;
 }
 
-jmethodID hk_GetMethodID(JNIEnv*, jclass clazz, const char* name, const char*) {
+jmethodID hk_GetMethodID(JNIEnv*, jclass clazz, const char* name, const char* signature) {
     if (std::strcmp(name, "equals") == 0) return &g_mEquals;
     if (std::strcmp(name, "isFinishing") == 0) return &g_mIsFinishing;
-    if (std::strcmp(name, "dispatchKeyEvent") == 0) return &g_mDispatchKeyEvent;
+    if (std::strcmp(name, "dispatchKeyEvent") == 0) {
+        if (!g_world.dispatchKeyEventFound) { g_world.pendingException = true; return nullptr; }
+        return &g_mDispatchKeyEvent;
+    }
+    if (std::strcmp(name, "nativeKeyHandler") == 0) {
+        // The real method takes (keyCode, action) and answers whether the game
+        // consumed the key; a wrong signature must not resolve.
+        if (!g_world.keyHandlerFound || std::strcmp(signature, "(II)Z") != 0) {
+            g_world.pendingException = true;
+            return nullptr;
+        }
+        return &g_mNativeKeyHandler;
+    }
     if (std::strcmp(name, "<init>") == 0 && clazz == static_cast<jclass>(&g_keyEventClass)) {
         if (!g_world.keyEventCtorFound) { g_world.pendingException = true; return nullptr; }
         return &g_mKeyEventCtor;
@@ -216,6 +241,13 @@ jboolean hk_CallBooleanMethodV(JNIEnv*, jobject self, jmethodID method, va_list 
     }
     if (method == &g_mIsFinishing) {
         return g_world.activityFinishing ? JNI_TRUE : JNI_FALSE;
+    }
+    if (method == &g_mNativeKeyHandler) {
+        const int code = va_arg(args, int);
+        const int action = va_arg(args, int);
+        ++g_world.keyHandlerCalls;
+        g_world.gameKeys.push_back({action, code});
+        return g_world.keyHandlerConsumes ? JNI_TRUE : JNI_FALSE;
     }
     if (method == &g_mDispatchKeyEvent) {
         auto* event = static_cast<FakeObject*>(va_arg(args, jobject));
@@ -335,16 +367,75 @@ void testNoVm() {
     check(g_world.classLookups.empty(), "no JNI work without a VM");
 }
 
-void testRejectsNonUiThread() {
+// The defect behind "Auto Close does not work": a finished session asks to
+// close from the game update hook, which is not Android's UI thread. Activity
+// dispatch is not allowed there, so the key goes to the game's own handler
+// instead of the request being dropped.
+void testGameThreadUsesTheGameKeyHandler() {
     resetWorld();
     g_world.onUiThread = false;
     const bool closed = bedrocktools::launcher::closeGameScreen();
-    check(!closed, "a call from the game thread is refused");
+    check(closed, "a call from the game thread closes the screen");
     check(lookedUp("android/os/Looper"), "the thread check actually ran");
-    check(!lookedUp("com/mojang/minecraftpe/MainActivity"),
-          "the activity is not even looked up off the UI thread");
-    check(g_world.dispatchCalls == 0, "no key event is dispatched off the UI thread");
-    check(!g_world.leakedRefs(), "the Looper locals are released on the refusal path");
+    check(g_world.dispatchCalls == 0, "Activity dispatch is not used off the UI thread");
+    check(!lookedUp("android/view/KeyEvent"),
+          "no Android KeyEvent object is built for the game handler");
+    check(g_world.gameKeys.size() == 2, "exactly one down and one up reach the game");
+    if (g_world.gameKeys.size() == 2) {
+        check(g_world.gameKeys[0].action == 0 && g_world.gameKeys[0].code == 4,
+              "the first call is KEYCODE_BACK down");
+        check(g_world.gameKeys[1].action == 1 && g_world.gameKeys[1].code == 4,
+              "the second call is KEYCODE_BACK up");
+    }
+    check(!g_world.leakedRefs(), "local refs are released on the game-handler path");
+    check(!g_world.overReleasedRefs(), "no local ref is released more often than created");
+}
+
+// A build that does not declare the game's key entry point is refused, not
+// guessed at - the same rule every other lookup here follows.
+void testGameThreadWithoutTheGameKeyHandler() {
+    resetWorld();
+    g_world.onUiThread = false;
+    g_world.keyHandlerFound = false;
+    check(!bedrocktools::launcher::closeGameScreen(),
+          "no nativeKeyHandler on this build: the close fails instead of guessing");
+    check(!g_world.pendingException, "the failed lookup's exception is cleared");
+    check(!g_world.leakedRefs(), "local refs are released on that path too");
+}
+
+// A finishing activity is still not touched, whichever route would be used.
+void testGameThreadDoesNotTouchAFinishingActivity() {
+    resetWorld();
+    g_world.onUiThread = false;
+    g_world.activityFinishing = true;
+    check(!bedrocktools::launcher::closeGameScreen(), "a finishing activity is refused");
+    check(g_world.keyHandlerCalls == 0, "no key reaches a finishing activity");
+    check(!g_world.leakedRefs(), "local refs are released on the finishing path");
+}
+
+// The launcher's own dispatchKeyEvent override can decline the event without
+// the game ever seeing it. That is not a reason to give up.
+void testDeclinedActivityDispatchFallsThroughToTheGame() {
+    resetWorld();
+    g_world.dispatchAccepts = false;
+    check(bedrocktools::launcher::closeGameScreen(),
+          "a declined Activity dispatch still reaches the game handler");
+    check(g_world.dispatched.size() == 2, "the Activity was tried first");
+    check(g_world.gameKeys.size() == 2, "and the game handler after it");
+    check(!g_world.leakedRefs(), "local refs are released across both attempts");
+}
+
+// Neither route is required on its own: a build without the Activity method
+// still has the game's handler.
+void testUiThreadWithoutActivityDispatchUsesTheGameHandler() {
+    resetWorld();
+    g_world.dispatchKeyEventFound = false;
+    check(bedrocktools::launcher::closeGameScreen(),
+          "no dispatchKeyEvent: the game handler closes the screen");
+    check(g_world.dispatchCalls == 0, "nothing was dispatched through the Activity");
+    check(g_world.gameKeys.size() == 2, "both events reached the game handler");
+    check(!g_world.pendingException, "the failed lookup's exception is cleared");
+    check(!g_world.leakedRefs(), "local refs are released");
 }
 
 void testMissingActivityInstance() {
@@ -394,8 +485,11 @@ void testHappyPathSendsBackDownThenUp() {
 void testRejectedDispatchIsNotReportedAsSuccess() {
     resetWorld();
     g_world.dispatchAccepts = false;
+    g_world.keyHandlerConsumes = false;
     check(!bedrocktools::launcher::closeGameScreen(),
-          "an unconsumed key event is not reported as a close");
+          "a key event no one consumes is not reported as a close");
+    check(g_world.dispatched.size() == 2, "the Activity route was tried");
+    check(g_world.gameKeys.size() == 2, "and so was the game handler");
     check(!g_world.leakedRefs(), "local refs are released when the event is not consumed");
 }
 
@@ -441,7 +535,11 @@ void testOnlyBackIsAccepted() {
 int main() {
     std::printf("launcher key bridge (Android)\n");
     testNoVm();
-    testRejectsNonUiThread();
+    testGameThreadUsesTheGameKeyHandler();
+    testGameThreadWithoutTheGameKeyHandler();
+    testGameThreadDoesNotTouchAFinishingActivity();
+    testDeclinedActivityDispatchFallsThroughToTheGame();
+    testUiThreadWithoutActivityDispatchUsesTheGameHandler();
     testMissingActivityInstance();
     testMissingInstanceField();
     testFinishingActivityIsNotDispatchedTo();

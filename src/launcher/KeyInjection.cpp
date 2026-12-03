@@ -53,8 +53,41 @@ bool onAndroidUiThread(JNIEnv* env) {
     return same;
 }
 
+// MainActivity.nativeKeyHandler(keyCode, action) is the game's own key entry
+// point: its dispatchKeyEvent() calls exactly this before falling back to the
+// View hierarchy. Being a native method, it carries no Android UI-thread
+// requirement - that requirement belongs to Activity/View dispatch, which is
+// why the path above is gated. This one can therefore be used from the game
+// update thread, which is where a finished container session asks to close.
+//
+// Returns true only when the game reported that it consumed the key; a screen
+// that is listening for Back consumes it and closes itself, which is what the
+// close request wants. Nothing here is offset- or vtable-derived.
+bool dispatchBackThroughGame(JNIEnv* env, jclass activityClass, jobject activity) {
+    const jmethodID keyHandler = env->GetMethodID(activityClass, "nativeKeyHandler", "(II)Z");
+    if (!keyHandler) {
+        clearException(env);
+        return false;
+    }
+
+    const jboolean downResult = env->CallBooleanMethod(
+        activity, keyHandler, kKeyEventCodeBack, kKeyEventActionDown);
+    if (env->ExceptionCheck()) {
+        clearException(env);
+        return false;
+    }
+    const jboolean upResult = env->CallBooleanMethod(
+        activity, keyHandler, kKeyEventCodeBack, kKeyEventActionUp);
+    if (env->ExceptionCheck()) {
+        clearException(env);
+        return false;
+    }
+    return downResult == JNI_TRUE || upResult == JNI_TRUE;
+}
+
 bool dispatchBack(JNIEnv* env) {
-    if (!env || !onAndroidUiThread(env)) return false;
+    if (!env) return false;
+    const bool uiThread = onAndroidUiThread(env);
 
     jclass activityClass = env->FindClass(kMainActivityName);
     if (!activityClass || env->ExceptionCheck()) {
@@ -75,7 +108,7 @@ bool dispatchBack(JNIEnv* env) {
     const jmethodID dispatch = env->GetMethodID(
         activityClass, "dispatchKeyEvent", "(Landroid/view/KeyEvent;)Z");
     clearException(env);
-    if (!instanceField || !isFinishing || !dispatch) goto cleanup;
+    if (!instanceField || !isFinishing) goto cleanup;
 
     activity = env->GetStaticObjectField(activityClass, instanceField);
     if (!activity || env->ExceptionCheck()) {
@@ -84,6 +117,16 @@ bool dispatchBack(JNIEnv* env) {
     }
     if (env->CallBooleanMethod(activity, isFinishing) == JNI_TRUE || env->ExceptionCheck()) {
         clearException(env);
+        goto cleanup;
+    }
+
+    // Off the UI thread - the normal case, because a close is requested from
+    // the game update hook - Activity dispatch is not allowed, so the key goes
+    // to the game's own handler instead of the request being dropped.
+    // A build without the Activity method still has the game's handler, so the
+    // Activity path is taken only when it exists and this is its thread.
+    if (!uiThread || !dispatch) {
+        dispatched = dispatchBackThroughGame(env, activityClass, activity);
         goto cleanup;
     }
 
@@ -111,9 +154,9 @@ bool dispatchBack(JNIEnv* env) {
     }
 
     // dispatchKeyEvent() is a normal Java virtual call: the launcher's Kotlin
-    // MinecraftActivity override runs before MainActivity's nativeKeyHandler.
-    // Call it on the UI thread only; never synthesize a native callback with
-    // nativeRunNativeCallbackOnUiThread().
+    // MinecraftActivity override runs before MainActivity's nativeKeyHandler,
+    // so on the UI thread this is the fuller path and is preferred. Never
+    // synthesize a native callback with nativeRunNativeCallbackOnUiThread().
     {
         const jboolean downResult = env->CallBooleanMethod(activity, dispatch, down);
         if (env->ExceptionCheck()) {
@@ -126,6 +169,10 @@ bool dispatchBack(JNIEnv* env) {
             goto cleanup;
         }
         dispatched = downResult == JNI_TRUE && upResult == JNI_TRUE;
+        // The launcher override can decline the event without the game ever
+        // seeing it. Hand it to the game's own key entry point before giving
+        // up, the same one the Activity path would have reached.
+        if (!dispatched) dispatched = dispatchBackThroughGame(env, activityClass, activity);
     }
 
 cleanup:

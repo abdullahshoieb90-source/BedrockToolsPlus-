@@ -429,8 +429,12 @@ private:
     // The strongest piece each armor slot has shown in this session, and the
     // slots whose strongest piece is already in the inventory.
     cheststealer::ArmorTargets m_armorTargets;
-    // What the player wears, refreshed while the upgrade rule runs.
+    // What the player wears, refreshed while the upgrade rule runs, and
+    // whether that read succeeded at all. An empty set that was read means
+    // "wearing nothing"; one that was not read means "no answer", and the
+    // upgrade rule leaves armor alone rather than taking all of it.
     cheststealer::ArmorSet m_wornArmor;
+    bool m_wornArmorKnown = false;
 
     // The container the armor memory belongs to. It is the block the session was
     // opened on, together with the dimension the player was in (two containers

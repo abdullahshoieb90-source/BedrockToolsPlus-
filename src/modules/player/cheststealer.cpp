@@ -140,6 +140,7 @@ using cheststealer::unqualifiedItemName;
 bool armorIsWanted(const ArmorPolicy& policy,
                    const ArmorTargets& targets,
                    const ArmorSet& worn,
+                   bool wornKnown,
                    ArmorSlot slot,
                    const ArmorScore& score) {
     // Not one of the four slots the player wears (the elytra, horse and wolf
@@ -157,7 +158,14 @@ bool armorIsWanted(const ArmorPolicy& policy,
         }
     }
 
-    if (policy.upgradeOnly && !worn.wouldImprove(slot, score)) return false;
+    if (policy.upgradeOnly) {
+        // The armor the player wears could not be read on this build. The
+        // option asks for upgrades only, and an unread slot cannot show that
+        // anything is one: leaving the piece behind is what was asked for,
+        // while taking it would be the opposite. The piece stays.
+        if (!wornKnown) return false;
+        if (!worn.wouldImprove(slot, score)) return false;
+    }
     return true;
 }
 
@@ -516,6 +524,8 @@ struct ScanContext {
     ArmorPolicy armorPolicy;
     ArmorTargets& targets;
     const ArmorSet& worn;
+    // Whether `worn` is an answer at all; see armorIsWanted().
+    bool wornKnown = false;
 };
 
 // One slot the item filters accept, before the armor rules are applied. The
@@ -568,7 +578,7 @@ ContainerSnapshot scanContainer(
     ContainerSnapshot snapshot;
     for (int index = 0; index < candidateCount; ++index) {
         const Candidate& candidate = candidates[index];
-        if (!armorIsWanted(context.armorPolicy, context.targets, context.worn,
+        if (!armorIsWanted(context.armorPolicy, context.targets, context.worn, context.wornKnown,
                            candidate.armor.slot, candidate.armor.score)) {
             continue;
         }
@@ -943,20 +953,44 @@ void ChestStealerModule::onUpdate() {
 // a take on a missing read.
 void ChestStealerModule::refreshWornArmor() {
     m_wornArmor.reset();
+    m_wornArmorKnown = false;
     if (!m_armorUpgradeOnly) return;
-
-    // The equipment component is reached through Actor::mEntityContext and the
-    // component layout of one specific build. On a build whose layout was not
-    // verified that walk would dereference whatever those offsets happen to
-    // point at, so it is not attempted: no worn piece is found, and the rule
-    // falls back to taking the best piece instead of blocking on a bad read.
-    if (!bedrocktools::sdk::containerAbiTrusted()) return;
 
     auto* player = localPlayer();
     if (!player) return;
 
+    // The equipment component is reached through Actor::mEntityContext, and
+    // the entity context holds two references before the entity id. Those two
+    // words are read and checked first: on a build that moved the field they
+    // are not plausible pointers, so the walk stops here instead of handing a
+    // garbage registry to the component lookup.
+    //
+    // The walk itself is the one the Armor HUD already performs on every build
+    // - the component is found by type, not by offset, and the container walk
+    // validates its own bounds, stride and alignment before reading a slot.
+    // Gating it on the verified build list, as this did, meant the Armor
+    // Upgrade rule silently compared against nothing on any other build, so
+    // every piece looked like an upgrade and all armor was taken: the exact
+    // opposite of what the option asks for.
+    void* registry = nullptr;
+    void* enttRegistry = nullptr;
+    if (!mem::read(player, off::Actor::mEntityContext, registry) ||
+        !mem::plausibleAddress(registry, sizeof(void*))) {
+        return;
+    }
+    if (!mem::read(player, off::Actor::mEntityContext + sizeof(void*), enttRegistry) ||
+        !mem::plausibleAddress(enttRegistry, sizeof(void*))) {
+        return;
+    }
+
     const bedrocktools::huditems::EquipmentStacks equipment =
         bedrocktools::huditems::getEquipmentStacks(player);
+    // Whether the four worn slots could be read at all. "Nothing worn" and
+    // "could not read" are different answers and the rule below treats them
+    // differently.
+    m_wornArmorKnown = equipment.armorContainerRead;
+    if (!m_wornArmorKnown) return;
+
     for (void* stack : equipment.armor) {
         const ItemStack worn(stack);
         if (worn.empty()) continue;
@@ -977,6 +1011,7 @@ void ChestStealerModule::step() {
         ArmorPolicy{m_bestArmorOnly, m_armorUpgradeOnly},
         m_armorTargets,
         m_wornArmor,
+        m_wornArmorKnown,
     };
     const ContainerSnapshot before = scanContainer(controller, m_slots, context);
     if (before.stacks > 0) m_sawItems = true;
@@ -1081,10 +1116,22 @@ void ChestStealerModule::requestClose() {
         return;
     }
 
-    // Fallback: the launcher's Back dispatch, but only when this call already
-    // runs on Android's UI thread and the launcher exposes the activity. If
-    // neither path is available, stop and leave the screen open.
-    if (!bedrocktools::launcher::closeGameScreen()) endSession();
+    // Fallback: the launcher's Back dispatch. Android refuses a key dispatch
+    // from anywhere but its UI thread, and this runs on the game's update
+    // thread, so the fallback cannot succeed from here - it is kept for a
+    // caller that does run on the UI thread. On a build the manager layout was
+    // not read from, that leaves no way to close the screen, and saying so is
+    // better than the session ending with no trace of why the container stayed
+    // open.
+    if (!bedrocktools::launcher::closeGameScreen()) {
+        CHESTSTEALER_LOG(
+            "auto close unavailable: container ABI verified=%d (native manager close %s), "
+            "launcher Back refused - it is dispatched on Android's UI thread and this runs on "
+            "the game thread. The container stays open; everything that could be taken was.",
+            bedrocktools::sdk::containerAbiTrusted() ? 1 : 0,
+            bedrocktools::sdk::containerAbiTrusted() ? "was tried and declined" : "not available");
+        endSession();
+    }
 }
 
 void ChestStealerModule::endSession() {

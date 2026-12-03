@@ -64,6 +64,11 @@ struct EquipmentStacks {
     void* armor[4] = {}; // helmet, chestplate, leggings, boots
     void* offhand = nullptr;
     void* mainhand = nullptr;
+    // True when the equipment component's armor container was reached and its
+    // layout validated. It separates "the player wears nothing" (read, all four
+    // slots empty) from "the armor could not be read at all", which a caller
+    // that refuses to guess has to tell apart.
+    bool armorContainerRead = false;
 };
 EquipmentStacks getEquipmentStacks(void* player);
 
