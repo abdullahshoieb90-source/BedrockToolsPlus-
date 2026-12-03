@@ -721,6 +721,80 @@ void testConfigRoundTrip() {
 
 } // namespace
 
+// ---------------------------------------------------------------------------
+// On-screen keycap
+// ---------------------------------------------------------------------------
+// The module has no overlay of its own, so without this button the only way
+// to switch it off mid-game is to leave the world and open the mod menu.
+
+void testScreenToggleButton() {
+    auto& registry = pl::modmenu::fakeButtons();
+    registry.reset();
+
+    AutoBowModule mod;
+    mod.moduleId = "autobow.AutoBow";
+
+    // Registered as soon as the launcher has the module, showing "off".
+    mod.onMenuRegistered();
+    const auto* button = registry.find("autobow_toggle");
+    assert(button != nullptr);
+    assert(mod.screenButtonRegistered());
+    assert(button->moduleId == "autobow.AutoBow");
+    assert(button->icon.find("#D0D0D0") != std::string::npos);
+    assert(button->icon.find("#7CFF7C") == std::string::npos);
+
+    // A tap switches the module on and repaints the keycap green.
+    assert(registry.fire("autobow_toggle"));
+    assert(mod.masterEnabled);
+    assert(mod.enabled);
+    button = registry.find("autobow_toggle");
+    assert(button != nullptr);
+    assert(button->icon.find("#7CFF7C") != std::string::npos);
+
+    // Tapping again switches it back off.
+    assert(registry.fire("autobow_toggle"));
+    assert(!mod.masterEnabled);
+    assert(!mod.enabled);
+    assert(registry.find("autobow_toggle")->icon.find("#D0D0D0") != std::string::npos);
+
+    // Toggling from the mod menu instead of the button keeps the keycap
+    // honest: a Toggle-behaviour button could not do this, because the
+    // launcher owns that state and offers no way to push one into it.
+    mod.setMasterEnabled(true);
+    assert(registry.find("autobow_toggle")->icon.find("#7CFF7C") != std::string::npos);
+    mod.setMasterEnabled(false);
+    assert(registry.find("autobow_toggle")->icon.find("#D0D0D0") != std::string::npos);
+
+    // Re-applying an unchanged state does not churn the launcher's registry.
+    const int registered = registry.registerCount["autobow_toggle"];
+    mod.syncScreenButton();
+    mod.syncScreenButton();
+    assert(registry.registerCount["autobow_toggle"] == registered);
+
+    // Switching the setting off removes the button; switching it back on
+    // restores it, and the stored config survives a round trip.
+    assert(mod.onMenuConfigChanged("showScreenButton", "false"));
+    assert(!registry.has("autobow_toggle"));
+    assert(!mod.screenButtonRegistered());
+
+    nlohmann::json saved;
+    mod.saveConfig(saved);
+    assert(saved.contains("showScreenButton"));
+    assert(saved["showScreenButton"].get<bool>() == false);
+
+    AutoBowModule restored;
+    restored.moduleId = "autobow.AutoBow";
+    restored.loadConfig(saved);
+    assert(!registry.has("autobow_toggle"));
+
+    saved["showScreenButton"] = true;
+    restored.loadConfig(saved);
+    assert(registry.has("autobow_toggle"));
+
+    registry.reset();
+    std::cout << "[PASS] on-screen keycap registers, follows the module and can be hidden\n";
+}
+
 int main() {
     initVtables();
     testAndroidTbiPointerValidation();
@@ -731,6 +805,7 @@ int main() {
     testVerticalAndHorizontalConvergence();
     testLauncherRadioSelectionChangesTargetAndAimPoint();
     testConfigRoundTrip();
+    testScreenToggleButton();
     std::cout << "autobow_test passed\n";
     return 0;
 }

@@ -11,9 +11,12 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
+#include <map>
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace pl::modmenu {
@@ -114,36 +117,112 @@ enum class ButtonStylePreset {
     Accent,
 };
 
-class ButtonBuilder {
-public:
-    ButtonBuilder(std::string_view id, std::string_view label)
-        : mId(id), mLabel(label) {}
-
-    ButtonBuilder& moduleId(std::string_view id) { mModuleId = id; return *this; }
-    ButtonBuilder& label(std::string_view label) { mLabel = label; return *this; }
-    ButtonBuilder& behavior(ButtonBehavior behavior) { mBehavior = behavior; return *this; }
-    ButtonBuilder& stylePreset(ButtonStylePreset preset) { mPreset = preset; return *this; }
-    ButtonBuilder& styleColors(std::uint32_t, std::uint32_t, std::uint32_t) { return *this; }
-    ButtonBuilder& svgIcon(const char*, bool = true) { return *this; }
-    ButtonBuilder& activeSvgIcon(const char*) { return *this; }
-    ButtonBuilder& textColor(std::uint32_t) { return *this; }
-    ButtonBuilder& activeTextColor(std::uint32_t) { return *this; }
-    ButtonBuilder& sizeScale(float, float) { return *this; }
-    ButtonBuilder& defaultVisible(bool) { return *this; }
-
-    template <class Handler>
-    ButtonBuilder& onEvent(Handler&&) { return *this; }
-
-    bool registerButton() { return true; }
-
-private:
-    std::string_view mId;
-    std::string_view mLabel;
-    std::string_view mModuleId;
-    ButtonBehavior mBehavior = ButtonBehavior::Click;
-    ButtonStylePreset mPreset = ButtonStylePreset::Accent;
+// The real launcher keeps every registered definition and draws from it, so
+// the fake keeps one too. Host tests read it to assert what a module actually
+// asked the launcher to show, and call fire() to replay a tap.
+struct FakeButton {
+    std::string id;
+    std::string displayName;
+    std::string moduleId;
+    std::string label;
+    std::string icon;
+    std::string activeIcon;
+    ButtonBehavior behavior = ButtonBehavior::Click;
+    ButtonStylePreset preset = ButtonStylePreset::Accent;
+    std::uint32_t textColor = 0;
+    std::uint32_t activeTextColor = 0;
+    float widthScale = 0.0f;
+    float heightScale = 0.0f;
+    bool defaultVisible = true;
+    bool hideLabelWhenIconPresent = true;
+    std::function<void(std::string_view, ButtonEvent, float)> onEvent;
 };
 
-inline void unregisterButton(std::string_view) {}
+struct FakeButtonRegistry {
+    std::map<std::string, FakeButton> buttons;
+    std::map<std::string, int> registerCount;
+    std::map<std::string, int> unregisterCount;
+
+    void reset() {
+        buttons.clear();
+        registerCount.clear();
+        unregisterCount.clear();
+    }
+    bool has(std::string_view id) const {
+        return buttons.find(std::string(id)) != buttons.end();
+    }
+    const FakeButton* find(std::string_view id) const {
+        auto it = buttons.find(std::string(id));
+        return it == buttons.end() ? nullptr : &it->second;
+    }
+    // Replays a launcher tap, which dispatches to a copy of the callback the
+    // way the preloader's own dispatcher does -- so a handler is free to
+    // unregister and re-register its own button.
+    bool fire(std::string_view id, ButtonEvent ev = ButtonEvent::Click, float value = 1.0f) {
+        const FakeButton* button = find(id);
+        if (!button || !button->onEvent) return false;
+        auto callback = button->onEvent;
+        callback(id, ev, value);
+        return true;
+    }
+};
+
+inline FakeButtonRegistry& fakeButtons() {
+    static FakeButtonRegistry registry;
+    return registry;
+}
+
+class ButtonBuilder {
+public:
+    ButtonBuilder(std::string_view id, std::string_view displayName) {
+        mInfo.id = std::string(id);
+        mInfo.displayName = std::string(displayName);
+    }
+
+    ButtonBuilder& moduleId(std::string_view id) { mInfo.moduleId = std::string(id); return *this; }
+    ButtonBuilder& label(std::string_view label) { mInfo.label = std::string(label); return *this; }
+    ButtonBuilder& behavior(ButtonBehavior behavior) { mInfo.behavior = behavior; return *this; }
+    ButtonBuilder& stylePreset(ButtonStylePreset preset) { mInfo.preset = preset; return *this; }
+    ButtonBuilder& styleColors(std::uint32_t, std::uint32_t, std::uint32_t) { return *this; }
+    ButtonBuilder& svgIcon(const char* svg, bool hideLabel = true) {
+        mInfo.icon = svg ? svg : "";
+        mInfo.hideLabelWhenIconPresent = hideLabel;
+        return *this;
+    }
+    ButtonBuilder& activeSvgIcon(const char* svg) { mInfo.activeIcon = svg ? svg : ""; return *this; }
+    ButtonBuilder& textColor(std::uint32_t color) { mInfo.textColor = color; return *this; }
+    ButtonBuilder& activeTextColor(std::uint32_t color) { mInfo.activeTextColor = color; return *this; }
+    ButtonBuilder& sizeScale(float w, float h) {
+        mInfo.widthScale = w;
+        mInfo.heightScale = h;
+        return *this;
+    }
+    ButtonBuilder& defaultVisible(bool visible) { mInfo.defaultVisible = visible; return *this; }
+
+    template <class Handler>
+    ButtonBuilder& onEvent(Handler&& handler) {
+        mInfo.onEvent = std::forward<Handler>(handler);
+        return *this;
+    }
+
+    // The preloader rejects a duplicate id, so the fake does too.
+    bool registerButton() const {
+        auto& registry = fakeButtons();
+        if (mInfo.id.empty() || mInfo.moduleId.empty()) return false;
+        if (registry.has(mInfo.id)) return false;
+        registry.buttons[mInfo.id] = mInfo;
+        ++registry.registerCount[mInfo.id];
+        return true;
+    }
+
+private:
+    FakeButton mInfo;
+};
+
+inline void unregisterButton(std::string_view id) {
+    auto& registry = fakeButtons();
+    const std::string key(id);
+    if (registry.buttons.erase(key) > 0) ++registry.unregisterCount[key];
+}
 
 } // namespace pl::modmenu

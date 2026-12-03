@@ -312,9 +312,17 @@ public:
     ~ChestStealerModule() override;
 
     void onInit() override;
+    void onEnable() override;
     void onDisable() override;
+    bool onMenuConfigChanged(std::string_view key, std::string_view value) override;
+    void onMenuRegistered() override;
     void loadConfig(const nlohmann::json& json) override;
     void saveConfig(nlohmann::json& json) override;
+
+    // Re-applies the floating keycap so it shows the module's current state.
+    // Public so a host test can drive it without a launcher.
+    void syncScreenButton();
+    bool screenButtonRegistered() const noexcept;
 
 private:
     using Clock = std::chrono::steady_clock;
@@ -365,6 +373,14 @@ private:
     // Pause between two moves. 50 ms is one game tick, the rate the original
     // uses; higher values are gentler on servers that rate-limit.
     int m_delayMs = 50;
+    // Draw the floating on-screen keycap that toggles the module.
+    bool m_showScreenButton = true;
+
+    // Last state pushed to the launcher (-1 = no button), so a toggle that
+    // arrives through both the button handler and onEnable()/onDisable() only
+    // rebuilds the definition once.
+    bool m_buttonRegistered = false;
+    int m_buttonAppliedState = -1;
 
     // --- Session state ------------------------------------------------------
 

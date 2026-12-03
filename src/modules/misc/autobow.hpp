@@ -25,6 +25,7 @@ public:
     bool requireLineOfSight = true;
     bool ignoreInvisible = true;
     bool includeCrossbow = false;
+    bool showScreenButton = true;
 
     struct ConfigSnapshot {
         int targetMode = autobow::TargetBoth;
@@ -47,9 +48,16 @@ public:
     void onInit() override;
     void onEnable() override;
     void onDisable() override;
+    bool onMenuConfigChanged(std::string_view key, std::string_view value) override;
+    void onMenuRegistered() override;
 
     void loadConfig(const nlohmann::json& j) override;
     void saveConfig(nlohmann::json& j) override;
+
+    // Re-applies the floating keycap so it shows the module's current state.
+    // Public so a host test can drive it without a launcher.
+    void syncScreenButton();
+    bool screenButtonRegistered() const noexcept;
 
     ConfigSnapshot snapshotConfig() const;
 
@@ -61,4 +69,10 @@ public:
 
 private:
     mutable std::mutex m_configMutex;
+
+    // Last state pushed to the launcher (-1 = no button), so a toggle that
+    // arrives through both the button handler and onEnable()/onDisable() only
+    // rebuilds the definition once.
+    bool m_buttonRegistered = false;
+    int m_buttonAppliedState = -1;
 };

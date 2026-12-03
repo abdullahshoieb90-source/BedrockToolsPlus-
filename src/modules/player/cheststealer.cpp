@@ -3,6 +3,7 @@
 #include "core/GameHooks.hpp"
 #include "launcher/KeyInjection.hpp"
 #include "modules/hud/huditems.hpp"
+#include "modules/misc/overlay_toggle_button.hpp"
 
 #include <bedrocktools/events/EventBus.hpp>
 #include <bedrocktools/memory/Signatures.hpp>
@@ -616,10 +617,27 @@ ChestStealerModule::ChestStealerModule()
              "Quick-moves selected item categories from the container you open, with an "
              "option to take only the strongest armor.") {}
 
-ChestStealerModule::~ChestStealerModule() = default;
+namespace {
+
+// The launcher keeps the click callback after registration, so it needs a
+// stable way back to the module. The registry owns exactly one instance for
+// the process lifetime; the pointer is cleared in the destructor anyway so a
+// late event after teardown is a null check rather than a dangling call.
+ChestStealerModule* g_chestStealerMod = nullptr;
+
+} // namespace
+
+ChestStealerModule::~ChestStealerModule() {
+    // Drop the on-screen keycap before the instance goes away: the launcher
+    // holds a copy of the click callback until the button is unregistered.
+    pl::modmenu::unregisterButton("cheststealer_toggle");
+    if (g_chestStealerMod == this) g_chestStealerMod = nullptr;
+}
 
 void ChestStealerModule::onInit() {
     using namespace bedrocktools::events;
+
+    g_chestStealerMod = this;
 
     // Arming: an interaction with a storage block is the only thing that may
     // start a session.
@@ -634,13 +652,70 @@ void ChestStealerModule::onInit() {
     bus().subscribe<ClientInstanceUpdateEvent>([this](auto&) { onUpdate(); });
 }
 
+namespace {
+
+// Built once: the launcher caches a rasterized icon per definition, so handing
+// it byte-identical SVGs keeps a re-register free.
+const std::string& chestKeycap(bool active) {
+    static const std::string idle = overlaytoggle::keycapIcon(overlaytoggle::chestGlyph, false);
+    static const std::string on = overlaytoggle::keycapIcon(overlaytoggle::chestGlyph, true);
+    return active ? on : idle;
+}
+
+} // namespace
+
+void ChestStealerModule::syncScreenButton() {
+    // The keycap shows `enabled`, the state that actually decides whether a
+    // container is emptied -- not masterEnabled. The two only differ while a
+    // keybind has the module suspended, and in that case "off" is the truth.
+    const int state = m_showScreenButton ? (enabled ? 1 : 0) : -1;
+    if (m_buttonAppliedState == state) return;
+    m_buttonAppliedState = state;
+
+    const auto plan = overlaytoggle::planButton(m_showScreenButton, enabled,
+                                                chestKeycap(false), chestKeycap(true),
+                                                0.90f, 0.95f);
+    m_buttonRegistered = overlaytoggle::applyButton(
+        "cheststealer_toggle", moduleId, "Chest Stealer", "Chest", plan, [] {
+            if (!g_chestStealerMod) return;
+            g_chestStealerMod->setMasterEnabled(!g_chestStealerMod->masterEnabled);
+            // setMasterEnabled only runs onEnable/onDisable when the effective
+            // state actually moved; sync unconditionally so the keycap is
+            // right even when a keybind is holding the module down.
+            g_chestStealerMod->syncScreenButton();
+        });
+}
+
+bool ChestStealerModule::screenButtonRegistered() const noexcept {
+    return m_buttonRegistered;
+}
+
+void ChestStealerModule::onMenuRegistered() {
+    syncScreenButton();
+}
+
+void ChestStealerModule::onEnable() {
+    syncScreenButton();
+}
+
 void ChestStealerModule::onDisable() {
     endSession();
+    syncScreenButton();
+}
+
+bool ChestStealerModule::onMenuConfigChanged(std::string_view key, std::string_view value) {
+    if (key != "showScreenButton") return false;
+    m_showScreenButton = value == "true" || value == "1" || value == "on";
+    syncScreenButton();
+    return true;
 }
 
 void ChestStealerModule::loadConfig(const nlohmann::json& json) {
     Module::loadConfig(json);
     if (json.contains("autoClose")) m_autoClose = json["autoClose"].get<bool>();
+    if (json.contains("showScreenButton") && json["showScreenButton"].is_boolean()) {
+        m_showScreenButton = json["showScreenButton"].get<bool>();
+    }
     if (json.contains("delay")) m_delayMs = std::clamp(json["delay"].get<int>(), kMinDelayMs, kMaxDelayMs);
 
     bool takeBlocks = m_takeBlocks;
@@ -706,6 +781,9 @@ void ChestStealerModule::loadConfig(const nlohmann::json& json) {
         m_bestArmorOnly = bestArmorOnly;
         m_armorUpgradeOnly = armorUpgradeOnly;
     }
+
+    // A stored config can hide the keycap, so re-apply it once the fields are in.
+    syncScreenButton();
 }
 
 void ChestStealerModule::saveConfig(nlohmann::json& json) {
@@ -718,6 +796,7 @@ void ChestStealerModule::saveConfig(nlohmann::json& json) {
     json["takeOther"] = m_takeOther;
     json["bestArmorOnly"] = m_bestArmorOnly;
     json["armorUpgradeOnly"] = m_armorUpgradeOnly;
+    json["showScreenButton"] = m_showScreenButton;
 }
 
 int ChestStealerModule::clampedDelayMs() const {

@@ -1013,6 +1013,80 @@ void testCleanUpArmorSelection() {
     std::cout << "[PASS] Clean Up Armor selection order and equip precedence\n";
 }
 
+// ---------------------------------------------------------------------------
+// On-screen keycap
+// ---------------------------------------------------------------------------
+// The module has no overlay of its own, so without this button the only way
+// to switch it off mid-game is to leave the world and open the mod menu.
+
+void testScreenToggleButton() {
+    auto& registry = pl::modmenu::fakeButtons();
+    registry.reset();
+
+    AutoArmorModule mod;
+    mod.moduleId = "autoarmor.AutoArmor";
+
+    // Registered as soon as the launcher has the module, showing "off".
+    mod.onMenuRegistered();
+    const auto* button = registry.find("autoarmor_toggle");
+    assert(button != nullptr);
+    assert(mod.screenButtonRegistered());
+    assert(button->moduleId == "autoarmor.AutoArmor");
+    assert(button->icon.find("#D0D0D0") != std::string::npos);
+    assert(button->icon.find("#7CFF7C") == std::string::npos);
+
+    // A tap switches the module on and repaints the keycap green.
+    assert(registry.fire("autoarmor_toggle"));
+    assert(mod.masterEnabled);
+    assert(mod.enabled);
+    button = registry.find("autoarmor_toggle");
+    assert(button != nullptr);
+    assert(button->icon.find("#7CFF7C") != std::string::npos);
+
+    // Tapping again switches it back off.
+    assert(registry.fire("autoarmor_toggle"));
+    assert(!mod.masterEnabled);
+    assert(!mod.enabled);
+    assert(registry.find("autoarmor_toggle")->icon.find("#D0D0D0") != std::string::npos);
+
+    // Toggling from the mod menu instead of the button keeps the keycap
+    // honest: a Toggle-behaviour button could not do this, because the
+    // launcher owns that state and offers no way to push one into it.
+    mod.setMasterEnabled(true);
+    assert(registry.find("autoarmor_toggle")->icon.find("#7CFF7C") != std::string::npos);
+    mod.setMasterEnabled(false);
+    assert(registry.find("autoarmor_toggle")->icon.find("#D0D0D0") != std::string::npos);
+
+    // Re-applying an unchanged state does not churn the launcher's registry.
+    const int registered = registry.registerCount["autoarmor_toggle"];
+    mod.syncScreenButton();
+    mod.syncScreenButton();
+    assert(registry.registerCount["autoarmor_toggle"] == registered);
+
+    // Switching the setting off removes the button; switching it back on
+    // restores it, and the stored config survives a round trip.
+    assert(mod.onMenuConfigChanged("showScreenButton", "false"));
+    assert(!registry.has("autoarmor_toggle"));
+    assert(!mod.screenButtonRegistered());
+
+    nlohmann::json saved;
+    mod.saveConfig(saved);
+    assert(saved.contains("showScreenButton"));
+    assert(saved["showScreenButton"].get<bool>() == false);
+
+    AutoArmorModule restored;
+    restored.moduleId = "autoarmor.AutoArmor";
+    restored.loadConfig(saved);
+    assert(!registry.has("autoarmor_toggle"));
+
+    saved["showScreenButton"] = true;
+    restored.loadConfig(saved);
+    assert(registry.has("autoarmor_toggle"));
+
+    registry.reset();
+    std::cout << "[PASS] on-screen keycap registers, follows the module and can be hidden\n";
+}
+
 void testConfigPersistenceAndMenuCallbacks() {
     AutoArmorModule mod;
     assert(mod.onMenuConfigChanged("mode", "Inventory Only"));
@@ -1310,6 +1384,7 @@ int main() {
     testCleanUpArmorDecisionRules();
     testCleanUpArmorSelection();
     testConfigPersistenceAndMenuCallbacks();
+    testScreenToggleButton();
     testRealDeviceRegressions();
     std::cout << "ALL AUTO ARMOR TESTS PASSED\n";
     return 0;

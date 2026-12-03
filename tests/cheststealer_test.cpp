@@ -1458,6 +1458,86 @@ void testRefusedScreensNameTheGateThatFired() {
 
 } // namespace
 
+// ---------------------------------------------------------------------------
+// On-screen keycap
+// ---------------------------------------------------------------------------
+// The module has no overlay of its own, so without this button the only way
+// to switch it off before opening a chest is to leave the world and open the
+// mod menu.
+
+void testScreenToggleButton() {
+    bedrocktools::events::bus().clear();
+    auto& registry = pl::modmenu::fakeButtons();
+    registry.reset();
+
+    ChestStealerModule mod;
+    mod.moduleId = "cheststealer.ChestStealer";
+    // onInit() is what claims the module pointer the click handler goes
+    // through, so the button is dead until the module is initialized.
+    mod.onInit();
+
+    // Registered as soon as the launcher has the module, showing "off".
+    mod.onMenuRegistered();
+    const auto* button = registry.find("cheststealer_toggle");
+    assert(button != nullptr);
+    assert(mod.screenButtonRegistered());
+    assert(button->moduleId == "cheststealer.ChestStealer");
+    assert(button->icon.find("#D0D0D0") != std::string::npos);
+    assert(button->icon.find("#7CFF7C") == std::string::npos);
+
+    // A tap switches the module on and repaints the keycap green.
+    assert(registry.fire("cheststealer_toggle"));
+    assert(mod.masterEnabled);
+    assert(mod.enabled);
+    assert(registry.find("cheststealer_toggle")->icon.find("#7CFF7C") != std::string::npos);
+
+    // Tapping again switches it back off.
+    assert(registry.fire("cheststealer_toggle"));
+    assert(!mod.masterEnabled);
+    assert(!mod.enabled);
+    assert(registry.find("cheststealer_toggle")->icon.find("#D0D0D0") != std::string::npos);
+
+    // Toggling from the mod menu instead of the button keeps the keycap
+    // honest: a Toggle-behaviour button could not do this, because the
+    // launcher owns that state and offers no way to push one into it.
+    mod.setMasterEnabled(true);
+    assert(registry.find("cheststealer_toggle")->icon.find("#7CFF7C") != std::string::npos);
+    mod.setMasterEnabled(false);
+    assert(registry.find("cheststealer_toggle")->icon.find("#D0D0D0") != std::string::npos);
+
+    // Re-applying an unchanged state does not churn the launcher's registry.
+    const int registered = registry.registerCount["cheststealer_toggle"];
+    mod.syncScreenButton();
+    mod.syncScreenButton();
+    assert(registry.registerCount["cheststealer_toggle"] == registered);
+
+    // Switching the setting off removes the button, and the choice persists.
+    assert(mod.onMenuConfigChanged("showScreenButton", "false"));
+    assert(!registry.has("cheststealer_toggle"));
+    assert(!mod.screenButtonRegistered());
+
+    nlohmann::json saved;
+    mod.saveConfig(saved);
+    assert(saved.contains("showScreenButton"));
+    assert(saved["showScreenButton"].get<bool>() == false);
+
+    // An old config written before the button existed must not lose it: the
+    // default stays on, the way every other pack's button behaves.
+    nlohmann::json legacy = saved;
+    legacy.erase("showScreenButton");
+    {
+        ChestStealerModule upgraded;
+        upgraded.moduleId = "cheststealer.ChestStealer";
+        upgraded.onInit();
+        upgraded.loadConfig(legacy);
+        assert(registry.has("cheststealer_toggle"));
+    }
+
+    registry.reset();
+    bedrocktools::events::bus().clear();
+    std::cout << "  ok   on-screen keycap registers, follows the module and can be hidden" << std::endl;
+}
+
 int main() {
     bedrocktools::events::bus().clear();
     testAdapterStackAbiAndBounds();
@@ -1474,6 +1554,7 @@ int main() {
     testUnverifiedBuildStillStealsFromAnIdentifiedBlock();
     testArmorUpgradeRuleComparesAgainstWornArmor();
     testRefusedScreensNameTheGateThatFired();
+    testScreenToggleButton();
     bedrocktools::events::bus().clear();
     std::cout << "All ChestStealer host tests passed\n";
     return 0;

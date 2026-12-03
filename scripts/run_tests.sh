@@ -48,16 +48,26 @@ for source in "${root}"/tests/*_test.cpp; do
             extra+=(-I "${root}/tests/fakejson" -pthread)
             extra_srcs+=("${root}/src/modules/misc/autofishing.cpp")
             ;;
-        paperdoll_test|autobow_test|trajectory_test|itemhighlighter_test|betterf3_test|chest_diagnostics_test)
+        paperdoll_test|trajectory_test|itemhighlighter_test|betterf3_test|chest_diagnostics_test)
             extra+=(-I "${root}/tests/fakepl" -I "${root}/tests/fakejson")
             extra_srcs+=("${root}/src/core/events/Events.cpp")
             ;;
-        autoarmor_test)
-            # Also links the shared armor ledger: Clean Up Armor asks it which
-            # pieces arrived during this container visit.
+        overlaytoggle_test|autobow_test)
+            # Also links the launcher overlay bridge the on-screen keycap
+            # refreshes through; it compiles to a no-op off Android.
             extra+=(-I "${root}/tests/fakepl" -I "${root}/tests/fakejson")
             extra_srcs+=("${root}/src/core/events/Events.cpp"
-                         "${root}/src/core/ArmorLedger.cpp")
+                         "${root}/src/launcher/ExternalButtonRefresh.cpp")
+            ;;
+        autoarmor_test)
+            # Also links the shared armor ledger (Clean Up Armor asks it which
+            # pieces arrived during this container visit) and the launcher
+            # overlay bridge the on-screen keycap refreshes through, which
+            # compiles to a no-op off Android.
+            extra+=(-I "${root}/tests/fakepl" -I "${root}/tests/fakejson")
+            extra_srcs+=("${root}/src/core/events/Events.cpp"
+                         "${root}/src/core/ArmorLedger.cpp"
+                         "${root}/src/launcher/ExternalButtonRefresh.cpp")
             ;;
         cheststealer_test)
             # Also links the game-build gate, which decides whether the
@@ -65,7 +75,8 @@ for source in "${root}"/tests/*_test.cpp; do
             extra+=(-I "${root}/tests/fakepl" -I "${root}/tests/fakejson")
             extra_srcs+=("${root}/src/core/events/Events.cpp"
                          "${root}/src/core/GameBuild.cpp"
-                         "${root}/src/core/ArmorLedger.cpp")
+                         "${root}/src/core/ArmorLedger.cpp"
+                         "${root}/src/launcher/ExternalButtonRefresh.cpp")
             ;;
         blockoutline_test|immersiveportals_test)
             # Includes the production renderer with host substitutes for the

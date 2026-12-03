@@ -1,5 +1,7 @@
 #include "autobow.hpp"
 
+#include "overlay_toggle_button.hpp"
+
 #include <bedrocktools/events/ClientInstanceUpdateEvent.hpp>
 #include <bedrocktools/events/EventBus.hpp>
 #include <bedrocktools/events/LocalPlayerTickEvent.hpp>
@@ -313,6 +315,9 @@ AutoBowModule::AutoBowModule()
 }
 
 AutoBowModule::~AutoBowModule() {
+    // Drop the on-screen keycap before the instance goes away: the launcher
+    // holds a copy of the click callback until the button is unregistered.
+    pl::modmenu::unregisterButton("autobow_toggle");
     if (g_module == this) g_module = nullptr;
     clearRuntimeState();
 }
@@ -336,12 +341,67 @@ void AutoBowModule::onInit() {
         });
 }
 
+namespace {
+
+// Built once: the launcher caches a rasterized icon per definition, so handing
+// it byte-identical SVGs keeps a re-register free.
+const std::string& bowKeycap(bool active) {
+    static const std::string idle = overlaytoggle::keycapIcon(overlaytoggle::bowGlyph, false);
+    static const std::string on = overlaytoggle::keycapIcon(overlaytoggle::bowGlyph, true);
+    return active ? on : idle;
+}
+
+} // namespace
+
+void AutoBowModule::syncScreenButton() {
+    // The keycap shows `enabled`, the state that actually decides whether the
+    // crosshair is being aimed -- not masterEnabled. The two only differ while
+    // a keybind has the module suspended, and in that case "off" is the truth.
+    const int state = showScreenButton ? (enabled ? 1 : 0) : -1;
+    if (m_buttonAppliedState == state) return;
+    m_buttonAppliedState = state;
+
+    const auto plan = overlaytoggle::planButton(showScreenButton, enabled,
+                                                bowKeycap(false), bowKeycap(true),
+                                                0.90f, 0.95f);
+    m_buttonRegistered = overlaytoggle::applyButton(
+        "autobow_toggle", moduleId, "Auto Bow", "Bow", plan, [] {
+            if (!g_module) return;
+            g_module->setMasterEnabled(!g_module->masterEnabled);
+            // setMasterEnabled only runs onEnable/onDisable when the effective
+            // state actually moved; sync unconditionally so the keycap is
+            // right even when a keybind is holding the module down.
+            g_module->syncScreenButton();
+        });
+}
+
+bool AutoBowModule::screenButtonRegistered() const noexcept {
+    return m_buttonRegistered;
+}
+
+void AutoBowModule::onMenuRegistered() {
+    syncScreenButton();
+}
+
+bool AutoBowModule::onMenuConfigChanged(std::string_view key, std::string_view value) {
+    if (key != "showScreenButton") return false;
+    {
+        std::lock_guard lock(m_configMutex);
+        showScreenButton = value == "true" || value == "1" || value == "on";
+    }
+    // Outside the config lock: rebuilding the keycap calls into the launcher.
+    syncScreenButton();
+    return true;
+}
+
 void AutoBowModule::onEnable() {
     clearRuntimeState();
+    syncScreenButton();
 }
 
 void AutoBowModule::onDisable() {
     clearRuntimeState();
+    syncScreenButton();
 }
 
 void AutoBowModule::clearRuntimeState() {
@@ -576,7 +636,7 @@ void AutoBowModule::onClientUpdate(void* clientInstance) {
 
 void AutoBowModule::loadConfig(const nlohmann::json& j) {
     Module::loadConfig(j);
-    std::lock_guard lock(m_configMutex);
+    std::unique_lock lock(m_configMutex);
 
     if (j.contains("targetMode")) {
         try {
@@ -632,6 +692,12 @@ void AutoBowModule::loadConfig(const nlohmann::json& j) {
     if (j.contains("includeCrossbow")) {
         try { includeCrossbow = j["includeCrossbow"].get<bool>(); } catch (...) {}
     }
+    if (j.contains("showScreenButton")) {
+        try { showScreenButton = j["showScreenButton"].get<bool>(); } catch (...) {}
+    }
+    lock.unlock();
+    // A stored config can hide the keycap, so re-apply it once the fields are in.
+    syncScreenButton();
 }
 
 void AutoBowModule::saveConfig(nlohmann::json& j) {
@@ -650,4 +716,5 @@ void AutoBowModule::saveConfig(nlohmann::json& j) {
     j["requireLineOfSight"] = requireLineOfSight;
     j["ignoreInvisible"] = ignoreInvisible;
     j["includeCrossbow"] = includeCrossbow;
+    j["showScreenButton"] = showScreenButton;
 }

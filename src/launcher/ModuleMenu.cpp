@@ -196,13 +196,15 @@ void registerModulesWithLauncher() {
             entry.displayName = displayName;
 
             if (v.is_boolean()) {
-                std::string kLower = k;
-                std::transform(kLower.begin(), kLower.end(), kLower.begin(), ::tolower);
-                if (kLower.find("button") != std::string::npos) {
-                    entry.type = pl::modmenu::ConfigType::Button;
-                } else {
-                    entry.type = pl::modmenu::ConfigType::Toggle;
-                }
+                // A stored boolean is a setting with two states, so it is
+                // always a Toggle. It used to become a ConfigType::Button
+                // whenever its name contained "button" -- but the launcher
+                // draws that as a push-button that only ever sends "true", so
+                // a setting like "Show Screen Button" could be switched on
+                // from the menu and never back off. The only key that ever
+                // matched was a button-visibility toggle, which is exactly the
+                // case the rule broke.
+                entry.type = pl::modmenu::ConfigType::Toggle;
                 entry.default_value = v.get<bool>() ? "true" : "false";
             } else if (v.is_number_integer()) {
                 entry.type = pl::modmenu::ConfigType::SliderInt;

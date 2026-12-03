@@ -45,6 +45,12 @@ Some modules are not part of `BedrockToolsPlus.levipack` at all: they are built 
 
 A standalone pack carries only the hooks its own module needs, keeps its settings in its own `config.json` (for example `/sdcard/games/ChestStealer/config.json`), and shows up as its own entry in the launcher's mod list — it does not add anything to the BedrockToolsPlus menu.
 
+### On-screen buttons
+
+**Auto Armor**, **Chest Stealer** and **Auto Bow** each draw a floating keycap, the way Better F3 does, because none of them has an overlay of its own: without a button the only way to switch one off mid-game is to leave the world and open the mod menu. Tapping it toggles the module; the keycap is grey while the module is off and green while it is on, so the state can be read at a glance. Each one carries its own glyph (a chestplate, a chest, a bow) so three installed packs are told apart, and each can be moved in the HUD Editor or hidden with its **Show Screen Button** setting (on by default).
+
+The keycap always shows the module's real state, including a toggle made from the mod menu or a keybind. It has to work that way round: the launcher owns the on/off state of a `Toggle`-behaviour button and offers no way to push a state into it, and it also fires a "switched off" event whenever such a button's overlay is merely hidden — which would turn the module off behind the player's back. These buttons are therefore plain `Click` buttons whose artwork the module re-registers whenever its state changes.
+
 ## Hitbox
 
 **Hitbox** draws the collision boxes of nearby entities and players, plus optional eye and look lines, as a world-space overlay.
@@ -172,6 +178,7 @@ Shipped as its own `ChestStealer.levipack` (entry `libChestStealer.so`); it is n
 - A session otherwise starts when **you** use a storage block — chest, trapped chest, copper chest, ender chest, barrel, shulker box, hopper, dispenser or dropper — and the container screen that follows belongs to that block. Your own inventory, a crafting table, an anvil or a villager trade screen is never touched, and entity containers (chest boats, minecart chests) are left alone because they never go through a block interaction.
 - **Blocks**, **Armor**, **Tools & Weapons** and **Other** are independent toggles (all on by default), so any combination can be taken. **Delay** (1–1000 ms, 50 ms by default — one game tick) paces the moves; raise it on servers that rate-limit inventory transactions.
 - **Best Armor Only** (on by default) takes only the strongest piece of each armor slot: material first (leather … netherite, with an addon's own set ranking above the vanilla ones), then total durability, then the durability left. What a container showed and what it already handed over is remembered per container (its position and dimension), so reopening the same chest does not work its way down the leftovers — only a genuinely stronger find is taken. **Armor Upgrade Only** (off by default) additionally leaves behind anything that is not better than what you are already wearing. The worn set is read through the equipment component the Armor HUD already uses, so the comparison works on every build; when the armor container cannot be read at all, the rule leaves armor alone instead of treating "no answer" as "wearing nothing" and taking everything.
+- A floating keycap toggles the module from the HUD, so it can be switched off before opening a chest you do not want emptied; see [On-screen buttons](#on-screen-buttons).
 - **Auto Close** (on by default) closes the container once no item of the enabled categories is left. It asks the game's own container manager to close the screen first; that path is offset-derived, so on a build it was not read from the Back key takes over. The key goes to `MainActivity.nativeKeyHandler()` — the game's own key entry point, the one `Activity.dispatchKeyEvent()` itself calls — which is a native method and therefore usable from the game update thread, where a finished session asks to close. On Android's UI thread the full `dispatchKeyEvent()` path is preferred so the launcher's own override still sees the event. Nothing in either route reads an offset or calls a vtable slot.
 
 ### Game builds
@@ -228,6 +235,7 @@ The module's logic (categories, armor comparison and memory, bounded scanning, r
 Shipped as its own `AutoArmor.levipack` (entry `libAutoArmor.so`). It equips the best helmet, chestplate, leggings and boots it can find in your hotbar and inventory, and — when you ask it to — clears away the pieces that lost the comparison.
 
 - Equipping works both from the open inventory screen, through the game's own swap, and from the closed-screen hotbar path. Elytra, carved pumpkins and anything carrying Curse of Binding are left alone, and a piece below **Min Durability** is not worn.
+- A floating keycap toggles the module from the HUD; see [On-screen buttons](#on-screen-buttons).
 - **Clean Up Armor** (off by default) is the chest-raid companion: with a storage screen open, every armor piece that is clearly beaten by what you already wear is put **back into that open container**, so a chest run ends with the best set worn and no leftovers filling your inventory. The piece an upgrade just took off goes the same way.
 
 ### What Clean Up Armor will and will not give away
@@ -247,7 +255,7 @@ The rule is deliberately narrow — it hands items away, so every doubt resolves
 
 One piece moves per tick, weakest first, and a piece the equip path is about to wear is skipped. Each disposal is remembered for the session, so an item returned to a chest is not picked straight back up by Chest Stealer — the two modules share one ledger (`include/bedrocktools/sdk/ArmorLedger.hpp`) instead of chasing each other in a loop.
 
-The decision rules, the selection order and the ledger are covered on the host by `tests/autoarmor_test.cpp` and `tests/armorledger_test.cpp`.
+The decision rules, the selection order and the ledger are covered on the host by `tests/autoarmor_test.cpp` and `tests/armorledger_test.cpp`. The shared on-screen keycap is covered by `tests/overlaytoggle_test.cpp`.
 
 ## System Requirements
 

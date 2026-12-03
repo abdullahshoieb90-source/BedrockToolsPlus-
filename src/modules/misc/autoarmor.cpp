@@ -1,6 +1,7 @@
 #include "autoarmor.hpp"
 
 #include "core/memory/Hooks.hpp"
+#include "overlay_toggle_button.hpp"
 #include <bedrocktools/events/EventBus.hpp>
 #include <bedrocktools/events/LocalPlayerTickEvent.hpp>
 #include <bedrocktools/events/ScreenStateEvent.hpp>
@@ -772,6 +773,9 @@ AutoArmorModule::AutoArmorModule()
 }
 
 AutoArmorModule::~AutoArmorModule() {
+    // Drop the on-screen keycap before the instance goes away: the launcher
+    // holds a copy of the click callback until the button is unregistered.
+    pl::modmenu::unregisterButton("autoarmor_toggle");
     if (g_autoArmorMod == this) g_autoArmorMod = nullptr;
 }
 
@@ -847,14 +851,59 @@ void AutoArmorModule::resetRuntimeState() {
     s_state.rejectedManager = nullptr;
 }
 
+namespace {
+
+// Built once: the launcher caches a rasterized icon per definition, so handing
+// it byte-identical SVGs keeps a re-register free.
+const std::string& armorKeycap(bool active) {
+    static const std::string idle = overlaytoggle::keycapIcon(overlaytoggle::armorGlyph, false);
+    static const std::string on = overlaytoggle::keycapIcon(overlaytoggle::armorGlyph, true);
+    return active ? on : idle;
+}
+
+} // namespace
+
+void AutoArmorModule::syncScreenButton() {
+    // The keycap shows `enabled`, the state that actually decides whether
+    // armor is being equipped -- not masterEnabled. The two only differ while
+    // a keybind has the module suspended, and in that case "off" is the truth.
+    const bool wanted = showScreenButton;
+    const int state = wanted ? (enabled ? 1 : 0) : -1;
+    if (m_buttonAppliedState.exchange(state, std::memory_order_relaxed) == state) return;
+
+    const auto plan = overlaytoggle::planButton(wanted, enabled,
+                                                armorKeycap(false), armorKeycap(true),
+                                                0.90f, 0.95f);
+    const bool registered = overlaytoggle::applyButton(
+        "autoarmor_toggle", moduleId, "Auto Armor", "Armor", plan, [] {
+            if (!g_autoArmorMod) return;
+            g_autoArmorMod->setMasterEnabled(!g_autoArmorMod->masterEnabled);
+            // setMasterEnabled only runs onEnable/onDisable when the effective
+            // state actually moved; sync unconditionally so the keycap is
+            // right even when a keybind is holding the module down.
+            g_autoArmorMod->syncScreenButton();
+        });
+    m_buttonRegistered.store(registered, std::memory_order_relaxed);
+}
+
+bool AutoArmorModule::screenButtonRegistered() const noexcept {
+    return m_buttonRegistered.load(std::memory_order_relaxed);
+}
+
+void AutoArmorModule::onMenuRegistered() {
+    syncScreenButton();
+}
+
 void AutoArmorModule::onEnable() {
     ensureSignaturesResolved();
     installNativeHooks();
     resetRuntimeState();
+    syncScreenButton();
 }
 
 void AutoArmorModule::onDisable() {
     resetRuntimeState();
+    syncScreenButton();
 }
 
 aa::Config AutoArmorModule::snapshotConfig() const {
@@ -1507,6 +1556,7 @@ void AutoArmorModule::onContainerTick(void* screenController) {
 bool AutoArmorModule::onMenuConfigChanged(std::string_view key, std::string_view value) {
     bool handled = false;
     bool clearBackoffs = false;
+    bool buttonChanged = false;
     {
         std::lock_guard lock(m_configMutex);
         if (key == "mode") {
@@ -1567,6 +1617,10 @@ bool AutoArmorModule::onMenuConfigChanged(std::string_view key, std::string_view
             keepEnchantedArmor = parseBoolString(value);
             handled = true;
             clearBackoffs = true;
+        } else if (key == "showScreenButton") {
+            showScreenButton = parseBoolString(value);
+            handled = true;
+            buttonChanged = true;
         }
     }
     if (clearBackoffs) {
@@ -1574,6 +1628,8 @@ bool AutoArmorModule::onMenuConfigChanged(std::string_view key, std::string_view
         s_state.cooldown.clearSlotBackoffs();
         s_state.rejectedManager = nullptr;
     }
+    // Outside the config lock: rebuilding the keycap calls into the launcher.
+    if (buttonChanged) syncScreenButton();
     return handled;
 }
 
@@ -1595,11 +1651,12 @@ void AutoArmorModule::saveConfig(nlohmann::json& j) {
     j["disposalScope"] = aa::disposalScopeRadioValue(
         static_cast<aa::DisposalScope>(std::clamp(disposalScope, 0, 1)));
     j["keepEnchantedArmor"] = keepEnchantedArmor;
+    j["showScreenButton"] = showScreenButton;
 }
 
 void AutoArmorModule::loadConfig(const nlohmann::json& j) {
     Module::loadConfig(j);
-    std::lock_guard lock(m_configMutex);
+    std::unique_lock lock(m_configMutex);
 
     auto loadBool = [&](const char* k, bool& dst) {
         if (j.contains(k) && j[k].is_boolean()) dst = j[k].get<bool>();
@@ -1637,6 +1694,7 @@ void AutoArmorModule::loadConfig(const nlohmann::json& j) {
     loadBool("preferThorns", preferThorns);
     loadBool("cleanUpArmor", cleanUpArmor);
     loadBool("keepEnchantedArmor", keepEnchantedArmor);
+    loadBool("showScreenButton", showScreenButton);
     if (j.contains("disposalScope")) {
         if (j["disposalScope"].is_string()) {
             disposalScope = static_cast<int>(aa::parseDisposalScopeRadio(
@@ -1646,6 +1704,9 @@ void AutoArmorModule::loadConfig(const nlohmann::json& j) {
             disposalScope = std::clamp(j["disposalScope"].get<int>(), 0, 1);
         }
     }
+    lock.unlock();
+    // A stored config can hide the keycap, so re-apply it once the fields are in.
+    syncScreenButton();
 }
 
 void AutoArmorModule::setClockOverrideForTest(ClockFn fn) noexcept {
