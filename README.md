@@ -36,6 +36,7 @@ Some modules are not part of `BedrockToolsPlus.levipack` at all: they are built 
 | Pack | Module |
 |---|---|
 | `ChestStealer.levipack` | Chest Stealer |
+| `AutoBow.levipack` | Auto Bow |
 | `AutoArmor.levipack` | Auto Armor |
 | `BetterF3.levipack` | Better F3 |
 | `TrajectoryPreview.levipack` | Trajectory Preview |
@@ -223,7 +224,7 @@ xmake f -y -p android -a arm64-v8a -m release --ndk=/path/to/android-ndk-r28c
 xmake -y
 ```
 
-The release build produces `libBedrockToolsPlus.so` and `BedrockToolsPlus.levipack` in the xmake target directory, plus one `.so` and one `.levipack` per standalone target (`ChestStealer`, `AutoArmor`, `BetterF3`, `TrajectoryPreview`, `ItemHighlighter`, `ImmersivePortals`). Build a single one with `xmake -y ChestStealer`.
+The release build produces `libBedrockToolsPlus.so` and `BedrockToolsPlus.levipack` in the xmake target directory, plus one `.so` and one `.levipack` per standalone target (`ChestStealer`, `AutoBow`, `AutoArmor`, `BetterF3`, `TrajectoryPreview`, `ItemHighlighter`, `ImmersivePortals`). Build a single one with `xmake -y ChestStealer`.
 
 Public SDK headers are under `include/bedrocktools`. Shared runtime code lives under `src/core`, while features are kept under `src/modules` by category. Minecraft signatures and offsets are version-specific, so those are the main pieces that normally need updating for a new game build.
 

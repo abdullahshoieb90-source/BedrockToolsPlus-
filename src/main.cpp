@@ -91,6 +91,21 @@ public:
 };
 
 PL_REGISTER_MOD(ChestStealerMod, ChestStealerMod::instance())
+#elif defined(BEDROCKTOOLS_AUTOBOW_ONLY)
+class AutoBowMod {
+public:
+    static AutoBowMod& instance() {
+        static AutoBowMod mod;
+        return mod;
+    }
+
+    bool load(pl::mod::ModContext& context) { return bedrocktools::core::Runtime::get().load(context); }
+    bool enable(pl::mod::ModContext& context) { return bedrocktools::core::Runtime::get().enable(context); }
+    bool disable(pl::mod::ModContext& context) { return bedrocktools::core::Runtime::get().disable(context); }
+    bool unload(pl::mod::ModContext& context) { return bedrocktools::core::Runtime::get().unload(context); }
+};
+
+PL_REGISTER_MOD(AutoBowMod, AutoBowMod::instance())
 #else
 class BedrockToolsPlusMod {
 public:

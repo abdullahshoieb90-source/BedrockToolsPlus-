@@ -1,6 +1,6 @@
 #include "ConfigManager.hpp"
 #include "modules/ModuleRegistry.hpp"
-#if !defined(BEDROCKTOOLS_TRAJECTORY_ONLY) && !defined(BEDROCKTOOLS_ITEMHIGHLIGHTER_ONLY) && !defined(BEDROCKTOOLS_BETTERF3_ONLY) && !defined(BEDROCKTOOLS_IMMERSIVEPORTALS_ONLY) && !defined(BEDROCKTOOLS_AUTOARMOR_ONLY) && !defined(BEDROCKTOOLS_CHESTSTEALER_ONLY)
+#if !defined(BEDROCKTOOLS_TRAJECTORY_ONLY) && !defined(BEDROCKTOOLS_ITEMHIGHLIGHTER_ONLY) && !defined(BEDROCKTOOLS_AUTOBOW_ONLY) && !defined(BEDROCKTOOLS_BETTERF3_ONLY) && !defined(BEDROCKTOOLS_IMMERSIVEPORTALS_ONLY) && !defined(BEDROCKTOOLS_AUTOARMOR_ONLY) && !defined(BEDROCKTOOLS_CHESTSTEALER_ONLY)
 #include "modules/hud/armorhud.hpp"
 #endif
 #include <filesystem>
@@ -35,6 +35,8 @@ std::string ConfigManager::getConfigPath() const {
     return "/sdcard/games/AutoArmor/config.json";
 #elif defined(BEDROCKTOOLS_CHESTSTEALER_ONLY)
     return "/sdcard/games/ChestStealer/config.json";
+#elif defined(BEDROCKTOOLS_AUTOBOW_ONLY)
+    return "/sdcard/games/AutoBow/config.json";
 #else
     return "/sdcard/games/BedrockToolsPlus/config.json";
 #endif
@@ -60,7 +62,7 @@ void ConfigManager::load() {
 
         if (j.contains("Modules")) {
             auto& modulesObj = j["Modules"];
-#if !defined(BEDROCKTOOLS_TRAJECTORY_ONLY) && !defined(BEDROCKTOOLS_ITEMHIGHLIGHTER_ONLY) && !defined(BEDROCKTOOLS_BETTERF3_ONLY) && !defined(BEDROCKTOOLS_IMMERSIVEPORTALS_ONLY) && !defined(BEDROCKTOOLS_AUTOARMOR_ONLY) && !defined(BEDROCKTOOLS_CHESTSTEALER_ONLY)
+#if !defined(BEDROCKTOOLS_TRAJECTORY_ONLY) && !defined(BEDROCKTOOLS_ITEMHIGHLIGHTER_ONLY) && !defined(BEDROCKTOOLS_AUTOBOW_ONLY) && !defined(BEDROCKTOOLS_BETTERF3_ONLY) && !defined(BEDROCKTOOLS_IMMERSIVEPORTALS_ONLY) && !defined(BEDROCKTOOLS_AUTOARMOR_ONLY) && !defined(BEDROCKTOOLS_CHESTSTEALER_ONLY)
             // Armor & offhand used to be an option of Inventory HUD. A config
             // written before the split has no "Armor" section yet, so it is
             // derived from the old one and the setup survives the upgrade.

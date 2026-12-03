@@ -31,7 +31,7 @@ class ModuleScopeTest(unittest.TestCase):
             "BlockOutlineModule", "CommentKey", "CommandHotkeyModule",
             "CrosshairModule", "WingsModule", "InventoryHudModule",
             "ArmorModule", "PaperDollModule", "JumpCircleModule",
-            "DamageCircleModule", "HitRangeModule", "AutoBowModule",
+            "DamageCircleModule", "HitRangeModule",
         ]
         self.assertEqual(registered(), plus)
         diagnostics = registered("BEDROCKTOOLS_CHEST_DIAGNOSTICS")
@@ -44,6 +44,7 @@ class ModuleScopeTest(unittest.TestCase):
             "BEDROCKTOOLS_IMMERSIVEPORTALS_ONLY": "ImmersivePortalsModule",
             "BEDROCKTOOLS_AUTOARMOR_ONLY": "AutoArmorModule",
             "BEDROCKTOOLS_CHESTSTEALER_ONLY": "ChestStealerModule",
+            "BEDROCKTOOLS_AUTOBOW_ONLY": "AutoBowModule",
         }.items():
             with self.subTest(target=macro):
                 self.assertEqual(registered(macro), [module])
@@ -60,6 +61,7 @@ class ModuleScopeTest(unittest.TestCase):
             "ImmersivePortals": "src/modules/visual/immersiveportals.cpp",
             "AutoArmor": "src/modules/misc/autoarmor.cpp",
             "ChestStealer": "src/modules/player/cheststealer.cpp",
+            "AutoBow": "src/modules/misc/autobow.cpp",
         }
         self.assertEqual(set(re.findall(r'"(src/modules/[^"]+\.cpp)"', removed.group(1))), set(standalone.values()))
         workflow = (ROOT / ".github/workflows/build.yml").read_text()
@@ -261,6 +263,67 @@ class ModuleScopeTest(unittest.TestCase):
         self.assertIn("SignatureId::VersionString", arm)
         version_accessor = hooks.split("std::string gameVersion() {", 1)[1].split("#else", 1)[0]
         self.assertNotIn("BEDROCKTOOLS_CHESTSTEALER_ONLY", version_accessor)
+
+    def test_autobow_standalone_package_version(self):
+        import subprocess
+        import tempfile
+        import zipfile
+
+        xmake = (ROOT / "xmake.lua").read_text()
+        match = re.search(r'target\("AutoBow"\).*?os\.vrunv\(python\.program, args\)', xmake, re.S)
+        self.assertIsNotNone(match)
+        block = match.group(0)
+        self.assertIn('add_defines("BEDROCKTOOLS_AUTOBOW_ONLY=1")', block)
+        self.assertIn('table.insert(args, "libAutoBow.so")', block)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            fake_lib = tmp_path / "libAutoBow.so"
+            fake_lib.write_bytes(b"ELF")
+            out_pack = tmp_path / "AutoBow.levipack"
+            subprocess.run(
+                [
+                    "python3",
+                    str(ROOT / "scripts/package_levipack.py"),
+                    "--library", str(fake_lib),
+                    "--icon", str(ROOT / "assets/bedrocktoolsplus.png"),
+                    "--version-header", str(ROOT / "include/bedrocktools/Version.hpp"),
+                    "--name", "Auto Bow",
+                    "--version", "1.0.0",
+                    "--description", "Automatically aims the crosshair at a nearby player or mob while drawing a bow or crossbow.",
+                    "--entry", "libAutoBow.so",
+                    "--output", str(out_pack),
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            with zipfile.ZipFile(out_pack, "r") as zf:
+                pkg_manifest = json.loads(zf.read("manifest.json"))
+            self.assertEqual(pkg_manifest["name"], "Auto Bow")
+            self.assertEqual(pkg_manifest["version"], "1.0.0")
+            self.assertEqual(pkg_manifest["entry"], "libAutoBow.so")
+
+    def test_autobow_target_signature_scope(self):
+        """The standalone pack must resolve every signature its own code calls."""
+        signatures = (ROOT / "src/core/memory/Signatures.cpp").read_text()
+        arm = signatures.split('#elif defined(BEDROCKTOOLS_AUTOBOW_ONLY)', 1)[1]
+        arm = arm.split('#elif defined(', 1)[0]
+        resolved = set(re.findall(r"case SignatureId::(\w+):", arm))
+        required = {
+            # hooked in core/GameHooks.cpp for this target
+            "NormalTick", "ClientInstanceUpdate",
+            "ContainerScreenControllerOpen", "ContainerScreenControllerDtor",
+            "ChatScreenOpen", "ChatScreenDtor",
+            # resolved by resolveNativeFunctions() in the module itself
+            "LocalPlayerApplyTurnDelta", "ActorFetchNearbyActorsSorted",
+            "ActorIsPlayer", "ActorIsInvisible",
+            "BlockSourceIsSolidBlockingBlock", "ItemStackBaseGetRawNameId",
+        }
+        self.assertEqual(resolved, required)
+        module = (ROOT / "src/modules/misc/autobow.cpp").read_text()
+        called = set(re.findall(r"SignatureId::(\w+)\)", module))
+        self.assertTrue(called <= resolved, called - resolved)
 
 
 if __name__ == "__main__":

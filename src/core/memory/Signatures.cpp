@@ -281,6 +281,28 @@ bool shouldResolveSignature(SignatureId id) noexcept {
             return false;
     }
 }
+#elif defined(BEDROCKTOOLS_AUTOBOW_ONLY)
+bool shouldResolveSignature(SignatureId id) noexcept {
+    switch (id) {
+        // Hooked by core/GameHooks.cpp for this target.
+        case SignatureId::NormalTick:
+        case SignatureId::ClientInstanceUpdate:
+        case SignatureId::ContainerScreenControllerOpen:
+        case SignatureId::ContainerScreenControllerDtor:
+        case SignatureId::ChatScreenOpen:
+        case SignatureId::ChatScreenDtor:
+        // Target selection, line of sight and the turn itself.
+        case SignatureId::LocalPlayerApplyTurnDelta:
+        case SignatureId::ActorFetchNearbyActorsSorted:
+        case SignatureId::ActorIsPlayer:
+        case SignatureId::ActorIsInvisible:
+        case SignatureId::BlockSourceIsSolidBlockingBlock:
+        case SignatureId::ItemStackBaseGetRawNameId:
+            return true;
+        default:
+            return false;
+    }
+}
 #elif defined(BEDROCKTOOLS_CHESTSTEALER_ONLY)
 bool shouldResolveSignature(SignatureId id) noexcept {
     switch (id) {
@@ -330,7 +352,7 @@ bool resolveAll(std::string_view libraryName) {
     std::vector<std::string> patterns;
     patterns.reserve(definitions.size());
     for (const auto& definition : definitions) {
-#if defined(BEDROCKTOOLS_TRAJECTORY_ONLY) || defined(BEDROCKTOOLS_ITEMHIGHLIGHTER_ONLY) || defined(BEDROCKTOOLS_BETTERF3_ONLY) || defined(BEDROCKTOOLS_IMMERSIVEPORTALS_ONLY) || defined(BEDROCKTOOLS_AUTOARMOR_ONLY) || defined(BEDROCKTOOLS_CHESTSTEALER_ONLY)
+#if defined(BEDROCKTOOLS_TRAJECTORY_ONLY) || defined(BEDROCKTOOLS_ITEMHIGHLIGHTER_ONLY) || defined(BEDROCKTOOLS_AUTOBOW_ONLY) || defined(BEDROCKTOOLS_BETTERF3_ONLY) || defined(BEDROCKTOOLS_IMMERSIVEPORTALS_ONLY) || defined(BEDROCKTOOLS_AUTOARMOR_ONLY) || defined(BEDROCKTOOLS_CHESTSTEALER_ONLY)
         if (!shouldResolveSignature(definition.id)) continue;
 #endif
         if (!definition.pattern.empty()) patterns.emplace_back(definition.pattern);
@@ -339,7 +361,7 @@ bool resolveAll(std::string_view libraryName) {
     addresses.fill(0);
     bool any = false;
     for (const auto& definition : definitions) {
-#if defined(BEDROCKTOOLS_TRAJECTORY_ONLY) || defined(BEDROCKTOOLS_ITEMHIGHLIGHTER_ONLY) || defined(BEDROCKTOOLS_BETTERF3_ONLY) || defined(BEDROCKTOOLS_IMMERSIVEPORTALS_ONLY) || defined(BEDROCKTOOLS_AUTOARMOR_ONLY) || defined(BEDROCKTOOLS_CHESTSTEALER_ONLY)
+#if defined(BEDROCKTOOLS_TRAJECTORY_ONLY) || defined(BEDROCKTOOLS_ITEMHIGHLIGHTER_ONLY) || defined(BEDROCKTOOLS_AUTOBOW_ONLY) || defined(BEDROCKTOOLS_BETTERF3_ONLY) || defined(BEDROCKTOOLS_IMMERSIVEPORTALS_ONLY) || defined(BEDROCKTOOLS_AUTOARMOR_ONLY) || defined(BEDROCKTOOLS_CHESTSTEALER_ONLY)
         if (!shouldResolveSignature(definition.id)) continue;
 #endif
         std::uintptr_t address = 0;
