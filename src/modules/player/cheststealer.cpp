@@ -121,6 +121,8 @@ using cheststealer::ArmorScore;
 using cheststealer::ArmorSet;
 using cheststealer::ArmorSlot;
 using cheststealer::ArmorTargets;
+using cheststealer::SessionRefusal;
+using cheststealer::describeRefusal;
 using cheststealer::armorIndex;
 using cheststealer::armorScoreOf;
 using cheststealer::armorSlotOf;
@@ -678,6 +680,14 @@ void ChestStealerModule::onGameModeAction(const bedrocktools::events::GameModeAc
     // The container, not the block that was clicked: both halves of a double
     // chest open the same inventory and are remembered as one container.
     m_armedPosition = containerIdentity(player, position);
+
+    // Bounded to actual storage-block uses, so this says whether the local
+    // interaction path fired at all. On a dedicated server a chest often opens
+    // from the server's own screen packet with no local UseItemOn, and then
+    // this line is simply absent before the screen opens.
+    CHESTSTEALER_LOG("armed: used storage block %d %d %d (container %d %d %d)", position.x,
+                     position.y, position.z, m_armedPosition.x, m_armedPosition.y,
+                     m_armedPosition.z);
 }
 
 void ChestStealerModule::onScreenState(const bedrocktools::events::ScreenStateEvent& event) {
@@ -691,10 +701,15 @@ void ChestStealerModule::onScreenState(const bedrocktools::events::ScreenStateEv
     }
 
     if (m_active || !enabled) {
+        noteRefusedScreen(m_active ? SessionRefusal::SessionActive : SessionRefusal::ModuleDisabled,
+                          m_armed, 0, {});
         m_armed = false;
         return;
     }
-    if (!event.controller) return;
+    if (!event.controller) {
+        noteRefusedScreen(SessionRefusal::NoController, m_armed, 0, {});
+        return;
+    }
 
     // Determine the slot bound:
     // 1. If armed by a local UseItemOn on a storage block within the arm window,
@@ -731,6 +746,8 @@ void ChestStealerModule::onScreenState(const bedrocktools::events::ScreenStateEv
         if (nativeBounds.exact && nativeBounds.slots == 0) {
             // The manager map was understood and has no bound collection. Do
             // not call into it; the screen is not the storage block we armed.
+            noteRefusedScreen(SessionRefusal::ScreenIsNotTheArmedBlock, armedValid, blockSlots,
+                              nativeBounds);
             return;
         }
         if (nativeBounds.accessible()) {
@@ -746,16 +763,27 @@ void ChestStealerModule::onScreenState(const bedrocktools::events::ScreenStateEv
         // offsets were derived from, so the native manager cannot supply a
         // bound either. There is nothing left that says how many slots this
         // screen has - do not probe it.
+        //
+        // This is the gate a server-opened chest hits on an unverified build:
+        // the server sends the screen without the client running its own
+        // UseItemOn, so nothing armed the session and nothing bounds it.
+        noteRefusedScreen(SessionRefusal::UnverifiedBuildWithoutLocalBlock, armedValid, blockSlots,
+                          nativeBounds);
         return;
     } else if (nativeBounds.accessible()) {
         slots = nativeBounds.slots;
         exactBounds = nativeBounds.exact;
     } else if (nativeBounds.exact) {
+        noteRefusedScreen(SessionRefusal::ManagerHasNoContainer, armedValid, blockSlots,
+                          nativeBounds);
         return;
     }
 
     slots = std::clamp(slots, 0, ContainerScreenController::MaxContainerSlots);
-    if (slots <= 0) return;
+    if (slots <= 0) {
+        noteRefusedScreen(SessionRefusal::EmptyBound, armedValid, blockSlots, nativeBounds);
+        return;
+    }
 
     m_controller = event.controller;
     m_active = true;
@@ -799,6 +827,9 @@ void ChestStealerModule::onScreenState(const bedrocktools::events::ScreenStateEv
     }
 
     m_nextStepAt = Clock::now();
+    m_lastRefusal = SessionRefusal::None;
+    m_movesRequested = 0;
+    m_movesApplied = 0;
 
     // One line per session, so a crash report or a "it does nothing" report
     // says which build was detected and which bound the session is running
@@ -810,6 +841,32 @@ void ChestStealerModule::onScreenState(const bedrocktools::events::ScreenStateEv
         build.major, build.minor, build.patch, build.revision, build.known ? 1 : 0,
         bedrocktools::sdk::containerAbiTrusted() ? 1 : 0, m_slots, m_boundsExact ? 1 : 0,
         blockSlots, m_sessionIdentified ? 1 : 0);
+}
+
+// The counterpart of that line for every screen the module turns away. Without
+// it a refusal left no trace at all, so a report of "nothing happens on
+// servers" could not be told apart from a module that never received the
+// screen event in the first place.
+void ChestStealerModule::noteRefusedScreen(SessionRefusal reason,
+                                           bool armedValid,
+                                           int blockSlots,
+                                           bedrocktools::sdk::ContainerBounds nativeBounds) {
+    m_lastRefusal = reason;
+
+    // The log macro compiles away off Android, where these are then unused.
+    (void)armedValid;
+    (void)blockSlots;
+    (void)nativeBounds;
+
+    const bedrocktools::sdk::GameBuild build = bedrocktools::sdk::currentGameBuild();
+    (void)build;
+    CHESTSTEALER_LOG(
+        "no session: %s | build %d.%d.%d.%d (known=%d, container ABI verified=%d), enabled=%d, "
+        "armed=%d, local block slots=%d, manager bound=%d exact=%d, native entry points=%d",
+        describeRefusal(reason), build.major, build.minor, build.patch, build.revision,
+        build.known ? 1 : 0, bedrocktools::sdk::containerAbiTrusted() ? 1 : 0, enabled ? 1 : 0,
+        armedValid ? 1 : 0, blockSlots, nativeBounds.slots, nativeBounds.exact ? 1 : 0,
+        ContainerScreenController::available() ? 1 : 0);
 }
 
 void ChestStealerModule::onUpdate() {
@@ -886,6 +943,7 @@ void ChestStealerModule::step() {
         m_pending = false;
         const bool progressed = before.items < m_pendingItems || before.stacks < m_pendingStacks;
         if (progressed) {
+            ++m_movesApplied;
             m_refusedSlots = 0;
             m_preferredSlot = m_pendingSlot;
             if (m_pendingArmorSlot != ArmorSlot::None) {
@@ -952,6 +1010,7 @@ void ChestStealerModule::step() {
     }
 
     const ArmorPiece piece = before.armorAt(slot);
+    ++m_movesRequested;
     m_pending = true;
     m_pendingSlot = slot;
     m_pendingStacks = before.stacks;
@@ -985,6 +1044,17 @@ void ChestStealerModule::requestClose() {
 }
 
 void ChestStealerModule::endSession() {
+    // Closes the pair with the session line: a session that asked for moves but
+    // got none applied is a server refusing the transfers, which is a different
+    // problem from a session that never started.
+    if (m_active) {
+        CHESTSTEALER_LOG(
+            "session end: slots=%d exact=%d identified=%d, moves requested=%d applied=%d, "
+            "slots refused in a row=%d, saw matching items=%d",
+            m_slots, m_boundsExact ? 1 : 0, m_sessionIdentified ? 1 : 0, m_movesRequested,
+            m_movesApplied, m_refusedSlots, m_sawItems ? 1 : 0);
+    }
+
     m_active = false;
     m_controller = nullptr;
     m_slots = 0;
@@ -1000,6 +1070,8 @@ void ChestStealerModule::endSession() {
     m_pendingArmorSlot = ArmorSlot::None;
     m_preferredSlot = 0;
     m_refusedSlots = 0;
+    m_movesRequested = 0;
+    m_movesApplied = 0;
 
     // What this visit learned about the container it worked on is kept for the
     // next visit to that same container.

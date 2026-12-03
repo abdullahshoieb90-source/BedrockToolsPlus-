@@ -1065,6 +1065,145 @@ void testWornArmorIsOnlyReadOnAVerifiedBuild() {
     std::cout << "[PASS] worn armor is only read on a verified build\n";
 }
 
+// A refused container screen used to leave no trace at all, so "ChestStealer
+// does nothing on servers" could not be told apart from a module that never
+// received the screen event. Every gate now names itself; the log macro
+// compiles away off Android, so the recorded reason is what is asserted here.
+void testRefusedScreensNameTheGateThatFired() {
+    resetGame();
+    clearWorld();
+
+    FakeItem dirt = makeItem();
+    FakeScreen screen;
+    FakeScreen::current = &screen;
+    // Deep enough that the container never empties while the counters below
+    // are read, so no auto-close path resets them mid-assertion.
+    screen.slots[0].set(dirt, "minecraft:dirt", 5);
+
+    FakeManager manager;
+    FakeContainerModel model(27);
+    FakeContainerController containerController(&model);
+    manager.setCollections({{"container_items", &containerController}});
+    FakeScreenController controller(&manager);
+
+    FakeDimension dimension(reinterpret_cast<void*>(0x1));
+    FakePlayer player(&dimension);
+    FakeClient client(&player);
+    g_client = &client;
+
+    bedrocktools::events::ScreenStateEvent opened{
+        bedrocktools::events::ScreenKind::Container,
+        bedrocktools::events::ScreenPhase::Opened,
+        controller.ptr()};
+
+    // 1. The module is off: the screen is turned away and says so.
+    {
+        g_gameVersion = "1.26.60.4";
+        ChestStealerModule module;
+        module.onInit();
+        module.setMasterEnabled(false);
+        bedrocktools::events::bus().publish(opened);
+        assert(!module.m_active);
+        assert(module.m_lastRefusal == cheststealer::SessionRefusal::ModuleDisabled);
+        bedrocktools::events::bus().clear();
+    }
+
+    // 2. A screen event with no controller.
+    {
+        g_gameVersion = "1.26.60.4";
+        ChestStealerModule module;
+        module.onInit();
+        module.setMasterEnabled(true);
+        bedrocktools::events::ScreenStateEvent headless{
+            bedrocktools::events::ScreenKind::Container,
+            bedrocktools::events::ScreenPhase::Opened,
+            nullptr};
+        bedrocktools::events::bus().publish(headless);
+        assert(!module.m_active);
+        assert(module.m_lastRefusal == cheststealer::SessionRefusal::NoController);
+        bedrocktools::events::bus().clear();
+    }
+
+    // 3. The server/virtual screen on an unverified build - the gate this
+    //    whole diagnostic exists for. No local block armed the session and the
+    //    native manager may not be read on this build, so nothing bounds it.
+    {
+        g_gameVersion = "1.26.66.2";
+        assert(!bedrocktools::sdk::containerAbiTrusted());
+        ChestStealerModule module;
+        module.onInit();
+        module.setMasterEnabled(true);
+        bedrocktools::events::bus().publish(opened);
+        assert(!module.m_active);
+        assert(module.m_lastRefusal ==
+               cheststealer::SessionRefusal::UnverifiedBuildWithoutLocalBlock);
+        bedrocktools::events::bus().clear();
+    }
+
+    // 4. The same screen on the verified build does start a session, and the
+    //    reason is cleared rather than left behind from an earlier refusal.
+    {
+        g_gameVersion = "1.26.60.4";
+        ChestStealerModule module;
+        module.onInit();
+        module.setMasterEnabled(true);
+        module.m_lastRefusal = cheststealer::SessionRefusal::ModuleDisabled;
+        bedrocktools::events::bus().publish(opened);
+        assert(module.m_active);
+        assert(module.m_lastRefusal == cheststealer::SessionRefusal::None);
+
+        // A second screen while that session runs is refused as such.
+        bedrocktools::events::bus().publish(opened);
+        assert(module.m_lastRefusal == cheststealer::SessionRefusal::SessionActive);
+
+        // The move counters separate "the module never ran" from "the container
+        // refused every move". A requested move is only counted as applied
+        // once the next look at the container shows it actually happened.
+        module.m_nextStepAt = {};
+        module.step();
+        assert(module.m_movesRequested == 1);
+        assert(module.m_movesApplied == 0); // still in flight, not yet judged
+
+        module.m_nextStepAt = {};
+        module.step();
+        assert(module.m_movesApplied == 1); // the container applied it
+        assert(module.m_movesRequested == 2);
+
+        // A container that keeps its stack raises the request count and leaves
+        // the applied count where it is - the shape a server refusing the
+        // transfers leaves in the log.
+        screen.autoPlaceSucceeds = false;
+        module.m_nextStepAt = {};
+        module.step();
+        assert(module.m_movesRequested == 3);
+        assert(module.m_movesApplied == 2);
+        module.m_nextStepAt = {};
+        module.step();
+        assert(module.m_movesApplied == 2); // nothing moved this time
+        screen.autoPlaceSucceeds = true;
+        bedrocktools::events::bus().clear();
+    }
+
+    // Every reason has a description, and none of them is the fallback.
+    const cheststealer::SessionRefusal kAllReasons[] = {
+        cheststealer::SessionRefusal::None,
+        cheststealer::SessionRefusal::ModuleDisabled,
+        cheststealer::SessionRefusal::SessionActive,
+        cheststealer::SessionRefusal::NoController,
+        cheststealer::SessionRefusal::ScreenIsNotTheArmedBlock,
+        cheststealer::SessionRefusal::UnverifiedBuildWithoutLocalBlock,
+        cheststealer::SessionRefusal::ManagerHasNoContainer,
+        cheststealer::SessionRefusal::EmptyBound,
+    };
+    for (const cheststealer::SessionRefusal reason : kAllReasons) {
+        const char* text = cheststealer::describeRefusal(reason);
+        assert(text != nullptr && *text != '\0');
+        assert(std::string(text) != "unknown");
+    }
+
+    std::cout << "[PASS] refused screens name the gate that fired\n";
+}
+
 } // namespace
 
 int main() {
@@ -1080,6 +1219,7 @@ int main() {
     testUnverifiedBuildTakesNoOffsetDerivedPath();
     testUnverifiedBuildStillStealsFromAnIdentifiedBlock();
     testWornArmorIsOnlyReadOnAVerifiedBuild();
+    testRefusedScreensNameTheGateThatFired();
     bedrocktools::events::bus().clear();
     std::cout << "All ChestStealer host tests passed\n";
     return 0;

@@ -119,6 +119,59 @@ struct ArmorPolicy {
     bool upgradeOnly = false;
 };
 
+// --- Why a container screen did not start a session -------------------------
+
+// Every gate that can turn a container screen away names itself. A session that
+// starts logs one line already; without this a refusal was silent, which is why
+// "it does nothing on servers" could only be guessed at. The reason is both
+// logged and kept on the module, so a host test can assert which gate fired.
+enum class SessionRefusal {
+    // A session started.
+    None,
+    // The module is switched off.
+    ModuleDisabled,
+    // A session is already running on another screen.
+    SessionActive,
+    // The screen event carried no controller to work on.
+    NoController,
+    // A local storage block was used, but the screen's manager map was
+    // understood and holds no container collection: this screen is not that
+    // block, so it is left alone.
+    ScreenIsNotTheArmedBlock,
+    // No local block interaction identified this screen (the server opened it,
+    // or it is a plugin's virtual container) and this build is not one the
+    // container offsets were read from, so the native manager cannot supply a
+    // bound either. Nothing says how many slots the screen has.
+    UnverifiedBuildWithoutLocalBlock,
+    // The manager map was understood on a verified build and holds no container
+    // collection: a screen that is not a storage container at all.
+    ManagerHasNoContainer,
+    // Every bound that applied worked out to zero slots.
+    EmptyBound,
+};
+
+inline const char* describeRefusal(SessionRefusal reason) {
+    switch (reason) {
+        case SessionRefusal::None:
+            return "session started";
+        case SessionRefusal::ModuleDisabled:
+            return "module is off";
+        case SessionRefusal::SessionActive:
+            return "another session is already running";
+        case SessionRefusal::NoController:
+            return "screen event carried no controller";
+        case SessionRefusal::ScreenIsNotTheArmedBlock:
+            return "manager holds no container collection: not the block that was used";
+        case SessionRefusal::UnverifiedBuildWithoutLocalBlock:
+            return "server/virtual screen on an unverified build: no slot bound exists";
+        case SessionRefusal::ManagerHasNoContainer:
+            return "manager holds no container collection and no block identified the screen";
+        case SessionRefusal::EmptyBound:
+            return "slot bound worked out to zero";
+    }
+    return "unknown";
+}
+
 // --- How one piece is identified and measured -------------------------------
 
 // Lower-cased copy of a string. Identifiers are compared in one casing so a
@@ -274,6 +327,14 @@ private:
     // Reads the armor the player wears, for the upgrade rule.
     void refreshWornArmor();
 
+    // Records and logs why a container screen did not start a session. Called
+    // from every early return of onScreenState so logcat names the gate that
+    // fired instead of staying silent.
+    void noteRefusedScreen(cheststealer::SessionRefusal reason,
+                           bool armedValid,
+                           int blockSlots,
+                           bedrocktools::sdk::ContainerBounds nativeBounds);
+
     // Asks the game to leave the container screen through the manager's
     // closeContainers() virtual, with a gated launcher-key fallback. The close
     // event the game sends ends the session.
@@ -349,6 +410,18 @@ private:
     // Where the next attempt starts, and how many slots refused in a row.
     int m_preferredSlot = 0;
     int m_refusedSlots = 0;
+
+    // --- Diagnostics --------------------------------------------------------
+
+    // Why the last container screen did not start a session, so a host test can
+    // assert the gate and logcat can name it. SessionRefusal::None once a
+    // session has started.
+    cheststealer::SessionRefusal m_lastRefusal = cheststealer::SessionRefusal::None;
+    // How many quick-moves this session asked for, and how many of them the
+    // container actually applied. A session that requests moves but applies
+    // none is a server refusing them, not a module that never ran.
+    int m_movesRequested = 0;
+    int m_movesApplied = 0;
 
     // The strongest piece each armor slot has shown in this session, and the
     // slots whose strongest piece is already in the inventory.

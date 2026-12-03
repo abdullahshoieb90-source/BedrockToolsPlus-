@@ -189,7 +189,34 @@ On any other build — including **1.26.66** — the module runs in a reduced mo
 | Worn armor for **Armor Upgrade Only** | read from the equipment component | not read — the rule takes the best piece instead |
 | Auto Close | game's own container manager | launcher Back key only |
 
-Each session logs one line under the `ChestStealer` tag with the detected build, the slot bound and where it came from, so a report of "it crashed" or "it does nothing" can be read instead of guessed. Supporting a new build properly means re-deriving the offsets for it and adding it to `kContainerAbiVerifiedBuilds` — listing a version in `levimod.json` does not make its layout verified.
+### Reading the log when nothing happens
+
+Everything the module decides is logged under the `ChestStealer` tag, so "it does nothing on servers" can be read instead of guessed:
+
+```
+adb logcat -s ChestStealer
+```
+
+| Line | When it appears | What it tells you |
+|---|---|---|
+| `armed: used storage block X Y Z …` | you right-clicked a storage block and the client ran its own interaction | the local path works. **No such line before a chest opens on a server means the server sent the screen itself** — there was no local interaction to arm the session |
+| `session: build … slots=N exact=… local block=… identified=…` | a session started | which build was detected, how many slots it may touch and whether that bound is proven |
+| `no session: <reason> \| build … armed=… local block slots=… manager bound=… native entry points=…` | a container screen was turned away | the exact gate that fired — see below |
+| `session end: … moves requested=R applied=A slots refused in a row=…` | the session finished | `R > 0, A = 0` means the module did its part and the **server refused every transfer**; that is a different problem from a session that never started |
+
+The reasons a screen is turned away:
+
+| Reason | Meaning |
+|---|---|
+| `module is off` | the toggle is off |
+| `another session is already running` | a second screen opened on top of the first |
+| `screen event carried no controller` | the game handed over no controller |
+| `manager holds no container collection: not the block that was used` | the screen that opened is not the block you clicked |
+| `server/virtual screen on an unverified build: no slot bound exists` | **the usual server case** — no local interaction identified the screen and this build is not `1.26.60.x`, so nothing says how many slots it has |
+| `manager holds no container collection and no block identified the screen` | not a storage container at all (crafting table, anvil, trade screen) |
+| `slot bound worked out to zero` | every bound that applied came out empty |
+
+Each session also logs the detected build and the slot bound, so a report of "it crashed" or "it does nothing" can be read instead of guessed. Supporting a new build properly means re-deriving the offsets for it and adding it to `kContainerAbiVerifiedBuilds` — listing a version in `levimod.json` does not make its layout verified.
 
 Limits worth knowing: every move is a *request*. The server decides whether it happens, so the module only treats a move as done when the container actually changed, skips a slot that refused, and ends the session once every matching slot has refused. The number of slots it touches is bounded by the container size the game reports when it can be read, and by a conservative cap when it cannot. Nothing is taken while the module is disabled, and closing the screen yourself ends the session immediately.
 
