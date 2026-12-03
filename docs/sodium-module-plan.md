@@ -1,4 +1,4 @@
-# Sodium module — feasibility and plan
+# Sodium module — feasibility, implementation and open work
 
 ## What was asked
 
@@ -12,81 +12,99 @@ has no loader for Java mods. The "Sodium" packs published for Bedrock are resour
 project.
 
 What *is* possible is a native performance module in this repository, built the same way the existing
-modules are: byte-signature hooks into `libminecraftpe.so` plus pure C++ logic. It can deliver a
-meaningful part of what Sodium is valued for (less work per frame, fewer stutters) but it does not
-replace the renderer and no specific FPS number can be promised. Every hook needs on-device testing.
+modules are: byte-signature hooks into `libminecraftpe.so` plus pure C++ logic. It delivers a
+meaningful part of what Sodium is valued for (less work per frame) but it does not replace the
+renderer, and no specific FPS number can be promised. Every hook needs on-device testing.
 
-## What is already known about the library
+## What is implemented
 
-From the read-only artifacts in the Drive folder `Minecraft_1.26.66_libminecraftpe`:
+`src/modules/performance/` (registered in `ModuleRegistry` as **Sodium**):
+
+| File | Role |
+| --- | --- |
+| `sodium.hpp` / `sodium.cpp` | the module: hooks, game-memory reads, settings, V-Sync |
+| `sodium_cull.hpp` | pure culling math (frustum, distance, occlusion); no game memory |
+| `tests/sodium_cull_test.cpp` | host tests for the math |
+| `tests/sodium_module_test.cpp` | host tests for the glue, driven against fake game memory |
+
+The module hooks `ActorRenderDispatcher::render` — the single entry every entity and block-entity
+model (chests, signs, conduits, chalkboards) is drawn through — and skips the call when the actor is
+
+* completely outside the view frustum (`entityCullingFrustum`),
+* farther away than `entityCullingDistance` blocks (default 128), or
+* hidden behind solid blocks (`occlusionCulling`, off by default; costs ray traversal).
+
+`entityCulling` is the master switch; `entityCullingPlayers` opts other players into distance and
+occlusion culling (off by default, because a player behind a wall still has a name tag that shows
+through it); `disableVSync` removes the EGL swap-interval cap.
+
+Everything fails open: the local player, anything within 3 blocks of the camera, an actor whose box
+or camera cannot be read, a camera that is not the local player's, a missing signature, an exhausted
+occlusion budget — all are drawn. The box is grown by 1.25 blocks plus the actor's per-tick
+displacement, so a model sticking out of its collision box, a name tag, or a fast arrow is not culled
+because the raw box was slightly too small.
+
+## What the binary analysis established
+
+Read-only analysis of the Drive copy (`Minecraft_1.26.66_libminecraftpe`), reassembled from the
+64 MiB parts:
 
 | Item | Value |
 | --- | --- |
 | File | `libminecraftpe.so`, 342,231,392 bytes |
+| SHA-256 | `3c24bf3a20471be41449f1e5cd9354c657995468e412d1631d9828b3f3824892` |
 | Build ID | `e96ddd68541814923c35460f8b99f27a66c51232` |
 | Toolchain | Android NDK r28c, AArch64, stripped |
 | `.text` | file offset `0x6834d60`, 215,609,760 bytes (offset == virtual address) |
-| Dynamic symbols | 91,693 entries, 79,315 defined functions |
 
-The exported symbols belong to bundled third-party code (V8, WebRTC, Cohtml, Renoir, ...). The game
-classes themselves (`LevelRenderer`, `ActorRenderDispatcher`, `RenderChunkCoordinator`, ...) are **not**
-exported, so they can only be reached through byte signatures — which is exactly how the repository
-resolves functions today.
+* `python3 scripts/verify_signatures.py libminecraftpe.so` → `ok=149 ambiguous=0 missing=0 vtable=3
+  empty=1`. Every existing pattern resolves exactly once on this build, so the repository's
+  1.26.60 signatures are valid for it.
+* `ActorRenderDispatcherRender` → `0xab4ec88`. It is the argument-shuffling thunk every caller goes
+  through (`mov w6,w5; mov x5,x4; mov x4,x3; adrp/add x3; b 0xab4eca0`); the body spans
+  `0xab4e9a0..0xab4edfc`, takes `(dispatcher, renderContext, actor, a3, a4, bool)` and **returns
+  void**, so skipping an actor is an early return. There are 14 call sites; the block-entity pass is
+  the call at `0xa9fe3d4` inside `0xa9f6b10` (61,400 bytes, with the chest / sign / conduit /
+  chalkboard strings). The other call sites are the first-person player and held-item paths, which
+  pass the local player and are never culled.
+* The Actor vtable on this build (`0x13cf6278`) matches the repository's 1.26.60 comments: slot 70
+  (`+0x230`) `0xfd9c0f8` — absent from every Player vtable, i.e. the player test —, slot 83
+  (`+0x298`) `0xfda51e0`, slot 108 (`+0x360`) `0xfdaf168`.
+* `RenderLevel` (`0xb7a3c80`) reads `[LevelRenderer + 0x430] + 0x614..0x628`, which confirms
+  `LevelRenderer::mLevelRendererPlayer = 0x430` and `LevelRendererPlayer::mCamPos = 0x614` for this
+  build (the second vector at `+0x620` is subtracted from it and normalised).
+* The dispatcher temporarily overwrites the byte at `Actor + 0x18C` with the caller's flag and
+  restores it afterwards.
 
-RTTI type names are present in `.rodata` (`13LevelRenderer`, `21ActorRenderDispatcher`,
-`22RenderChunkCoordinator`, `12GameRenderer`, `17MinecraftGraphics`, ...). They are the entry point for
-locating vtables and virtual functions once the raw library is available.
+## Not implemented (and why)
 
-## Findings to act on
+* **Particle budgets, cloud / weather pass skipping** — no hook point has been identified for either
+  yet; both need more reverse engineering before they can be added safely.
+* **Chunk mesh rebuild budgeting, render distance override, cheaper lighting** (Tier 2) — the
+  signatures exist (`RenderChunkBuilderBuild`, `RenderChunkCoordinatorSetAllDirty`, ...), but the
+  scheduling semantics are not understood well enough to change them without risking visible holes
+  or stutter.
+* **`RenderPotionEffects`** still has no signature definition (independent of this work).
 
-1. **Version mismatch to confirm.** `levimod.json` targets `1.26.60.X`; the Drive folder is named
-   `Minecraft_1.26.66_libminecraftpe`. The existing signatures have not been checked against that build.
-   `scripts/verify_signatures.py` answers this in one run.
-2. **`RenderPotionEffects` has no signature definition.** The enum value exists in
-   `include/bedrocktools/memory/Signatures.hpp` and `EffectDisplay` resolves it, but
-   `src/core/memory/Signatures.cpp` never defines it, so `resolve()` always returns 0 and the hook that
-   hides the vanilla potion bar is never installed. This is independent of the Sodium work.
-3. Signatures already defined but unused by the main mod and relevant here:
-   `ActorRenderDispatcherRender`, `RenderChunkBuilderBuild`, `RenderChunkCoordinatorSetAllDirty`,
-   `RenderChunkCoordinatorOnBrightnessChanged`, `BlockOccluderUpdateRenderFace`,
-   `BlockTessellatorPipelineUseNewTessellation`, `BlockSourceIsSolidBlockingBlock`.
+## Known limits
 
-## Planned scope
+* Occlusion culling samples 15 points on the actor's box. An actor visible only through a gap
+  narrower than the sample spacing can be hidden; leaves may count as solid. It is therefore off by
+  default and never applies to other players unless explicitly enabled.
+* The view direction comes from the local player's rotation (reversed in the third-person-front
+  view). A camera that is not the local player's is detected by distance and disables culling.
+* `disableVSync` raises the frame rate at the cost of heat and battery life.
 
-### Tier 1 — safe, self-contained optimizations
+## Workflow used
 
-Each one is an independent toggle, fails open (does nothing) when its signature is missing, and never
-changes gameplay or sends anything to the server.
-
-- **Entity frustum culling** — skip drawing actors outside the camera frustum.
-- **Entity distance culling** — configurable radius per group (players / mobs / items).
-- **Entity occlusion culling** — voxel rays from the camera to the actor box, reusing the sampler in
-  `src/modules/visual/hitrange_geometry.hpp` (`sightRayHitsSolid`); results cached per frame.
-- **Block-entity and particle budgets** — cap expensive draws per frame.
-- **Cloud / weather pass skipping.**
-- **V-Sync and frame pacing** — `eglSwapInterval` through the existing `eglSwapBuffers` hook.
-
-### Tier 2 — deeper renderer work (higher risk, needs more reverse engineering)
-
-- **Chunk mesh rebuild budgeting / prioritization** (`RenderChunkBuilder::build`).
-- **Render distance override** independent of the game option.
-- **Cheaper lighting / ambient occlusion during tessellation.**
-
-### Out of scope
-
-- Replacing the chunk renderer, the shader pipeline or the graphics API (what Sodium does on Java).
-- Anything that changes game rules or is observable by a server.
-
-## Workflow
-
-1. `tools/libminecraftpe_parts_colab.ipynb` splits the library into 64 MiB parts on Drive (read-only;
-   SHA-256 verified), because the Drive connector cannot download a 342 MB file in one piece.
-2. The parts are reassembled and verified against the manifest.
+1. `tools/libminecraftpe_parts_colab.ipynb` splits the library into 64 MiB parts on Drive (read-only),
+   because the Drive connector cannot download a 342 MB file in one piece.
+2. The parts are reassembled and the whole-file SHA-256 is checked.
 3. `python3 scripts/verify_signatures.py libminecraftpe.so` checks every existing signature against
    that exact build.
-4. New hook targets are located (RTTI → vtable → virtual functions; call sites for non-virtual ones),
-   turned into unique byte patterns, and added to `Signatures.cpp`.
-5. The module is implemented under `src/modules/performance/` with host unit tests for the pure logic,
-   registered in `ModuleRegistry`, and built for Android with xmake.
-6. On-device testing by the maintainer: each optimization is verified individually, starting disabled
-   by default where the risk is not fully understood.
+4. Hook targets are located (RTTI → vtable → virtual functions; call sites for non-virtual ones) and
+   confirmed against the repository's offsets.
+5. The module is implemented under `src/modules/performance/` with host unit tests
+   (`./scripts/run_tests.sh`), registered in `ModuleRegistry`, and built for Android with xmake.
+6. **Still to do:** on-device testing by the maintainer — each option verified individually, starting
+   with the conservative defaults.

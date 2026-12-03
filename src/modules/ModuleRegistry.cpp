@@ -33,6 +33,7 @@
 #include "hud/inventoryhud.hpp"
 #include "hud/armorhud.hpp"
 #include "hud/paperdoll.hpp"
+#include "performance/sodium.hpp"
 #endif
 
 
@@ -104,6 +105,7 @@ void registerAllModules() {
     registry.emplace<JumpCircleModule>();
     registry.emplace<DamageCircleModule>();
     registry.emplace<HitRangeModule>();
+    registry.emplace<SodiumModule>();
 #ifdef BEDROCKTOOLS_CHEST_DIAGNOSTICS
     registry.emplace<ChestDiagnosticsModule>();
 #endif

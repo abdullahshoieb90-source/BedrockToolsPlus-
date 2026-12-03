@@ -15,7 +15,7 @@ The source is public so people can study how a real LeviLauncher mod is structur
 ## Features
 
 - Native C++20 mod built for LeviLauncher and Preloader
-- 13 configurable modules
+- 16 configurable modules
 - Public headers for Minecraft wrappers, offsets, signatures, and utilities
 - Typed event system with runtime subscriptions for other native mods
 - LeviLauncher mod-menu integration and persistent configuration
@@ -28,6 +28,8 @@ The source is public so people can study how a real LeviLauncher mod is structur
 **HUD:** Effect Display, Crosshair, Inventory HUD, Armor
 
 **Misc:** Hit Sound, CommentKey, Command Hotkey
+
+**Performance:** Sodium
 
 ## Hitbox
 
@@ -145,6 +147,16 @@ The **Hit Sound** module plays a custom sound of your choice every time you land
 3. Pick a file in the module's **Sound** selector — every audio file in the folder shows up there. Choose `None` to keep the vanilla behavior. The **Volume** slider sets how loud the sound plays.
 
 The sound is a purely client-side overlay: the victim's own hurt sound is not cancelled or replaced, and nothing is sent to the server. Files whose names contain a comma are ignored (the menu picker cannot represent them), and sounds that fail to decode on your device are simply skipped.
+
+## Sodium
+
+The **Sodium** module is a native performance module: it removes draw calls the game would spend on actors nobody can see. It is *not* the Java Edition Sodium mod (Bedrock's renderer cannot be replaced from a client module) and it makes no FPS promise.
+
+- **Entity Culling** is the master switch. The module hooks `ActorRenderDispatcher::render` — the entry every entity and block-entity model (chests, signs, conduits, chalkboards) is drawn through — and skips the call when the actor is outside the view (**Entity Culling Frustum**), farther away than **Entity Culling Distance** blocks, or hidden behind solid blocks (**Occlusion Culling**, off by default).
+- **Entity Culling Players** opts other players into distance and occlusion culling. It is off by default because a player behind a wall still has a name tag that shows through it.
+- **Disable V Sync** removes the frame-rate cap for the game surface (more frames, more heat and battery use).
+
+Every option fails safe: the local player, anything within 3 blocks of the camera, an actor or camera the module cannot read, and a missing signature are all left to the game. **Occlusion Culling** samples points on the actor's box, so an actor visible only through a very narrow gap can be hidden; keep it off if you notice that.
 
 ## System Requirements
 

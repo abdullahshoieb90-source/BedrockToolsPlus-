@@ -216,6 +216,10 @@ void registerModulesWithLauncher() {
                     } else if (kLower == "renderdepth") {
                         minVal = 6;
                         maxVal = 28;
+                    } else if (kLower == "entitycullingdistance") {
+                        // Sodium: how far away entities are still drawn, in blocks.
+                        minVal = 16;
+                        maxVal = 512;
                     } else if (kLower == "portalrange") {
                         minVal = 8;
                         maxVal = 40;

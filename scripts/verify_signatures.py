@@ -250,7 +250,9 @@ def main() -> int:
             continue
         hits: list[int] = []
         for offset, size, _name in regions:
-            hits.extend(find_matches(data[offset:offset + size], signature.tokens, arguments.max_matches))
+            # find_matches returns offsets relative to the slice; make them file offsets.
+            hits.extend(offset + hit for hit in find_matches(data[offset:offset + size], signature.tokens,
+                                                             arguments.max_matches))
             if len(hits) >= arguments.max_matches:
                 break
         hits = sorted(set(hits))
