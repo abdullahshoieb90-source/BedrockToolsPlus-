@@ -111,7 +111,8 @@ static void onModuleConfigChanged(std::string_view module_id, std::string_view k
     mod->loadConfig(j);
 
     if (module_id == "bedrocktoolsplus.CommentKey" ||
-        module_id == "bedrocktoolsplus.Command Hotkey") {
+        module_id == "bedrocktoolsplus.Command Hotkey" ||
+        module_id == "bedrocktoolsplus.Hold Attack") {
         // Refresh the Java view in place. It replaces the button definition
         // and reapplies its label without hiding the overlay.
         bedrocktools::launcher::refreshExternalButtonsForModule(module_id);
@@ -221,6 +222,12 @@ void registerModulesWithLauncher() {
                     if (kLower.find("cps") != std::string::npos) {
                         minVal = 1;
                         maxVal = 30;
+                    } else if (kLower == "intervalms") {
+                        // Hold Attack: milliseconds between swings while the
+                        // on-screen button is held (the module clamps to the
+                        // same range).
+                        minVal = 50;
+                        maxVal = 1000;
                     } else if (kLower == "renderdepth") {
                         minVal = 6;
                         maxVal = 28;

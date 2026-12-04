@@ -52,6 +52,14 @@ for source in "${root}"/tests/*_test.cpp; do
             extra+=(-I "${root}/tests/fakepl" -I "${root}/tests/fakejson")
             extra_srcs+=("${root}/src/core/events/Events.cpp")
             ;;
+        holdattack_test)
+            # The real module plus the launcher overlay bridge it registers its
+            # keycap through (a no-op off Android).
+            extra+=(-I "${root}/tests/fakepl" -I "${root}/tests/fakejson")
+            extra_srcs+=("${root}/src/modules/misc/holdattack.cpp"
+                         "${root}/src/core/events/Events.cpp"
+                         "${root}/src/launcher/ExternalButtonRefresh.cpp")
+            ;;
         overlaytoggle_test|autobow_test)
             # Also links the launcher overlay bridge the on-screen keycap
             # refreshes through; it compiles to a no-op off Android.

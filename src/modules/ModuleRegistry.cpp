@@ -30,6 +30,7 @@
 #include "visual/hitrange.hpp"
 #include "misc/commentkey.hpp"
 #include "misc/commandhotkey.hpp"
+#include "misc/holdattack.hpp"
 #ifdef BEDROCKTOOLS_CHEST_DIAGNOSTICS
 #include "misc/chest_diagnostics.hpp"
 #endif
@@ -101,6 +102,7 @@ void registerAllModules() {
     registry.emplace<BlockOutlineModule>();
     registry.emplace<CommentKey>();
     registry.emplace<CommandHotkeyModule>();
+    registry.emplace<HoldAttackModule>();
     registry.emplace<CrosshairModule>();
     registry.emplace<WingsModule>();
     registry.emplace<InventoryHudModule>();

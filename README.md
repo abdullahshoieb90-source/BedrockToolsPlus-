@@ -27,7 +27,7 @@ The source is public so people can study how a real LeviLauncher mod is structur
 
 **HUD:** Effect Display, Crosshair, Inventory HUD, Armor
 
-**Misc:** Hit Sound, CommentKey, Command Hotkey
+**Misc:** Hit Sound, CommentKey, Command Hotkey, Hold Attack
 
 ### Standalone packs
 
@@ -50,6 +50,18 @@ A standalone pack carries only the hooks its own module needs, keeps its setting
 **Auto Armor**, **Chest Stealer** and **Auto Bow** each draw a floating keycap, the way Better F3 does, because none of them has an overlay of its own: without a button the only way to switch one off mid-game is to leave the world and open the mod menu. Tapping it toggles the module; the keycap is grey while the module is off and green while it is on, so the state can be read at a glance. Each one carries its own glyph (a chestplate, a chest, a bow) so three installed packs are told apart, and each can be moved in the HUD Editor or hidden with its **Show Screen Button** setting (on by default).
 
 The keycap always shows the module's real state, including a toggle made from the mod menu or a keybind. It has to work that way round: the launcher owns the on/off state of a `Toggle`-behaviour button and offers no way to push a state into it, and it also fires a "switched off" event whenever such a button's overlay is merely hidden — which would turn the module off behind the player's back. These buttons are therefore plain `Click` buttons whose artwork the module re-registers whenever its state changes.
+
+**Hold Attack** is the one button that is meant to be *held*: it is registered as a `Hold` button, because that is what makes the launcher deliver a press on touch-down and a release on lift-off. See below.
+
+## Hold Attack
+
+**Hold Attack** adds a second attack keycap next to the vanilla one that keeps the player swinging for as long as it is held, so a long fight no longer needs a stream of taps.
+
+- **One tap is still one swing.** The first swing fires on the tick after the press and nothing repeats if the finger lifts before the interval is up. Keyboards and pads report a tap as a single `Click`, which is also exactly one swing.
+- **Holding repeats** at **Interval (ms)** (50–1000, default 250). The cadence is measured between swings, so a dropped swing does not push every later one back. 250 ms keeps up with the game's no-damage cooldown without being slow; raise it towards 1000 ms for full-charge hits, lower it when only knockback matters.
+- **It stops immediately** on release, on a press the launcher cancels, when a container or the chat opens, when the module is switched off, or when the game rejects the swing. A press whose release never arrives (a swallowed Up, an overlay torn down mid-press) is dropped after 30 s instead of swinging forever.
+- **What it swings at** is whatever the game's own hit result points at, attacked through the game's own routine, so reach, line of sight and the attack cooldown remain the game's. With nothing under the crosshair the hold stays alive but nothing is swung — a held button does not clang against a wall — and swinging starts as soon as a mob is there. It never invents a target and never sends a packet of its own.
+- The keycap (**Show Screen Button**, on by default) carries a sword glyph and can be moved in the HUD Editor like any other. Pressing it while the module is switched off switches it on and attacks, so the button is usable straight from the world; a `Click` from a keyboard or a pad is one swing either way.
 
 ## Hitbox
 
