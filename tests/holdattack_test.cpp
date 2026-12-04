@@ -256,7 +256,13 @@ void testButtonDefinitionAndConfig() {
 
     SwingSpy spy;
     HoldAttackModule mod(spy.function());
-    mod.moduleId = "bedrocktoolsplus.Hold Attack";
+    // The module ships in its own HoldAttack.levipack, so it registers under
+    // its own namespace rather than BedrockToolsPlus's.
+#if defined(BEDROCKTOOLS_HOLDATTACK_ONLY)
+    assert(mod.moduleId == "holdattack.Hold Attack");
+#else
+    assert(mod.moduleId == "bedrocktoolsplus.Hold Attack");
+#endif
     mod.onInit();
 
     const auto* button = registry.find("bedrocktoolsplus.HoldAttack.Button1");
@@ -299,7 +305,6 @@ void testButtonDefinitionAndConfig() {
 
     saved["showScreenButton"] = true;
     HoldAttackModule restored(spy.function());
-    restored.moduleId = mod.moduleId;
     restored.loadConfig(saved);
     assert(registry.has("bedrocktoolsplus.HoldAttack.Button1"));
 
@@ -316,6 +321,21 @@ void testButtonDefinitionAndConfig() {
     std::cout << "[PASS] the keycap is a Hold button and follows the settings\n";
 }
 
+void testStandaloneModuleId() {
+    // The pack's entry library is built with BEDROCKTOOLS_HOLDATTACK_ONLY, and
+    // that build must not use the main pack's namespace: the launcher keys
+    // modules, their configs and their overlay buttons by this id.
+#if defined(BEDROCKTOOLS_HOLDATTACK_ONLY)
+    const std::string expected = "holdattack.Hold Attack";
+#else
+    const std::string expected = "bedrocktoolsplus.Hold Attack";
+#endif
+    SwingSpy spy;
+    HoldAttackModule mod(spy.function());
+    assert(mod.moduleId == expected);
+    std::cout << "[PASS] the module id matches the pack it is built into\n";
+}
+
 void testIntervalClamp() {
     assert(holdattack::clampInterval(0) == holdattack::minIntervalMs);
     assert(holdattack::clampInterval(-40) == holdattack::minIntervalMs);
@@ -328,6 +348,7 @@ void testIntervalClamp() {
 
 int main() {
     testIntervalClamp();
+    testStandaloneModuleId();
     testTapSwingsOnceAndDoesNotRepeat();
     testHoldRepeatsAtTheConfiguredCadence();
     testReleaseCancelScreenAndDisableStopTheSwinging();

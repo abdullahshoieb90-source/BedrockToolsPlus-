@@ -27,7 +27,7 @@ The source is public so people can study how a real LeviLauncher mod is structur
 
 **HUD:** Effect Display, Crosshair, Inventory HUD, Armor
 
-**Misc:** Hit Sound, CommentKey, Command Hotkey, Hold Attack
+**Misc:** Hit Sound, CommentKey, Command Hotkey
 
 ### Standalone packs
 
@@ -42,8 +42,9 @@ Some modules are not part of `BedrockToolsPlus.levipack` at all: they are built 
 | `TrajectoryPreview.levipack` | Trajectory Preview |
 | `ItemHighlighter.levipack` | Item Highlighter |
 | `ImmersivePortals.levipack` | Immersive Portals |
+| `HoldAttack.levipack` | Hold Attack |
 
-A standalone pack carries only the hooks its own module needs, keeps its settings in its own `config.json` (for example `/sdcard/games/ChestStealer/config.json`), and shows up as its own entry in the launcher's mod list — it does not add anything to the BedrockToolsPlus menu.
+A standalone pack carries only the hooks its own module needs, keeps its settings in its own `config.json` (for example `/sdcard/games/ChestStealer/config.json`), and shows up as its own entry in the launcher's mod list — it does not add anything to the BedrockToolsPlus menu. Hold Attack is one of these: installing `BedrockToolsPlus.levipack` does not add it, and the pack registers as `holdattack.Hold Attack` with its settings in `/sdcard/games/HoldAttack/config.json`.
 
 ### On-screen buttons
 
@@ -54,6 +55,8 @@ The keycap always shows the module's real state, including a toggle made from th
 **Hold Attack** is the one button that is meant to be *held*: it is registered as a `Hold` button, because that is what makes the launcher deliver a press on touch-down and a release on lift-off. See below.
 
 ## Hold Attack
+
+*Shipped as its own `HoldAttack.levipack`; it is not part of `BedrockToolsPlus.levipack`.*
 
 **Hold Attack** adds a second attack keycap next to the vanilla one that keeps the player swinging for as long as it is held, so a long fight no longer needs a stream of taps.
 
@@ -300,7 +303,7 @@ xmake f -y -p android -a arm64-v8a -m release --ndk=/path/to/android-ndk-r28c
 xmake -y
 ```
 
-The release build produces `libBedrockToolsPlus.so` and `BedrockToolsPlus.levipack` in the xmake target directory, plus one `.so` and one `.levipack` per standalone target (`ChestStealer`, `AutoBow`, `AutoArmor`, `BetterF3`, `TrajectoryPreview`, `ItemHighlighter`, `ImmersivePortals`). Build a single one with `xmake -y ChestStealer`.
+The release build produces `libBedrockToolsPlus.so` and `BedrockToolsPlus.levipack` in the xmake target directory, plus one `.so` and one `.levipack` per standalone target (`ChestStealer`, `AutoBow`, `AutoArmor`, `BetterF3`, `TrajectoryPreview`, `ItemHighlighter`, `ImmersivePortals`, `HoldAttack`). Build a single one with `xmake -y ChestStealer` or `xmake -y HoldAttack`.
 
 Public SDK headers are under `include/bedrocktools`. Shared runtime code lives under `src/core`, while features are kept under `src/modules` by category. Minecraft signatures and offsets are version-specific, so those are the main pieces that normally need updating for a new game build.
 

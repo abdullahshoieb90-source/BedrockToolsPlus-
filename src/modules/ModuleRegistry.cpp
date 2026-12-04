@@ -20,6 +20,9 @@
 #if defined(BEDROCKTOOLS_CHESTSTEALER_ONLY)
 #include "player/cheststealer.hpp"
 #endif
+#if defined(BEDROCKTOOLS_HOLDATTACK_ONLY)
+#include "misc/holdattack.hpp"
+#endif
 #if !defined(BEDROCKTOOLS_TRAJECTORY_ONLY) && !defined(BEDROCKTOOLS_ITEMHIGHLIGHTER_ONLY) && !defined(BEDROCKTOOLS_AUTOBOW_ONLY) && !defined(BEDROCKTOOLS_BETTERF3_ONLY) && !defined(BEDROCKTOOLS_IMMERSIVEPORTALS_ONLY) && !defined(BEDROCKTOOLS_AUTOARMOR_ONLY) && !defined(BEDROCKTOOLS_CHESTSTEALER_ONLY)
 #include "misc/hitsound.hpp"
 #include "hud/effectdisplay.hpp"
@@ -102,7 +105,6 @@ void registerAllModules() {
     registry.emplace<BlockOutlineModule>();
     registry.emplace<CommentKey>();
     registry.emplace<CommandHotkeyModule>();
-    registry.emplace<HoldAttackModule>();
     registry.emplace<CrosshairModule>();
     registry.emplace<WingsModule>();
     registry.emplace<InventoryHudModule>();
@@ -135,5 +137,8 @@ void registerAllModules() {
 #endif
 #if defined(BEDROCKTOOLS_AUTOBOW_ONLY)
     registry.emplace<AutoBowModule>();
+#endif
+#if defined(BEDROCKTOOLS_HOLDATTACK_ONLY)
+    registry.emplace<HoldAttackModule>();
 #endif
 }

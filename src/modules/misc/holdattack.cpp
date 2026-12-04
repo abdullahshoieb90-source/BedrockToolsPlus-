@@ -154,6 +154,9 @@ HoldAttackModule::HoldAttackModule(SwingFn swing)
     : Module(kDisplayName, "Hold the on-screen button to keep attacking."),
       mSwing(swing ? std::move(swing) : SwingFn(&swingLocalPlayer)) {
     g_module = this;
+    // Set explicitly: the base class derives an id from the name, and the
+    // standalone pack must register under its own.
+    moduleId = BEDROCKTOOLS_HOLDATTACK_MODULE_ID;
     // The button is a launcher overlay, not a draw surface of its own.
     hideInHudEditor = true;
 }

@@ -72,3 +72,9 @@ jobs:
           name: AutoBow-levipack
           path: build/android/arm64-v8a/release/AutoBow.levipack
           if-no-files-found: error
+
+      - uses: actions/upload-artifact@v5
+        with:
+          name: HoldAttack-levipack
+          path: build/android/arm64-v8a/release/HoldAttack.levipack
+          if-no-files-found: error

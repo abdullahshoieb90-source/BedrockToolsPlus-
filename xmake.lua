@@ -37,7 +37,8 @@ target("BedrockToolsPlus")
         "src/modules/visual/immersiveportals.cpp",
         "src/modules/hud/betterf3.cpp",
         "src/modules/player/cheststealer.cpp",
-        "src/modules/misc/autobow.cpp"
+        "src/modules/misc/autobow.cpp",
+        "src/modules/misc/holdattack.cpp"
     )
     add_includedirs("include", {public = true})
     add_includedirs("src", "third_party")
@@ -490,5 +491,64 @@ target("AutoBow")
         table.insert(args, "libAutoBow.so")
         table.insert(args, "--output")
         table.insert(args, path.join(target:targetdir(), "AutoBow.levipack"))
+        os.vrunv(python.program, args)
+    end)
+
+target("HoldAttack")
+    set_kind("shared")
+    set_languages("c++20")
+    set_strip("all")
+    add_defines("BEDROCKTOOLS_HOLDATTACK_ONLY=1")
+    add_files(
+        "src/main.cpp",
+        "src/core/Runtime.cpp",
+        "src/core/GameHooks.cpp",
+        "src/core/events/Events.cpp",
+        "src/core/memory/Signatures.cpp",
+        "src/config/ConfigManager.cpp",
+        "src/launcher/ExternalButtonRefresh.cpp",
+        "src/launcher/ModuleMenu.cpp",
+        "src/modules/ModuleRegistry.cpp",
+        "src/modules/misc/holdattack.cpp"
+    )
+    add_includedirs("include", {public = true})
+    add_includedirs("src", "third_party")
+    add_packages("preloader", "nlohmann_json", "glm", "entt", "fmt")
+    add_defines("ENTT_PACKED_PAGE=128", "ENTT_SPARSE_PAGE=2048", {public = true})
+
+    if is_plat("android") then
+        add_cxflags("-fPIC", "-Oz", "-ffunction-sections", "-fdata-sections", "-flto", "-fno-unwind-tables", "-fno-asynchronous-unwind-tables", "-fmerge-all-constants", "-fno-stack-protector", "-fexceptions", "-w", "-fvisibility=hidden")
+        add_cxxflags("-fno-rtti", "-fvisibility-inlines-hidden")
+        add_shflags("-Wl,--gc-sections", "-Wl,--icf=all", "-flto", "-Wl,--hash-style=gnu", "-Wl,-z,max-page-size=16384")
+        add_links("android", "log")
+    end
+
+    after_build(function (target)
+        if not target:is_plat("android") then return end
+        import("lib.detect.find_tool")
+        local python = find_tool("python3") or find_tool("python")
+        local args = {}
+        if not python then
+            python = find_tool("py")
+            if python then table.insert(args, "-3") end
+        end
+        assert(python, "Python 3 is required to package HoldAttack.levipack")
+        table.insert(args, path.join(os.projectdir(), "scripts", "package_levipack.py"))
+        table.insert(args, "--library")
+        table.insert(args, target:targetfile())
+        table.insert(args, "--icon")
+        table.insert(args, path.join(os.projectdir(), "assets", "bedrocktoolsplus.png"))
+        table.insert(args, "--version-header")
+        table.insert(args, path.join(os.projectdir(), "include", "bedrocktools", "Version.hpp"))
+        table.insert(args, "--name")
+        table.insert(args, "Hold Attack")
+        table.insert(args, "--version")
+        table.insert(args, "1.0.0")
+        table.insert(args, "--description")
+        table.insert(args, "Hold an on-screen button to keep attacking at a steady, configurable cadence.")
+        table.insert(args, "--entry")
+        table.insert(args, "libHoldAttack.so")
+        table.insert(args, "--output")
+        table.insert(args, path.join(target:targetdir(), "HoldAttack.levipack"))
         os.vrunv(python.program, args)
     end)

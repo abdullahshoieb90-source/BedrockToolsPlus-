@@ -10,6 +10,15 @@
 #include <mutex>
 #include <string_view>
 
+// The module id has to match what the launcher knows the module by, so a
+// standalone HoldAttack.levipack registers under its own name instead of the
+// BedrockToolsPlus one.
+#if defined(BEDROCKTOOLS_HOLDATTACK_ONLY)
+#define BEDROCKTOOLS_HOLDATTACK_MODULE_ID "holdattack.Hold Attack"
+#else
+#define BEDROCKTOOLS_HOLDATTACK_MODULE_ID "bedrocktoolsplus.Hold Attack"
+#endif
+
 // Hold Attack: an on-screen button that keeps the player swinging while it is
 // held down.
 //
