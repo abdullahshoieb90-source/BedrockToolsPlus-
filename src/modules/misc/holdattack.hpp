@@ -117,6 +117,9 @@ private:
     holdattack::HoldState mHold{};
     bool mTapPending = false;  // a Click that still owes its single swing
     void* mLastPlayer = nullptr;
+    // Player ticks seen since load. A press that arrives with this at zero means
+    // the tick hook never ran, which is why nothing swings.
+    std::atomic<std::uint64_t> mTicks{0};
     std::uint64_t mSwingAttempts = 0;
     std::uint64_t mSwingFailures = 0;
 

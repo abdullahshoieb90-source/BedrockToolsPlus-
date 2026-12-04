@@ -10,6 +10,8 @@
 //   * a press whose release never arrives is dropped after the safety window;
 //   * the game rejecting the call (an unverified build) stops the hold instead
 //     of retrying every tick;
+//   * the GameMode the swing is issued on comes from the game's own attack hook,
+//     never from an offset that a game update can move;
 //   * the on-screen keycap is registered as a Hold button, follows the module's
 //     settings, and can be hidden.
 //

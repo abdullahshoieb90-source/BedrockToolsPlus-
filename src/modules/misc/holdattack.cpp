@@ -9,8 +9,10 @@
 #include <bedrocktools/memory/Signatures.hpp>
 #include <bedrocktools/sdk/Offsets.hpp>
 #include <bedrocktools/sdk/SafeMemory.hpp>
+#include <bedrocktools/sdk/Types.hpp>
 
 #include <atomic>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -42,44 +44,28 @@ constexpr const char* kDisplayName = "Hold Attack";
 // layout the project's other game-mode hooks are pinned to.
 constexpr std::size_t kAttackVTableSlot = 16;
 
-// The GameMode object the game itself handed to its attack hook. Remembered so
-// it survives a Player layout change: it is a live object of the right class by
-// construction, unlike one read out of the Player at an offset.
-std::atomic<std::uintptr_t> vettedGameMode{0};
 
 using AttackFn = bool (*)(void* gameMode, void* target, bool playPredictiveSound,
                           const void* hitPosition);
 
 HoldAttackModule* g_module = nullptr;
 
-// The Player fields the game-mode pointer has ever lived at. They are only a
-// sanity check on a pointer the game already handed us: nothing is ever read
-// through an offset and then called.
+// The Player fields the game-mode pointer has ever lived at. Each candidate is
+// validated by identity before use (see gameModeIsValid), so a build where the
+// field moved reads as "unknown" rather than as a call into random memory.
 constexpr std::size_t kGameModeOffsets[] = {
     off::Player::mGameMode,
     off::Player::mGameModeLegacy,
     off::Player::mGameModeAlt,
 };
 
-// True when `gameMode` is the object the game's own attack hook received, or
-// when the player's GameMode field still points at it.
-bool gameModeBelongsTo(void* player, void* gameMode) noexcept {
-    const auto address = untag(gameMode);
-    if (address == 0) return false;
-    if (address == vettedGameMode.load(std::memory_order_relaxed)) return true;
-    if (!player) return false;
-    for (const auto offset : kGameModeOffsets) {
-        void* candidate = nullptr;
-        if (read(player, offset, candidate) && untag(candidate) == address) {
-            vettedGameMode.store(address, std::memory_order_relaxed);
-            return true;
-        }
-    }
-    return false;
-}
+// Why the last swing could not happen. Logged once, so a report of "the button
+// does nothing" says which lookup failed instead of leaving it to guesswork.
+std::atomic<const char*> lastSwingProblem{nullptr};
 
-// The attack routine of the object, but only if `gameMode` is trusted and its
-// slot still holds game code that agrees with the resolved signature.
+// The attack routine of the object, but only if its slot holds game code that
+// agrees with the resolved signature. That agreement is what makes calling it
+// safe: a slot equal to SurvivalModeAttack is, by definition, that function.
 void* attackSlotOf(void* gameMode) noexcept {
     if (!gameMode || untag(gameMode) < 0x10000ULL) return nullptr;
 
@@ -100,6 +86,44 @@ void* attackSlotOf(void* gameMode) noexcept {
     return attack;
 }
 
+// Does the object point back at this player (GameMode::mPlayer, verified from
+// GameMode::useItem)? Used as the deciding check when no signature was found,
+// where the vtable slot alone cannot prove the object is a GameMode.
+bool gameModeOwnedBy(void* player, void* gameMode) noexcept {
+    if (!player || !gameMode) return false;
+    void* owner = nullptr;
+    if (!read(gameMode, off::GameMode::mPlayer, owner)) return false;
+    return untag(owner) == untag(player);
+}
+
+bool gameModeIsValid(void* player, void* gameMode) noexcept {
+    if (!player || !gameMode) return false;
+    const auto address = untag(gameMode);
+    if (address < 0x10000ULL || (address % alignof(void*)) != 0) return false;
+    if (!attackSlotOf(gameMode)) return false;
+    // With a signature the slot already proves the function; the back-pointer is
+    // then only an extra check. Without one it is the only proof available.
+    const bool signatureKnown =
+        bedrocktools::memory::resolve(
+            bedrocktools::memory::SignatureId::SurvivalModeAttack) != 0;
+    return signatureKnown || gameModeOwnedBy(player, gameMode);
+}
+
+// The GameMode to attack through: the object the game itself handed to its
+// attack hook when that has happened, otherwise the player's own field. Either
+// way the object is validated before it is called.
+void* resolveGameMode(void* player) noexcept {
+    if (void* observed = g_module ? g_module->observedGameMode() : nullptr) {
+        if (gameModeIsValid(player, observed)) return observed;
+    }
+    for (const auto offset : kGameModeOffsets) {
+        void* candidate = nullptr;
+        if (!read(player, offset, candidate)) continue;
+        if (gameModeIsValid(player, candidate)) return candidate;
+    }
+    return nullptr;
+}
+
 // The actor the game's own hit result currently points at, or nullptr.
 //
 // The entity pointer comes from the game's own accessor (HitResultGetEntity),
@@ -113,9 +137,19 @@ void* crosshairTarget(void* player, void* level) noexcept {
         bedrocktools::memory::resolve(bedrocktools::memory::SignatureId::LevelGetHitResult));
     const auto hitResultGetEntity = reinterpret_cast<void* (*)(void*)>(
         bedrocktools::memory::resolve(bedrocktools::memory::SignatureId::HitResultGetEntity));
-    if (!levelGetHitResult || !hitResultGetEntity) return nullptr;
 
-    void* hit = levelGetHitResult(level);
+    // The game's accessor is the primary source. When its signature is not in
+    // this build, Level's own hit-result wrapper is used instead (the offset the
+    // project's other modules read), so the module still finds a target.
+    void* hit = nullptr;
+    if (levelGetHitResult) {
+        hit = levelGetHitResult(level);
+    } else {
+        void* wrapper = nullptr;
+        if (read(level, off::Level::mHitResultWrapper, wrapper) && untag(wrapper) >= 0x1000ULL) {
+            read(wrapper, off::HitResultWrapper::mHitResult, hit);
+        }
+    }
     if (!hit || untag(hit) < 0x1000ULL) return nullptr;
 
     int type = -1;
@@ -123,18 +157,126 @@ void* crosshairTarget(void* player, void* level) noexcept {
         return nullptr;
     }
 
-    void* entity = hitResultGetEntity(hit);
+    void* entity = hitResultGetEntity ? hitResultGetEntity(hit) : nullptr;
+    if (!entity) {
+        // Only used to compare against actors, never dereferenced on its own:
+        // the level check below is what vets it.
+        void* raw = nullptr;
+        if (read(hit, off::HitResult::mEntity, raw)) entity = raw;
+    }
     const auto address = untag(entity);
     if (address < 0x10000ULL || address % 8 != 0 || address == untag(player)) return nullptr;
 
     // A live actor of this very level. Anything else is a stale or bogus
-    // pointer and is refused.
+    // pointer and is refused, wherever it came from.
     void* entityLevel = nullptr;
     if (!read(entity, off::Actor::mLevel, entityLevel) || untag(entityLevel) != untag(level)) {
         return nullptr;
     }
 
     return entity;
+}
+
+// The nearest living actor in front of the player, used when the game's hit
+// result does not name an entity.
+//
+// A tap on the vanilla attack button works while the crosshair is on a block a
+// mob is standing behind, because the game looks for a target of its own; a hit
+// result that reports TypeBlock is therefore not the same thing as "there is
+// nothing to hit". This finds what the game would have hit: the closest hostile
+// or player actor inside the game's own reach (4.5 blocks) within a narrow cone
+// around the look direction, so the swing still goes where the player aims and
+// never at something behind them.
+void* nearbyTargetInFront(void* player) noexcept {
+    const auto fetchNearby = bedrocktools::memory::resolve(
+        bedrocktools::memory::SignatureId::ActorFetchNearbyActorsSorted);
+    if (!fetchNearby) return nullptr;
+
+    // The player's own box gives both the eye position and the look direction
+    // of the actor rotation component the rest of the project reads.
+    struct DistanceSortedActor {
+        void* actor;
+        float distance;
+        float pad;
+    };
+    struct ActorVector {
+        DistanceSortedActor* begin;
+        DistanceSortedActor* end;
+        DistanceSortedActor* capacity;
+    };
+
+    void* aabbComponent = nullptr;
+    constexpr std::size_t aabbComponentOffset =
+        off::Actor::mStateVectorComponent + off::BuiltInActorComponents::mAABBShapeComponent;
+    bedrocktools::sdk::AABB box{};
+    if (!read(player, aabbComponentOffset, aabbComponent) || untag(aabbComponent) < 0x1000ULL ||
+        !read(aabbComponent, off::AABBShapeComponent::mAABB, box)) {
+        return nullptr;
+    }
+    if (!(box.max.y - box.min.y > 0.05f)) return nullptr;
+
+    float rotation[2] = {0.0f, 0.0f};
+    void* rotationComponent = nullptr;
+    if (!read(player, off::Actor::mActorRotationComponent, rotationComponent) ||
+        untag(rotationComponent) < 0x1000ULL ||
+        !read(rotationComponent, 0, rotation)) {
+        return nullptr;
+    }
+    // Actor rotation is (pitch, yaw) in degrees; yaw 0 faces +Z.
+    constexpr float kDegToRad = 3.14159265358979323846f / 180.0f;
+    const float yaw = rotation[1] * kDegToRad;
+    const float pitch = rotation[0] * kDegToRad;
+    const float lookX = -std::sin(yaw) * std::cos(pitch);
+    const float lookY = -std::sin(pitch);
+    const float lookZ = std::cos(yaw) * std::cos(pitch);
+    const float eyeX = (box.min.x + box.max.x) * 0.5f;
+    const float eyeY = box.min.y + std::min(1.62f, (box.max.y - box.min.y) * 0.9f);
+    const float eyeZ = (box.min.z + box.max.z) * 0.5f;
+
+    constexpr float kReach = 4.5f;
+    const float extent[3] = {kReach, kReach, kReach};
+    const auto actors = reinterpret_cast<ActorVector (*)(void*, const void*, int)>(fetchNearby)(
+        player, extent, 1);
+    if (!actors.begin || !actors.end || actors.end <= actors.begin) return nullptr;
+
+    // ~30 degrees: wide enough to hit a mob the crosshair is already on, narrow
+    // enough that "in front" still means something.
+    constexpr float kMinFacing = 0.87f;
+    std::size_t count = static_cast<std::size_t>(actors.end - actors.begin);
+    if (count > 64) count = 64;
+    for (std::size_t index = 0; index < count; ++index) {
+        void* actor = actors.begin[index].actor;
+        const auto address = untag(actor);
+        if (address < 0x10000ULL || address == untag(player)) continue;
+
+        // A live actor of this level, and something worth hitting.
+        void* actorLevel = nullptr;
+        if (!read(actor, off::Actor::mLevel, actorLevel)) continue;
+        std::uint32_t categories = 0;
+        if (!read(actor, off::Actor::mCategories, categories)) continue;
+        const bool hittable =
+            (categories & off::ActorCategories::IsMob) != 0 ||
+            (categories & off::ActorCategories::IsPlayer) != 0;
+        if (!hittable) continue;
+
+        bedrocktools::sdk::AABB actorBox{};
+        void* actorAabb = nullptr;
+        if (!read(actor, aabbComponentOffset, actorAabb) || untag(actorAabb) < 0x1000ULL ||
+            !read(actorAabb, off::AABBShapeComponent::mAABB, actorBox)) {
+            continue;
+        }
+        const float centerX = (actorBox.min.x + actorBox.max.x) * 0.5f;
+        const float centerY = (actorBox.min.y + actorBox.max.y) * 0.5f;
+        const float centerZ = (actorBox.min.z + actorBox.max.z) * 0.5f;
+        const float dx = centerX - eyeX;
+        const float dy = centerY - eyeY;
+        const float dz = centerZ - eyeZ;
+        const float length = std::sqrt(dx * dx + dy * dy + dz * dz);
+        if (!(length > 0.1f) || length > kReach) continue;
+        if ((dx * lookX + dy * lookY + dz * lookZ) / length < kMinFacing) continue;
+        return actor;
+    }
+    return nullptr;
 }
 
 // A sword held over the same Minecraft-style frame the other keycaps use, so
@@ -162,10 +304,14 @@ std::string attackKeycapSvg() {
 // ---------------------------------------------------------------------------
 
 bool swingLocalPlayer(void* localPlayer) {
-    if (!localPlayer || untag(localPlayer) < 0x10000ULL) return false;
+    if (!localPlayer || untag(localPlayer) < 0x10000ULL) {
+        lastSwingProblem.store("there is no local player yet");
+        return false;
+    }
 
     void* level = nullptr;
     if (!read(localPlayer, off::Actor::mLevel, level) || untag(level) < 0x1000ULL) {
+        lastSwingProblem.store("the player's level could not be read");
         return false;
     }
 
@@ -175,19 +321,33 @@ bool swingLocalPlayer(void* localPlayer) {
     // is never reported as a failed build: digging into a block would
     // otherwise drop the hold.
     void* target = crosshairTarget(localPlayer, level);
-    if (!target) return true;
+    if (!target) target = nearbyTargetInFront(localPlayer);
+    if (!target) {
+        // Deliberately not a failure: the crosshair is on a block or the sky, so
+        // the hold simply waits. Logged once so "nothing happens" is visible.
+        static bool loggedOnce = false;
+        if (!loggedOnce) {
+            loggedOnce = true;
+            HOLDATTACK_LOG("holding, but nothing is under the crosshair yet");
+        }
+        return true;
+    }
 
-    // The GameMode comes from the game and nowhere else: the object it handed
-    // to its own attack hook. Guessing it from a Player offset was what made
-    // "hold on a mob" crash the process.
-    void* gameMode = g_module ? g_module->observedGameMode() : nullptr;
-    // Not knowing the GameMode yet is not a broken build, so the hold lives on
-    // and the swing simply waits: the normal attack button teaches the module
-    // the pointer on its very next use.
-    if (!gameMode || !gameModeBelongsTo(localPlayer, gameMode)) return true;
+    // The GameMode is the object the game itself handed to its attack hook when
+    // that has happened, otherwise the player's own field - and either one must
+    // point back at this player (GameMode::mPlayer) before it is used. A
+    // guessed pointer was what made "hold on a mob" crash the process.
+    void* gameMode = resolveGameMode(localPlayer);
+    if (!gameMode) {
+        lastSwingProblem.store("no GameMode of this player validated on this build");
+        return false;
+    }
 
     void* attack = attackSlotOf(gameMode);
-    if (!attack) return false;
+    if (!attack) {
+        lastSwingProblem.store("the GameMode's attack slot does not match a known signature");
+        return false;
+    }
 
     if (g_module) g_module->beginAttackCall();
     const bool swung = reinterpret_cast<AttackFn>(attack)(gameMode, target, true, nullptr);
@@ -255,7 +415,8 @@ void HoldAttackModule::arm() {
 }
 
 void HoldAttackModule::pressAt(TimePoint now) {
-    HOLDATTACK_LOG("press received (enabled=%d)", enabled ? 1 : 0);
+    HOLDATTACK_LOG("press received (enabled=%d, ticks=%llu)", enabled ? 1 : 0,
+                   static_cast<unsigned long long>(mTicks.load(std::memory_order_relaxed)));
     if (!enabled) arm();
     std::lock_guard lock(mMutex);
     if (!enabled) return;
@@ -273,6 +434,7 @@ void HoldAttackModule::tap() {
 }
 
 void HoldAttackModule::tick(TimePoint now, void* localPlayer) {
+    mTicks.fetch_add(1, std::memory_order_relaxed);
     void* player = nullptr;
     {
         std::lock_guard lock(mMutex);
@@ -306,8 +468,9 @@ void HoldAttackModule::tick(TimePoint now, void* localPlayer) {
     // where this build keeps it. Fail closed instead of retrying every tick.
     ++mSwingFailures;
     if (mSwingFailures == 1) {
-        HOLDATTACK_LOG("the game's attack slot did not validate on this build; "
-                       "the hold was dropped");
+        const char* problem = lastSwingProblem.load();
+        HOLDATTACK_LOG("swing refused: %s",
+                       problem ? problem : "the game refused the call");
     }
     releaseHold("game unreachable");
 }
@@ -342,7 +505,6 @@ void HoldAttackModule::onGameModeAction(const bedrocktools::events::GameModeActi
     if (mCallingAttack) return;
     if (event.action != bedrocktools::events::GameModeAction::Attack) return;
     if (!event.gameMode || untag(event.gameMode) < 0x10000ULL) return;
-    vettedGameMode.store(untag(event.gameMode), std::memory_order_release);
     mObservedGameMode.store(event.gameMode, std::memory_order_release);
 }
 

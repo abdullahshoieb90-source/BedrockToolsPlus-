@@ -362,6 +362,9 @@ bool shouldResolveSignature(SignatureId id) noexcept {
         // The actor under the crosshair, which is what gets attacked.
         case SignatureId::LevelGetHitResult:
         case SignatureId::HitResultGetEntity:
+        // The fallback that finds the actor in front when the hit result names
+        // a block instead of the mob standing behind it.
+        case SignatureId::ActorFetchNearbyActorsSorted:
             return true;
         default:
             return false;
