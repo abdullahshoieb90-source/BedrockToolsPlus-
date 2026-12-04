@@ -78,13 +78,32 @@ Read-only analysis of the Drive copy (`Minecraft_1.26.66_libminecraftpe`), reass
 
 ## Not implemented (and why)
 
-* **Particle budgets, cloud / weather pass skipping** — no hook point has been identified for either
-  yet; both need more reverse engineering before they can be added safely.
+* **Cloud / weather pass skipping** — no hook point has been identified yet; it needs more reverse
+  engineering before it can be added safely.
 * **Chunk mesh rebuild budgeting, render distance override, cheaper lighting** (Tier 2) — the
   signatures exist (`RenderChunkBuilderBuild`, `RenderChunkCoordinatorSetAllDirty`, ...), but the
   scheduling semantics are not understood well enough to change them without risking visible holes
   or stutter.
 * **`RenderPotionEffects`** still has no signature definition (independent of this work).
+
+## Added after the first release
+
+* **Entity budget, Auto Performance, FPS cap** (`sodium_adaptive.hpp`) — no new hook: the budget
+  is a second distance limit applied inside the dispatcher detour, the frame cap sleeps in
+  `onFrame`, and the controller only moves the distance limit and the budget.
+* **Particle density** (`sodium_particles.hpp`) — two new hook points, both render passes that are
+  handed a list of what to draw and only read it:
+  * `ParticleEngine::render` at `0xb0ca158` (`ParticleEngineRender`), called from the two particle
+    lambdas in `RenderLevel` (`0xb7f5744`, `0xb7f5758`) and one more lambda (`0xb7f69c4`). It walks
+    `[engine+0x00, engine+0x08)`, 0x38-byte entries whose first word is the particle pointer, and
+    reads one more pointer at `engine+0x28`.
+  * The particle system's inner render pass at `0xb05d2dc` (`ParticleSystemRender`), called once
+    from `0xb060ed4`. `list+0x10` is the batch, `batch+0x00` the owner of the index array, and
+    `[owner+0x18, owner+0x20)` the array of 8-byte pool indices (`pool + index * 0xb4`); the pass
+    reads the first index before it starts looping and adds `(end - begin) >> 3` to a statistics
+    counter.
+  * The module copies the particles it keeps and calls the original with a copy of the list header,
+    so no game memory is written.
 
 ## Known limits
 
