@@ -354,6 +354,8 @@ bool shouldResolveSignature(SignatureId id) noexcept {
         case SignatureId::ContainerScreenControllerDtor:
         case SignatureId::ChatScreenOpen:
         case SignatureId::ChatScreenDtor:
+        // The hook the module takes the GameMode object from.
+        case SignatureId::GameModeAttackInternal:
         // Validating the GameMode the attack is invoked on.
         case SignatureId::GameModeAttack:
         case SignatureId::SurvivalModeAttack:

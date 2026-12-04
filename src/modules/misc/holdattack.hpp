@@ -2,9 +2,11 @@
 
 #include "../Module.hpp"
 #include "holdattack_logic.hpp"
+#include <bedrocktools/events/GameModeActionEvent.hpp>
 
 #include <pl/ModMenu.hpp>
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <mutex>
@@ -90,6 +92,21 @@ public:
     std::uint64_t swingFailures() const noexcept;
     bool screenButtonRegistered() const noexcept;
 
+    // Records the GameMode object the game passes to its own attack hook. The
+    // module subscribes to this event, so it never has to guess the pointer.
+    void onGameModeAction(const bedrocktools::events::GameModeActionEvent& event);
+
+    // The GameMode the game itself handed to its attack hook, or null before
+    // the player has swung once in this session.
+    void* observedGameMode() const noexcept {
+        return mObservedGameMode.load(std::memory_order_acquire);
+    }
+
+    // Brackets this module's own attack() call so the resulting Attack event is
+    // not recorded as a fresh observation of the game mode.
+    void beginAttackCall() noexcept { mCallingAttack = true; }
+    void endAttackCall() noexcept { mCallingAttack = false; }
+
 private:
     void tick(holdattack::TimePoint now, void* localPlayer);
     // Pressing the keycap is itself the request to use the module, so a press
@@ -104,6 +121,14 @@ private:
     std::uint64_t mSwingFailures = 0;
 
     SwingFn mSwing;
+    // The GameMode object the game itself handed to its attack hook. Calling
+    // the attack routine through it is the only path that is known to work on
+    // this build; looking the pointer up from the player by offset found a
+    // stale object and crashed the process when a mob was under the crosshair.
+    std::atomic<void*> mObservedGameMode{nullptr};
+    // Set while this module calls attack() itself, so the game's own Attack
+    // event (published from the hook) is not mistaken for a fresh observation.
+    bool mCallingAttack = false;
     bool m_buttonRegistered = false;
     bool m_appliedButtonVisible = false;
     bool m_appliedOnce = false;

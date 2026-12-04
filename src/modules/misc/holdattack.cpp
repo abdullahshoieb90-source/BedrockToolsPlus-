@@ -10,6 +10,7 @@
 #include <bedrocktools/sdk/Offsets.hpp>
 #include <bedrocktools/sdk/SafeMemory.hpp>
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -41,68 +42,78 @@ constexpr const char* kDisplayName = "Hold Attack";
 // layout the project's other game-mode hooks are pinned to.
 constexpr std::size_t kAttackVTableSlot = 16;
 
+// The GameMode object the game itself handed to its attack hook. Remembered so
+// it survives a Player layout change: it is a live object of the right class by
+// construction, unlike one read out of the Player at an offset.
+std::atomic<std::uintptr_t> vettedGameMode{0};
+
 using AttackFn = bool (*)(void* gameMode, void* target, bool playPredictiveSound,
                           const void* hitPosition);
 
 HoldAttackModule* g_module = nullptr;
 
-// The three Player fields the game-mode pointer has ever lived at. Each is
-// validated before use, so a shifted layout reads as "unknown" instead of a
-// jump into random memory. Older positions stay as candidates for minor game
-// patches, the same way the Hit Range module treats them.
+// The Player fields the game-mode pointer has ever lived at. They are only a
+// sanity check on a pointer the game already handed us: nothing is ever read
+// through an offset and then called.
 constexpr std::size_t kGameModeOffsets[] = {
     off::Player::mGameMode,
     off::Player::mGameModeLegacy,
     off::Player::mGameModeAlt,
 };
 
-// Validates the player's GameMode pointer and its attack() slot. On success
-// `outAttack` is a code address inside the game library and `outGameMode` is
-// the mode object to call it on.
-void* validateGameMode(void* player, void*& outAttack) noexcept {
-    outAttack = nullptr;
-    if (!player || untag(player) < 0x10000ULL) return nullptr;
-
-    const std::uintptr_t survivalAttack = bedrocktools::memory::resolve(
-        bedrocktools::memory::SignatureId::SurvivalModeAttack);
-    const std::uintptr_t creativeAttack = bedrocktools::memory::resolve(
-        bedrocktools::memory::SignatureId::GameModeAttack);
-
+// True when `gameMode` is the object the game's own attack hook received, or
+// when the player's GameMode field still points at it.
+bool gameModeBelongsTo(void* player, void* gameMode) noexcept {
+    const auto address = untag(gameMode);
+    if (address == 0) return false;
+    if (address == vettedGameMode.load(std::memory_order_relaxed)) return true;
+    if (!player) return false;
     for (const auto offset : kGameModeOffsets) {
-        void* gameMode = nullptr;
-        if (!read(player, offset, gameMode)) continue;
-        if (untag(gameMode) < 0x10000ULL) continue;
-
-        void** vtable = nullptr;
-        if (!read(gameMode, 0, vtable) || untag(vtable) < 0x10000ULL) continue;
-
-        void* attack = nullptr;
-        if (!read(vtable, kAttackVTableSlot * sizeof(void*), attack)) continue;
-        if (!attack || !isGameCode(attack)) continue;
-
-        // When a signature is available it must agree, which rejects a stale
-        // pointer whose slot happens to hold some other code. Without one, the
-        // executable-mapping check above is the only gate.
-        const auto attackAddress = untag(attack);
-        if (survivalAttack && attackAddress != survivalAttack) continue;
-        if (!survivalAttack && creativeAttack && attackAddress != creativeAttack) continue;
-
-        outAttack = attack;
-        return gameMode;
+        void* candidate = nullptr;
+        if (read(player, offset, candidate) && untag(candidate) == address) {
+            vettedGameMode.store(address, std::memory_order_relaxed);
+            return true;
+        }
     }
-    return nullptr;
+    return false;
+}
+
+// The attack routine of the object, but only if `gameMode` is trusted and its
+// slot still holds game code that agrees with the resolved signature.
+void* attackSlotOf(void* gameMode) noexcept {
+    if (!gameMode || untag(gameMode) < 0x10000ULL) return nullptr;
+
+    void** vtable = nullptr;
+    if (!read(gameMode, 0, vtable) || untag(vtable) < 0x10000ULL) return nullptr;
+
+    void* attack = nullptr;
+    if (!read(vtable, kAttackVTableSlot * sizeof(void*), attack)) return nullptr;
+    if (!attack || !isGameCode(attack)) return nullptr;
+
+    const auto attackAddress = untag(attack);
+    const auto survivalAttack = bedrocktools::memory::resolve(
+        bedrocktools::memory::SignatureId::SurvivalModeAttack);
+    const auto creativeAttack = bedrocktools::memory::resolve(
+        bedrocktools::memory::SignatureId::GameModeAttack);
+    if (survivalAttack && attackAddress != survivalAttack) return nullptr;
+    if (!survivalAttack && creativeAttack && attackAddress != creativeAttack) return nullptr;
+    return attack;
 }
 
 // The actor the game's own hit result currently points at, or nullptr.
-void* crosshairTarget(void* player) noexcept {
+//
+// The entity pointer comes from the game's own accessor (HitResultGetEntity),
+// so it is the layout the running build uses - never a field this module reads
+// itself. It is still validated before anything is attacked with it: a live
+// actor of this level has the level pointer at Actor::mLevel. That read cannot
+// fault (it goes through process_vm_readv), so a stale hit result reads as "no
+// target" instead of becoming a call through a garbage pointer.
+void* crosshairTarget(void* player, void* level) noexcept {
     const auto levelGetHitResult = reinterpret_cast<void* (*)(void*)>(
         bedrocktools::memory::resolve(bedrocktools::memory::SignatureId::LevelGetHitResult));
     const auto hitResultGetEntity = reinterpret_cast<void* (*)(void*)>(
         bedrocktools::memory::resolve(bedrocktools::memory::SignatureId::HitResultGetEntity));
     if (!levelGetHitResult || !hitResultGetEntity) return nullptr;
-
-    void* level = nullptr;
-    if (!read(player, off::Actor::mLevel, level) || untag(level) < 0x1000ULL) return nullptr;
 
     void* hit = levelGetHitResult(level);
     if (!hit || untag(hit) < 0x1000ULL) return nullptr;
@@ -113,7 +124,16 @@ void* crosshairTarget(void* player) noexcept {
     }
 
     void* entity = hitResultGetEntity(hit);
-    if (!entity || entity == player || untag(entity) < 0x1000ULL) return nullptr;
+    const auto address = untag(entity);
+    if (address < 0x10000ULL || address % 8 != 0 || address == untag(player)) return nullptr;
+
+    // A live actor of this very level. Anything else is a stale or bogus
+    // pointer and is refused.
+    void* entityLevel = nullptr;
+    if (!read(entity, off::Actor::mLevel, entityLevel) || untag(entityLevel) != untag(level)) {
+        return nullptr;
+    }
+
     return entity;
 }
 
@@ -144,16 +164,35 @@ std::string attackKeycapSvg() {
 bool swingLocalPlayer(void* localPlayer) {
     if (!localPlayer || untag(localPlayer) < 0x10000ULL) return false;
 
-    void* attack = nullptr;
-    void* gameMode = validateGameMode(localPlayer, attack);
-    if (!gameMode || !attack) return false;
+    void* level = nullptr;
+    if (!read(localPlayer, off::Actor::mLevel, level) || untag(level) < 0x1000ULL) {
+        return false;
+    }
 
     // No target under the crosshair: the hold stays alive (the player may be
     // strafing onto a mob) but nothing is swung, so a held button does not
-    // clang against the wall in front of it.
-    void* target = crosshairTarget(localPlayer);
+    // clang against the wall in front of it. This also means a missing target
+    // is never reported as a failed build: digging into a block would
+    // otherwise drop the hold.
+    void* target = crosshairTarget(localPlayer, level);
     if (!target) return true;
-    return reinterpret_cast<AttackFn>(attack)(gameMode, target, true, nullptr);
+
+    // The GameMode comes from the game and nowhere else: the object it handed
+    // to its own attack hook. Guessing it from a Player offset was what made
+    // "hold on a mob" crash the process.
+    void* gameMode = g_module ? g_module->observedGameMode() : nullptr;
+    // Not knowing the GameMode yet is not a broken build, so the hold lives on
+    // and the swing simply waits: the normal attack button teaches the module
+    // the pointer on its very next use.
+    if (!gameMode || !gameModeBelongsTo(localPlayer, gameMode)) return true;
+
+    void* attack = attackSlotOf(gameMode);
+    if (!attack) return false;
+
+    if (g_module) g_module->beginAttackCall();
+    const bool swung = reinterpret_cast<AttackFn>(attack)(gameMode, target, true, nullptr);
+    if (g_module) g_module->endAttackCall();
+    return swung;
 }
 
 // ---------------------------------------------------------------------------
@@ -188,6 +227,14 @@ void HoldAttackModule::onInit() {
     bus().subscribe<ScreenStateEvent>([this](const auto& event) {
         if (g_module != this) return;
         if (event.phase == ScreenPhase::Opened) releaseHold("screen opened");
+    });
+    // The game's own attack hook publishes its GameMode object here, which is
+    // the only pointer this module may ever call attack() on: it is a live
+    // object of the right class by construction, unlike one read out of the
+    // Player at an offset that a game update can move.
+    bus().subscribe<GameModeActionEvent>([this](auto& event) {
+        if (g_module != this) return;
+        onGameModeAction(event);
     });
     syncScreenButton();
 }
@@ -259,7 +306,8 @@ void HoldAttackModule::tick(TimePoint now, void* localPlayer) {
     // where this build keeps it. Fail closed instead of retrying every tick.
     ++mSwingFailures;
     if (mSwingFailures == 1) {
-        HOLDATTACK_LOG("could not reach the game's attack slot; the hold was dropped");
+        HOLDATTACK_LOG("the game's attack slot did not validate on this build; "
+                       "the hold was dropped");
     }
     releaseHold("game unreachable");
 }
@@ -287,6 +335,15 @@ std::uint64_t HoldAttackModule::swingAttempts() const noexcept {
 std::uint64_t HoldAttackModule::swingFailures() const noexcept {
     std::lock_guard lock(mMutex);
     return mSwingFailures;
+}
+
+void HoldAttackModule::onGameModeAction(const bedrocktools::events::GameModeActionEvent& event) {
+    // This module's own swing arrives here too; it is not an observation.
+    if (mCallingAttack) return;
+    if (event.action != bedrocktools::events::GameModeAction::Attack) return;
+    if (!event.gameMode || untag(event.gameMode) < 0x10000ULL) return;
+    vettedGameMode.store(untag(event.gameMode), std::memory_order_release);
+    mObservedGameMode.store(event.gameMode, std::memory_order_release);
 }
 
 void HoldAttackModule::onButtonEvent(pl::modmenu::ButtonEvent event, float value) {

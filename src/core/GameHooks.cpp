@@ -7,9 +7,10 @@
 #if !defined(BEDROCKTOOLS_TRAJECTORY_ONLY) && !defined(BEDROCKTOOLS_ITEMHIGHLIGHTER_ONLY) && !defined(BEDROCKTOOLS_AUTOBOW_ONLY) && !defined(BEDROCKTOOLS_IMMERSIVEPORTALS_ONLY) && !defined(BEDROCKTOOLS_AUTOARMOR_ONLY) && !defined(BEDROCKTOOLS_CHESTSTEALER_ONLY) && !defined(BEDROCKTOOLS_HOLDATTACK_ONLY)
 #include <EGL/egl.h>
 #endif
-#if !defined(BEDROCKTOOLS_TRAJECTORY_ONLY) && !defined(BEDROCKTOOLS_ITEMHIGHLIGHTER_ONLY) && !defined(BEDROCKTOOLS_AUTOBOW_ONLY) && !defined(BEDROCKTOOLS_BETTERF3_ONLY) && !defined(BEDROCKTOOLS_IMMERSIVEPORTALS_ONLY) && !defined(BEDROCKTOOLS_AUTOARMOR_ONLY) && !defined(BEDROCKTOOLS_HOLDATTACK_ONLY)
+// ShulkerPreview lives in UI.hpp and the attack detour needs nothing else, so
+// both headers are pulled in for every pack that compiles this file.
 #include <bedrocktools/sdk/offsets/UI.hpp>
-#endif
+#include <bedrocktools/sdk/offsets/World.hpp>
 #include <array>
 #include <atomic>
 #include <cstddef>
@@ -101,7 +102,6 @@ UseItemOnFn gameModeUseItemOnOriginal = nullptr;
 UseItemOnFn survivalModeUseItemOnOriginal = nullptr;
 InteractFn gameModeInteractOriginal = nullptr;
 InteractFn survivalModeInteractOriginal = nullptr;
-AttackFn gameModeAttackOriginal = nullptr;
 thread_local std::uint32_t gameModeActionDepth = 0;
 
 class GameModeActionScope {
@@ -141,7 +141,17 @@ bool itemStackHasItem(const void* itemStack) {
     if (!counter) return false;
     return *reinterpret_cast<void* const*>(counter) != nullptr;
 }
+#endif
 
+// The attack hook is shared by the full pack and the Hold Attack pack: the
+// latter needs the GameMode object the game itself uses, and this hook is where
+// the game hands it over. Nothing else from the interaction block is required.
+#if !defined(BEDROCKTOOLS_TRAJECTORY_ONLY) && !defined(BEDROCKTOOLS_ITEMHIGHLIGHTER_ONLY) && !defined(BEDROCKTOOLS_AUTOBOW_ONLY) && !defined(BEDROCKTOOLS_BETTERF3_ONLY) && !defined(BEDROCKTOOLS_IMMERSIVEPORTALS_ONLY) && !defined(BEDROCKTOOLS_AUTOARMOR_ONLY)
+using AttackFn = bool(*)(void*, void*, bool, const void*);
+AttackFn gameModeAttackOriginal = nullptr;
+#endif
+
+#if !defined(BEDROCKTOOLS_TRAJECTORY_ONLY) && !defined(BEDROCKTOOLS_ITEMHIGHLIGHTER_ONLY) && !defined(BEDROCKTOOLS_AUTOBOW_ONLY) && !defined(BEDROCKTOOLS_BETTERF3_ONLY) && !defined(BEDROCKTOOLS_IMMERSIVEPORTALS_ONLY) && !defined(BEDROCKTOOLS_AUTOARMOR_ONLY)
 AttackKind attackKindFor(void* gameMode) {
     if (!gameMode) return AttackKind::GameMode;
     const auto survivalAttack = bedrocktools::memory::resolve(SignatureId::SurvivalModeAttack);
@@ -150,6 +160,20 @@ AttackKind attackKindFor(void* gameMode) {
     if (!vtable) return AttackKind::GameMode;
     return reinterpret_cast<std::uintptr_t>(vtable[16]) == survivalAttack ? AttackKind::SurvivalMode : AttackKind::GameMode;
 }
+
+bool gameModeAttackDetour(void* gameMode, void* target, bool playPredictiveSound, const void* hitPosition) {
+    const AttackKind kind = attackKindFor(gameMode);
+    const GameModeType modeKind = kind == AttackKind::SurvivalMode ? GameModeType::SurvivalMode : GameModeType::GameMode;
+    // One event and no block position, so the Hold Attack pack (which compiles
+    // this without the interaction machinery) needs no scope helper.
+    GameModeActionEvent actionEvent{modeKind, GameModeAction::Attack, gameMode};
+    bus().publish(actionEvent);
+    AttackEvent attackEvent{kind, gameMode, reinterpret_cast<bedrocktools::sdk::Actor*>(target), reinterpret_cast<void*>(static_cast<std::uintptr_t>(playPredictiveSound)), const_cast<void*>(hitPosition)};
+    bus().publish(attackEvent);
+    if (attackEvent.cancelled()) return false;
+    return gameModeAttackOriginal ? gameModeAttackOriginal(gameMode, target, playPredictiveSound, hitPosition) : false;
+}
+
 #endif
 
 void tickDetour(void* actor) {
@@ -253,16 +277,6 @@ bool survivalModeInteractDetour(void* gameMode, void* target, const void* locati
     return result;
 }
 
-bool gameModeAttackDetour(void* gameMode, void* target, bool playPredictiveSound, const void* hitPosition) {
-    const AttackKind kind = attackKindFor(gameMode);
-    const GameModeType modeKind = kind == AttackKind::SurvivalMode ? GameModeType::SurvivalMode : GameModeType::GameMode;
-    GameModeActionScope scope{modeKind, gameMode};
-    scope.publish(GameModeAction::Attack);
-    AttackEvent event{kind, gameMode, reinterpret_cast<bedrocktools::sdk::Actor*>(target), reinterpret_cast<void*>(static_cast<std::uintptr_t>(playPredictiveSound)), const_cast<void*>(hitPosition)};
-    bus().publish(event);
-    if (event.cancelled()) return false;
-    return gameModeAttackOriginal ? gameModeAttackOriginal(gameMode, target, playPredictiveSound, hitPosition) : false;
-}
 #endif
 
 #if !defined(BEDROCKTOOLS_TRAJECTORY_ONLY) && !defined(BEDROCKTOOLS_IMMERSIVEPORTALS_ONLY) && !defined(BEDROCKTOOLS_AUTOARMOR_ONLY)
@@ -369,8 +383,11 @@ bool install() {
     hookSignature(SignatureId::ClientInstanceUpdate, reinterpret_cast<void*>(clientUpdateDetour), &clientUpdateOriginal);
     installed = tickOriginal != nullptr && clientUpdateOriginal != nullptr;
 #elif defined(BEDROCKTOOLS_HOLDATTACK_ONLY)
-    // The swing runs on the player tick and needs the client instance to know
-    // when a container or the chat is open. Nothing is drawn, so no EGL.
+    // The swing runs on the player tick, and the attack hook publishes the
+    // GameMode object the game itself uses - the only pointer this pack ever
+    // calls attack() on, so it never has to guess it from an offset. Nothing is
+    // drawn, so no EGL.
+    hookSignature(SignatureId::GameModeAttackInternal, reinterpret_cast<void*>(gameModeAttackDetour), &gameModeAttackOriginal);
     hookSignature(SignatureId::ClientInstanceUpdate, reinterpret_cast<void*>(clientUpdateDetour), &clientUpdateOriginal);
     installed = tickOriginal != nullptr && clientUpdateOriginal != nullptr;
 #elif defined(BEDROCKTOOLS_BETTERF3_ONLY)

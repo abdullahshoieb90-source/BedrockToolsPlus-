@@ -336,6 +336,47 @@ void testStandaloneModuleId() {
     std::cout << "[PASS] the module id matches the pack it is built into\n";
 }
 
+void testGameModeIsObservedNotGuessed() {
+    // The crash this guards against: the module used to read the GameMode
+    // pointer out of the Player at a hard-coded offset and call attack() on it.
+    // On a build where that field moved, the pointer was garbage and attacking
+    // a mob took the process down. Now the only GameMode the module will use is
+    // the one the game itself hands to its attack hook.
+    SwingSpy spy;
+    HoldAttackModule mod(spy.function());
+    mod.onInit();
+
+    // Nothing observed yet: a press must not swing.
+    assert(mod.observedGameMode() == nullptr);
+
+    // A non-attack action is not an observation.
+    bedrocktools::events::GameModeActionEvent destroy(
+        bedrocktools::events::GameModeType::SurvivalMode,
+        bedrocktools::events::GameModeAction::StartDestroyBlock, reinterpret_cast<void*>(0x10000));
+    mod.onGameModeAction(destroy);
+    assert(mod.observedGameMode() == nullptr);
+
+    // The game's own attack hands over the object.
+    void* gameMode = reinterpret_cast<void*>(0x20000);
+    bedrocktools::events::GameModeActionEvent attack(
+        bedrocktools::events::GameModeType::SurvivalMode,
+        bedrocktools::events::GameModeAction::Attack, gameMode);
+    mod.onGameModeAction(attack);
+    assert(mod.observedGameMode() == gameMode);
+
+    // While this module is the caller, the event it caused is not a fresh
+    // observation (that would let it re-learn a pointer it just used).
+    mod.beginAttackCall();
+    bedrocktools::events::GameModeActionEvent echo(
+        bedrocktools::events::GameModeType::SurvivalMode,
+        bedrocktools::events::GameModeAction::Attack, reinterpret_cast<void*>(0x30000));
+    mod.onGameModeAction(echo);
+    assert(mod.observedGameMode() == gameMode);
+    mod.endAttackCall();
+
+    std::cout << "[PASS] the GameMode comes from the game's own attack hook\n";
+}
+
 void testIntervalClamp() {
     assert(holdattack::clampInterval(0) == holdattack::minIntervalMs);
     assert(holdattack::clampInterval(-40) == holdattack::minIntervalMs);
@@ -348,6 +389,7 @@ void testIntervalClamp() {
 
 int main() {
     testIntervalClamp();
+    testGameModeIsObservedNotGuessed();
     testStandaloneModuleId();
     testTapSwingsOnceAndDoesNotRepeat();
     testHoldRepeatsAtTheConfiguredCadence();
