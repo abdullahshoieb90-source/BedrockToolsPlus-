@@ -341,6 +341,18 @@ void registerModulesWithLauncher() {
                     // Wings flap speed multiplier (Wings module).
                     minVal = 0.1f;
                     maxVal = 10.0f;
+                } else if (kLower.find("wavespeed") != std::string::npos) {
+                    // Cape wave speed multiplier (Cape module).
+                    minVal = 0.1f;
+                    maxVal = 10.0f;
+                } else if (kLower.find("waveheight") != std::string::npos) {
+                    // Cape wave height in blocks (Cape module).
+                    minVal = 0.1f;
+                    maxVal = 2.0f;
+                } else if (kLower.find("windsway") != std::string::npos) {
+                    // Cape wind sway strength (Cape module).
+                    minVal = 0.0f;
+                    maxVal = 5.0f;
                 } else if (kLower.find("speed") != std::string::npos || kLower.find("strength") != std::string::npos) {
                     minVal = 0.05f;
                     maxVal = 1.0f;
