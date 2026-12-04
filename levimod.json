@@ -3,7 +3,8 @@
   "id": "bedrocktoolsplus",
   "version": "1.5.9",
   "minecraft_versions": [
-    "1.26.60.X"
+    "1.26.60.X",
+    "1.26.66.X"
   ],
   "info": {
     "name": "BedrockToolsPlus",

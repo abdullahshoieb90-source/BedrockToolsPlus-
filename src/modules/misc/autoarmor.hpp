@@ -21,6 +21,10 @@ public:
     bool restoreHotbarSlot = true;
     bool equipWhileUsingItem = false;
     bool preferThorns = true;
+    bool cleanUpArmor = false;
+    int disposalScope = static_cast<int>(bedrocktools::autoarmor::DisposalScope::SessionLoot);
+    bool keepEnchantedArmor = true;
+    bool showScreenButton = true;
 
     AutoArmorModule();
     ~AutoArmorModule() override;
@@ -29,6 +33,7 @@ public:
     void onEnable() override;
     void onDisable() override;
     bool onMenuConfigChanged(std::string_view key, std::string_view value) override;
+    void onMenuRegistered() override;
     void saveConfig(nlohmann::json& j) override;
     void loadConfig(const nlohmann::json& j) override;
 
@@ -40,9 +45,15 @@ public:
     void onContainerLeave(void* screenController);
     void onScreenState(bool isContainer, bool opened, void* controller);
 
+    // Re-applies the floating keycap so it shows the module's current state.
+    // Public so a host test can drive it without a launcher.
+    void syncScreenButton();
+    bool screenButtonRegistered() const noexcept;
+
     bool isContainerOpen() const noexcept;
     bool isChatOpen() const noexcept;
     std::uint64_t equipCount() const noexcept;
+    std::uint64_t disposeCount() const noexcept;
 
     // Test seams (unused in production Android builds).
     using ClockFn = std::uint64_t (*)();
@@ -58,6 +69,12 @@ private:
     mutable std::mutex m_configMutex;
     std::atomic<bool> m_initialized{false};
     std::atomic<std::uint64_t> m_equipCount{0};
+    std::atomic<std::uint64_t> m_disposeCount{0};
+
+    // Last state pushed to the launcher, so a toggle that arrives through both
+    // the button handler and onEnable()/onDisable() only rebuilds once.
+    std::atomic<bool> m_buttonRegistered{false};
+    std::atomic<int> m_buttonAppliedState{-1};
 };
 
 extern AutoArmorModule* g_autoArmorMod;

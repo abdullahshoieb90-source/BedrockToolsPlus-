@@ -5,6 +5,9 @@
 #if defined(BEDROCKTOOLS_ITEMHIGHLIGHTER_ONLY)
 #include "visual/itemhighlighter.hpp"
 #endif
+#if defined(BEDROCKTOOLS_AUTOBOW_ONLY)
+#include "misc/autobow.hpp"
+#endif
 #if defined(BEDROCKTOOLS_BETTERF3_ONLY)
 #include "hud/betterf3.hpp"
 #endif
@@ -14,7 +17,10 @@
 #if defined(BEDROCKTOOLS_AUTOARMOR_ONLY)
 #include "misc/autoarmor.hpp"
 #endif
-#if !defined(BEDROCKTOOLS_TRAJECTORY_ONLY) && !defined(BEDROCKTOOLS_ITEMHIGHLIGHTER_ONLY) && !defined(BEDROCKTOOLS_BETTERF3_ONLY) && !defined(BEDROCKTOOLS_IMMERSIVEPORTALS_ONLY) && !defined(BEDROCKTOOLS_AUTOARMOR_ONLY)
+#if defined(BEDROCKTOOLS_CHESTSTEALER_ONLY)
+#include "player/cheststealer.hpp"
+#endif
+#if !defined(BEDROCKTOOLS_TRAJECTORY_ONLY) && !defined(BEDROCKTOOLS_ITEMHIGHLIGHTER_ONLY) && !defined(BEDROCKTOOLS_AUTOBOW_ONLY) && !defined(BEDROCKTOOLS_BETTERF3_ONLY) && !defined(BEDROCKTOOLS_IMMERSIVEPORTALS_ONLY) && !defined(BEDROCKTOOLS_AUTOARMOR_ONLY) && !defined(BEDROCKTOOLS_CHESTSTEALER_ONLY)
 #include "misc/hitsound.hpp"
 #include "hud/effectdisplay.hpp"
 #include "visual/hitbox.hpp"
@@ -24,7 +30,6 @@
 #include "visual/hitrange.hpp"
 #include "misc/commentkey.hpp"
 #include "misc/commandhotkey.hpp"
-#include "misc/autobow.hpp"
 #ifdef BEDROCKTOOLS_CHEST_DIAGNOSTICS
 #include "misc/chest_diagnostics.hpp"
 #endif
@@ -89,7 +94,7 @@ bool ModuleRegistry::keybindBlocked() const {
 void registerAllModules() {
     auto& registry = ModuleRegistry::get();
     if (!registry.modules().empty()) return;
-#if !defined(BEDROCKTOOLS_TRAJECTORY_ONLY) && !defined(BEDROCKTOOLS_ITEMHIGHLIGHTER_ONLY) && !defined(BEDROCKTOOLS_BETTERF3_ONLY) && !defined(BEDROCKTOOLS_IMMERSIVEPORTALS_ONLY) && !defined(BEDROCKTOOLS_AUTOARMOR_ONLY)
+#if !defined(BEDROCKTOOLS_TRAJECTORY_ONLY) && !defined(BEDROCKTOOLS_ITEMHIGHLIGHTER_ONLY) && !defined(BEDROCKTOOLS_AUTOBOW_ONLY) && !defined(BEDROCKTOOLS_BETTERF3_ONLY) && !defined(BEDROCKTOOLS_IMMERSIVEPORTALS_ONLY) && !defined(BEDROCKTOOLS_AUTOARMOR_ONLY) && !defined(BEDROCKTOOLS_CHESTSTEALER_ONLY)
     registry.emplace<HitSoundModule>();
     registry.emplace<EffectDisplayModule>();
     registry.emplace<HitboxModule>();
@@ -111,9 +116,6 @@ void registerAllModules() {
 #if defined(BEDROCKTOOLS_TRAJECTORY_ONLY)
     registry.emplace<ProjectileTrajectoryModule>();
 #endif
-#if !defined(BEDROCKTOOLS_TRAJECTORY_ONLY) && !defined(BEDROCKTOOLS_ITEMHIGHLIGHTER_ONLY) && !defined(BEDROCKTOOLS_BETTERF3_ONLY) && !defined(BEDROCKTOOLS_IMMERSIVEPORTALS_ONLY) && !defined(BEDROCKTOOLS_AUTOARMOR_ONLY)
-    registry.emplace<AutoBowModule>();
-#endif
 #if defined(BEDROCKTOOLS_ITEMHIGHLIGHTER_ONLY)
     registry.emplace<ItemHighlighterModule>();
 #endif
@@ -125,5 +127,11 @@ void registerAllModules() {
 #endif
 #if defined(BEDROCKTOOLS_AUTOARMOR_ONLY)
     registry.emplace<AutoArmorModule>();
+#endif
+#if defined(BEDROCKTOOLS_CHESTSTEALER_ONLY)
+    registry.emplace<ChestStealerModule>();
+#endif
+#if defined(BEDROCKTOOLS_AUTOBOW_ONLY)
+    registry.emplace<AutoBowModule>();
 #endif
 }

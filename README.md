@@ -15,7 +15,7 @@ The source is public so people can study how a real LeviLauncher mod is structur
 ## Features
 
 - Native C++20 mod built for LeviLauncher and Preloader
-- 13 configurable modules
+- 13 configurable modules in the main pack, plus single-module packs built from the same tree
 - Public headers for Minecraft wrappers, offsets, signatures, and utilities
 - Typed event system with runtime subscriptions for other native mods
 - LeviLauncher mod-menu integration and persistent configuration
@@ -28,6 +28,28 @@ The source is public so people can study how a real LeviLauncher mod is structur
 **HUD:** Effect Display, Crosshair, Inventory HUD, Armor
 
 **Misc:** Hit Sound, CommentKey, Command Hotkey
+
+### Standalone packs
+
+Some modules are not part of `BedrockToolsPlus.levipack` at all: they are built from the same source tree into their own single-module package, so they can be installed on their own without the rest. Each one is a separate target in `xmake.lua` and a separate artifact of the build workflow.
+
+| Pack | Module |
+|---|---|
+| `ChestStealer.levipack` | Chest Stealer |
+| `AutoBow.levipack` | Auto Bow |
+| `AutoArmor.levipack` | Auto Armor |
+| `BetterF3.levipack` | Better F3 |
+| `TrajectoryPreview.levipack` | Trajectory Preview |
+| `ItemHighlighter.levipack` | Item Highlighter |
+| `ImmersivePortals.levipack` | Immersive Portals |
+
+A standalone pack carries only the hooks its own module needs, keeps its settings in its own `config.json` (for example `/sdcard/games/ChestStealer/config.json`), and shows up as its own entry in the launcher's mod list — it does not add anything to the BedrockToolsPlus menu.
+
+### On-screen buttons
+
+**Auto Armor**, **Chest Stealer** and **Auto Bow** each draw a floating keycap, the way Better F3 does, because none of them has an overlay of its own: without a button the only way to switch one off mid-game is to leave the world and open the mod menu. Tapping it toggles the module; the keycap is grey while the module is off and green while it is on, so the state can be read at a glance. Each one carries its own glyph (a chestplate, a chest, a bow) so three installed packs are told apart, and each can be moved in the HUD Editor or hidden with its **Show Screen Button** setting (on by default).
+
+The keycap always shows the module's real state, including a toggle made from the mod menu or a keybind. It has to work that way round: the launcher owns the on/off state of a `Toggle`-behaviour button and offers no way to push a state into it, and it also fires a "switched off" event whenever such a button's overlay is merely hidden — which would turn the module off behind the player's back. These buttons are therefore plain `Click` buttons whose artwork the module re-registers whenever its state changes.
 
 ## Hitbox
 
@@ -146,18 +168,109 @@ The **Hit Sound** module plays a custom sound of your choice every time you land
 
 The sound is a purely client-side overlay: the victim's own hurt sound is not cancelled or replaced, and nothing is sent to the server. Files whose names contain a comma are ignored (the menu picker cannot represent them), and sounds that fail to decode on your device are simply skipped.
 
+## Chest Stealer
+
+Shipped as its own `ChestStealer.levipack` (entry `libChestStealer.so`); it is not included in `BedrockToolsPlus.levipack` and does not appear in that pack's module list. Install it from LeviLauncher's mod manager like any other pack — alongside BedrockToolsPlus if you want both.
+
+**Chest Stealer** empties the storage container you open into your inventory, one stack at a time, using the game's own quick-move (the same "auto place" a shift-click runs) instead of hand-built packets.
+
+- On a **dedicated server** the chest is usually opened by the server, not by your own click, so nothing identifies the block. The module then asks the screen itself — through the same byte-pattern lookups it reads and moves stacks with, never through a version-specific offset — whether it really binds a container grid, and runs under the 54-slot defensive cap if it does. A screen that is not a container (crafting table, anvil, trade screen) answers that question with the game's own "no such collection" object and is left alone.
+- A session otherwise starts when **you** use a storage block — chest, trapped chest, copper chest, ender chest, barrel, shulker box, hopper, dispenser or dropper — and the container screen that follows belongs to that block. Your own inventory, a crafting table, an anvil or a villager trade screen is never touched, and entity containers (chest boats, minecart chests) are left alone because they never go through a block interaction.
+- **Blocks**, **Armor**, **Tools & Weapons** and **Other** are independent toggles (all on by default), so any combination can be taken. **Delay** (1–1000 ms, 50 ms by default — one game tick) paces the moves; raise it on servers that rate-limit inventory transactions.
+- **Best Armor Only** (on by default) takes only the strongest piece of each armor slot: material first (leather … netherite, with an addon's own set ranking above the vanilla ones), then total durability, then the durability left. What a container showed and what it already handed over is remembered per container (its position and dimension), so reopening the same chest does not work its way down the leftovers — only a genuinely stronger find is taken. **Armor Upgrade Only** (off by default) additionally leaves behind anything that is not better than what you are already wearing. The worn set is read through the equipment component the Armor HUD already uses, so the comparison works on every build; when the armor container cannot be read at all, the rule leaves armor alone instead of treating "no answer" as "wearing nothing" and taking everything.
+- A floating keycap toggles the module from the HUD, so it can be switched off before opening a chest you do not want emptied; see [On-screen buttons](#on-screen-buttons).
+- **Auto Close** (on by default) closes the container once no item of the enabled categories is left. It asks the game's own container manager to close the screen first; that path is offset-derived, so on a build it was not read from the Back key takes over. The key goes to `MainActivity.nativeKeyHandler()` — the game's own key entry point, the one `Activity.dispatchKeyEvent()` itself calls — which is a native method and therefore usable from the game update thread, where a finished session asks to close. On Android's UI thread the full `dispatchKeyEvent()` path is preferred so the launcher's own override still sees the event. Nothing in either route reads an offset or calls a vtable slot.
+
+### Game builds
+
+Field offsets and vtable slot numbers are read out of one specific `libminecraftpe.so`. On another build the same number points at something else — and while *reading* a wrong offset only gives a wrong value, *calling* a wrong vtable slot jumps into whatever sits there and takes the game down. Chest Stealer therefore checks which build is running (`include/bedrocktools/sdk/GameBuild.hpp`) and only uses the layout-derived paths on a build whose layout was actually read, currently **1.26.60.x**. Every deduced code pointer is additionally required to be an executable address inside the game library before it is called.
+
+On any other build — including **1.26.66** — the module runs in a reduced mode instead of guessing:
+
+| | 1.26.60.x | other builds (e.g. 1.26.66) |
+|---|---|---|
+| Container size from the game's manager/model | yes | not read (no manager, model or map access) |
+| Slot bound | game's size, intersected with the block you opened | the block you opened only |
+| Server-opened / virtual screens with no block | allowed, bounded | allowed, bounded — the screen is asked whether it binds the container grid, with no offset involved |
+| Moving stacks (quick-move) and reading them | yes | yes — these are byte-pattern lookups, not offsets |
+| Durability in the armor comparison | yes | unknown (material and names still apply) |
+| Worn armor for **Armor Upgrade Only** | read from the equipment component | read the same way — the component is found by type, and the container walk checks its own bounds and stride |
+| Auto Close | game's own container manager | Back key into the game's own key handler |
+
+### Reading the log when nothing happens
+
+Everything the module decides is logged under the `ChestStealer` tag, so "it does nothing on servers" can be read instead of guessed:
+
+```
+adb logcat -s ChestStealer
+```
+
+| Line | When it appears | What it tells you |
+|---|---|---|
+| `armed: used storage block X Y Z …` | you right-clicked a storage block and the client ran its own interaction | the local path works. **No such line before a chest opens on a server means the server sent the screen itself** — there was no local interaction to arm the session |
+| `session: build … slots=N exact=… local block=… identified=…` | a session started | which build was detected, how many slots it may touch and whether that bound is proven |
+| `no session: <reason> \| build … armed=… local block slots=… manager bound=… native entry points=…` | a container screen was turned away | the exact gate that fired — see below |
+| `session end: … moves requested=R applied=A slots refused in a row=…` | the session finished | `R > 0, A = 0` means the module did its part and the **server refused every transfer**; that is a different problem from a session that never started |
+
+The reasons a screen is turned away:
+
+| Reason | Meaning |
+|---|---|
+| `module is off` | the toggle is off |
+| `another session is already running` | a second screen opened on top of the first |
+| `screen event carried no controller` | the game handed over no controller |
+| `manager holds no container collection: not the block that was used` | the screen that opened is not the block you clicked |
+| `server/virtual screen on an unverified build shows no container grid (or the container is empty)` | the screen is not a storage container at all (or it is empty, which costs nothing to skip) |
+| `manager holds no container collection and no block identified the screen` | not a storage container at all (crafting table, anvil, trade screen) |
+| `slot bound worked out to zero` | every bound that applied came out empty |
+
+Each session also logs the detected build and the slot bound, so a report of "it crashed" or "it does nothing" can be read instead of guessed. Supporting a new build properly means re-deriving the offsets for it and adding it to `kContainerAbiVerifiedBuilds` — listing a version in `levimod.json` does not make its layout verified.
+
+Limits worth knowing: every move is a *request*. The server decides whether it happens, so the module only treats a move as done when the container actually changed, skips a slot that refused, and ends the session once every matching slot has refused. The number of slots it touches is bounded by the container size the game reports when it can be read, and by a conservative cap when it cannot. Nothing is taken while the module is disabled, and closing the screen yourself ends the session immediately.
+
+The module's logic (categories, armor comparison and memory, bounded scanning, refusal handling, the Auto Close order and the reduced mode on an unverified build) is covered by `tests/cheststealer_test.cpp`, the build gate and memory guards by `tests/gamebuild_test.cpp`, and the Android key fallback by `tests/keyinjection_test.cpp`. Both run on the host; the native offsets they stand on still need a check against your game build.
+
+## Auto Armor
+
+Shipped as its own `AutoArmor.levipack` (entry `libAutoArmor.so`). It equips the best helmet, chestplate, leggings and boots it can find in your hotbar and inventory, and — when you ask it to — clears away the pieces that lost the comparison.
+
+- Equipping works both from the open inventory screen, through the game's own swap, and from the closed-screen hotbar path. Elytra, carved pumpkins and anything carrying Curse of Binding are left alone, and a piece below **Min Durability** is not worn.
+- A floating keycap toggles the module from the HUD; see [On-screen buttons](#on-screen-buttons).
+- **Clean Up Armor** (off by default) is the chest-raid companion: with a storage screen open, every armor piece that is clearly beaten by what you already wear is put **back into that open container**, so a chest run ends with the best set worn and no leftovers filling your inventory. The piece an upgrade just took off goes the same way.
+
+### What Clean Up Armor will and will not give away
+
+The rule is deliberately narrow — it hands items away, so every doubt resolves towards keeping them.
+
+| Guard | Behaviour |
+|---|---|
+| Only with a container open | It runs only on a storage screen that is open in front of you. With no screen, or on your own inventory, nothing is ever disposed of. |
+| Only this session's armor | By default (**Disposal Scope** = `This Chest Only`) only pieces that arrived during this visit — Chest Stealer's loot, armor you picked up yourself, plus the piece an upgrade just removed — may go. Armor you brought with you is never touched, and identical copies are counted, so if you walk in with two diamond chestplates and loot a third, only the third is in scope. Switch to `Any Weaker` to let it consider your whole inventory. |
+| Only a clear loss | The worn piece must beat the candidate by a real margin, not the hair's breadth that decides an upgrade. A near-tie is kept as a spare. |
+| Enchantments win | **Keep Enchanted Armor** (on by default) keeps anything with Mending, Thorns or Protection III and above, whatever its score. |
+| Only armor | Only a wearable armor piece is ever disposed of. Elytra, pumpkins, tools and blocks are not this rule's business. |
+| An unreadable worn set stops it | If the armor you are wearing cannot be read, nothing is given away — "no answer" never becomes "wearing nothing". |
+| A full chest stops it | With no free slot in the open container the piece stays in your inventory. The game answers "this slot is empty" and "there is no such slot" with the same object, so a slot is only used once it is proven to be inside the grid — an unproven one counts as full. |
+| Nothing is dropped on the ground | Phase 1 only moves items into the open container, using the game's own place/take calls. A true ground drop needs a vtable slot that has not been read from a real build, so it is not guessed. |
+
+It works on every storage screen, not only the ones whose container manager happens to be the base class: the screen is identified by the UI collections it actually carries rather than by its manager's exact subclass. One piece moves per tick, weakest first, and a piece the equip path is about to wear is skipped.
+
+"Arrived during this visit" is answered by Auto Armor itself: the first tick with a storage screen open records what you were already carrying, and anything beyond that record arrived here. That matters because the packs are separate libraries — `AutoArmor.levipack` and `ChestStealer.levipack` each carry their own copy of the shared ledger, so what Chest Stealer notes down is not visible to Auto Armor when the two are installed side by side. Deciding from its own observation also covers the armor you picked up by hand, which no ledger ever hears about. A piece Auto Armor hands back is immediately counted as yours again, so if Chest Stealer takes it out once more the two do not pass it between them; inside the combined build the shared ledger (`include/bedrocktools/sdk/ArmorLedger.hpp`) stops that on the other side too.
+
+The decision rules, the selection order and the ledger are covered on the host by `tests/autoarmor_test.cpp` and `tests/armorledger_test.cpp`. The shared on-screen keycap is covered by `tests/overlaytoggle_test.cpp`.
+
 ## System Requirements
 
 - Android 9 or newer
 - 64-bit ARM device (`arm64-v8a`)
 - [LeviLauncher](https://github.com/LiteLDev/LeviLaunchroid)
-- Minecraft Bedrock **1.26.50** (`1.26.50.4`) — the version declared in `levimod.json`; other builds may work but are untested
+- Minecraft Bedrock **1.26.60.x** — the build the offsets and signatures were derived from. `levimod.json` also declares **1.26.66.x**: the mod loads there, and Chest Stealer degrades to its reduced mode (see above) instead of calling into a layout nobody verified. Other modules still use 1.26.60 offsets on such a build and may misbehave
 
 ## Installation
 
 1. Install LeviLauncher.
-2. Download the latest `BedrockToolsPlus.levipack` release.
-3. Import the package from LeviLauncher's mod manager and enable it.
+2. Download the latest `BedrockToolsPlus.levipack` release, and any standalone pack you want (for example `ChestStealer.levipack`).
+3. Import the package(s) from LeviLauncher's mod manager and enable them.
 4. Launch Minecraft through LeviLauncher.
 
 ## Development Setup
@@ -175,7 +288,7 @@ xmake f -y -p android -a arm64-v8a -m release --ndk=/path/to/android-ndk-r28c
 xmake -y
 ```
 
-The release build produces `libBedrockToolsPlus.so` and `BedrockToolsPlus.levipack` in the xmake target directory.
+The release build produces `libBedrockToolsPlus.so` and `BedrockToolsPlus.levipack` in the xmake target directory, plus one `.so` and one `.levipack` per standalone target (`ChestStealer`, `AutoBow`, `AutoArmor`, `BetterF3`, `TrajectoryPreview`, `ItemHighlighter`, `ImmersivePortals`). Build a single one with `xmake -y ChestStealer`.
 
 Public SDK headers are under `include/bedrocktools`. Shared runtime code lives under `src/core`, while features are kept under `src/modules` by category. Minecraft signatures and offsets are version-specific, so those are the main pieces that normally need updating for a new game build.
 

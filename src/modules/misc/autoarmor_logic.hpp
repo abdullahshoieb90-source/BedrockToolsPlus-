@@ -25,6 +25,17 @@ inline constexpr int kDefaultMinDurabilityPercent = 0;
 inline constexpr double kUpgradeEpsilon = 0.05;
 inline constexpr std::uint64_t kFailedSlotBackoffMs = 2000ULL;
 
+// Disposal (Clean Up Armor). A piece is only given away when it is clearly not
+// worth carrying, so the margin is wider than the equip hysteresis above: a
+// near-tie is kept, not thrown away. Losing gear is not undoable, and every
+// rule below is written to fail towards keeping the item.
+inline constexpr double kDisposalMarginScore = 1.0;
+
+// Enchantments that make a piece worth keeping whatever its score says, per
+// the "Mending / Thorns / high Protection" rule. Protection has to be real
+// protection, not a level-1 roll that any villager sells.
+inline constexpr int kKeepProtectionAtLeast = 3;
+
 // Verified Bedrock Edition Enchant::Type IDs (1.26.60.X Enchant.h).
 inline constexpr int kEnchantProtection = 0;
 inline constexpr int kEnchantFireProtection = 1;
@@ -169,6 +180,16 @@ struct ArmorPiece {
     }
 };
 
+// Which armor the Clean Up rule is allowed to give away.
+enum class DisposalScope : int {
+    // Only what arrived from the container this session, plus a piece Auto
+    // Armor itself took off. Armor the player gathered earlier is never
+    // touched. This is the default and the safe one.
+    SessionLoot = 0,
+    // Any piece in the inventory that loses to what is worn.
+    AnyWeaker = 1,
+};
+
 struct Config {
     OperatingMode mode = OperatingMode::Smart;
     int equipDelayMs = kDefaultEquipDelayMs;
@@ -180,6 +201,12 @@ struct Config {
     bool restoreHotbarSlot = true;
     bool equipWhileUsingItem = false;
     bool preferThorns = true;
+    // Clean Up Armor: hand spare armor back to the open container once it is
+    // clearly beaten by what the player wears. Off by default - it gives items
+    // away, so it is never something a user gets without asking for it.
+    bool cleanUpArmor = false;
+    DisposalScope disposalScope = DisposalScope::SessionLoot;
+    bool keepEnchantedArmor = true;
 };
 
 struct EquipAction {
@@ -278,6 +305,37 @@ inline EnchantPriority parseEnchantPriorityRadio(
     if (token == "2" || token == "Blast" || token == "blast") return EnchantPriority::Blast;
     if (token == "3" || token == "Fire" || token == "fire") return EnchantPriority::Fire;
     if (token == "4" || token == "Projectile" || token == "projectile") return EnchantPriority::Projectile;
+    return fallback;
+}
+
+inline std::string_view disposalScopeLabel(DisposalScope scope) noexcept {
+    switch (scope) {
+        case DisposalScope::AnyWeaker: return "Any Weaker";
+        case DisposalScope::SessionLoot:
+        default:                       return "This Chest Only";
+    }
+}
+
+inline int safeDisposalScopeIndex(DisposalScope scope) noexcept {
+    const int idx = static_cast<int>(scope);
+    return (idx >= 0 && idx <= 1) ? idx : 0;
+}
+
+inline std::string disposalScopeRadioValue(DisposalScope scope) {
+    // LeviLauncher ConfigType::Radio encodes "<selectedIndex>,<opt0>,<opt1>,...".
+    return std::to_string(safeDisposalScopeIndex(scope)) + ",This Chest Only,Any Weaker";
+}
+
+inline DisposalScope parseDisposalScopeRadio(
+    std::string_view raw,
+    DisposalScope fallback = DisposalScope::SessionLoot) noexcept {
+    const std::string_view token = trimRadioToken(raw);
+    if (token == "0" || token == "This Chest Only" || token == "session_loot") {
+        return DisposalScope::SessionLoot;
+    }
+    if (token == "1" || token == "Any Weaker" || token == "any_weaker") {
+        return DisposalScope::AnyWeaker;
+    }
     return fallback;
 }
 
@@ -635,6 +693,155 @@ inline EquipAction selectBestAction(
     if (chosenRescue.valid) return chosenRescue;
     if (chosenUpgrade.valid) return chosenUpgrade;
     return EquipAction{};
+}
+
+// --- Clean Up Armor ---------------------------------------------------------
+//
+// Deciding to give a player's item away is the one thing in this module that
+// cannot be undone, so every rule here is written to fail towards keeping the
+// piece. A piece leaves the inventory only when all of the following hold:
+//   * it really is wearable armor (an elytra, a carved pumpkin or an unknown
+//     item is never disposed of);
+//   * it is not protected by an enchantment worth keeping;
+//   * the slot it belongs to is filled with something that beats it by a clear
+//     margin - a near-tie is kept as a spare;
+//   * it is in scope: either it arrived from the container this session, or
+//     Auto Armor itself took it off.
+
+// Enchantments that keep a piece regardless of score: Mending (it repairs
+// itself), Thorns (reflects damage the score does not model) and Protection at
+// a level worth re-applying. A low Protection roll does not qualify.
+inline bool hasKeepWorthyEnchant(const ArmorPiece& piece) noexcept {
+    if (!piece.valid) return false;
+    const ArmorEnchants& e = piece.enchants;
+    if (e.mending > 0) return true;
+    if (e.thorns > 0) return true;
+    if (e.protection >= kKeepProtectionAtLeast) return true;
+    return false;
+}
+
+// Is this piece one the Clean Up rule may ever give away, before any
+// comparison with worn armor?
+inline bool isDisposable(const ArmorPiece& piece, const Config& cfg) noexcept {
+    if (!cfg.cleanUpArmor) return false;
+    // Only the four worn slots. An elytra, a carved pumpkin, a mob head or
+    // anything that did not classify is not this rule's business.
+    if (!piece.isWearableArmor()) return false;
+    if (cfg.keepEnchantedArmor && hasKeepWorthyEnchant(piece)) return false;
+    // Curse of Vanishing destroys the piece on death anyway, but it is still
+    // the player's; it is disposed of only under the same rules as anything
+    // else, so nothing special is done here.
+    return true;
+}
+
+// Why one inventory slot was or was not handed back, so the decision can be
+// read in a log and asserted in a test instead of inferred.
+enum class DisposalVerdict : std::uint8_t {
+    Dispose = 0,
+    RuleOff,            // Clean Up Armor is switched off
+    NotArmor,           // not a wearable armor piece
+    Protected,          // kept by Mending / Thorns / high Protection
+    OutOfScope,         // did not arrive this session (SessionLoot scope)
+    SlotEmpty,          // nothing worn in that slot - keep it to wear
+    NotClearlyBeaten,   // worn piece does not beat it by the margin
+};
+
+inline std::string_view describeDisposalVerdict(DisposalVerdict verdict) noexcept {
+    switch (verdict) {
+        case DisposalVerdict::Dispose:          return "clearly beaten, handed back";
+        case DisposalVerdict::RuleOff:          return "Clean Up Armor is off";
+        case DisposalVerdict::NotArmor:         return "not wearable armor";
+        case DisposalVerdict::Protected:        return "kept: Mending/Thorns/Protection";
+        case DisposalVerdict::OutOfScope:       return "not taken this session";
+        case DisposalVerdict::SlotEmpty:        return "that armor slot is empty";
+        case DisposalVerdict::NotClearlyBeaten: return "not clearly beaten by worn armor";
+    }
+    return "unknown";
+}
+
+// The verdict for one candidate piece. `inScope` is supplied by the caller: it
+// knows whether this piece arrived from the container this session.
+inline DisposalVerdict judgeDisposal(
+    const ArmorPiece& candidate,
+    const std::array<ArmorPiece, kArmorSlotCount>& equipped,
+    bool inScope,
+    const Config& cfg) noexcept {
+    if (!cfg.cleanUpArmor) return DisposalVerdict::RuleOff;
+    if (!candidate.isWearableArmor()) return DisposalVerdict::NotArmor;
+    if (cfg.keepEnchantedArmor && hasKeepWorthyEnchant(candidate)) {
+        return DisposalVerdict::Protected;
+    }
+    if (cfg.disposalScope == DisposalScope::SessionLoot && !inScope) {
+        return DisposalVerdict::OutOfScope;
+    }
+
+    const std::size_t slotIdx = static_cast<std::size_t>(candidate.slot);
+    if (slotIdx >= kArmorSlotCount) return DisposalVerdict::NotArmor;
+
+    const ArmorPiece& worn = equipped[slotIdx];
+    // An empty armor slot means this piece is the best thing available for it;
+    // it is about to be equipped, not thrown away.
+    if (!worn.isWearableArmor()) return DisposalVerdict::SlotEmpty;
+
+    const double wornScore = scoreArmorPiece(worn, cfg);
+    const double candScore = scoreArmorPiece(candidate, cfg);
+    if (wornScore - candScore <= kDisposalMarginScore) {
+        return DisposalVerdict::NotClearlyBeaten;
+    }
+    return DisposalVerdict::Dispose;
+}
+
+struct DisposalAction {
+    bool valid = false;
+    int sourceInventorySlot = -1;
+    DisposalVerdict verdict = DisposalVerdict::RuleOff;
+    double wornScore = 0.0;
+    double candidateScore = 0.0;
+    std::string expectedRawNameId{};
+};
+
+// Picks one piece to hand back per call - the weakest loser first, so the
+// worst junk goes first and a single failed transfer cannot stall the rest.
+// `inScope[i]` tells whether inventory[i] is in scope for the SessionLoot rule.
+//
+// Equipping always wins: when `pendingEquip` is valid its source slot is left
+// alone, so a piece is never given away in the same breath as being worn.
+inline DisposalAction selectDisposalAction(
+    const std::array<ArmorPiece, kArmorSlotCount>& equipped,
+    const std::array<ArmorPiece, kTotalInventorySlots>& inventory,
+    const std::array<bool, kTotalInventorySlots>& inScope,
+    std::size_t scanLimit,
+    const Config& cfg,
+    const EquipAction& pendingEquip = {}) {
+    DisposalAction best{};
+    if (!cfg.cleanUpArmor) return best;
+
+    const std::size_t limit = std::min(scanLimit, kTotalInventorySlots);
+    double worstScore = 0.0;
+
+    for (std::size_t invIdx = 0; invIdx < limit; ++invIdx) {
+        if (pendingEquip.valid &&
+            pendingEquip.sourceInventorySlot == static_cast<int>(invIdx)) {
+            continue;
+        }
+        const ArmorPiece& candidate = inventory[invIdx];
+        const DisposalVerdict verdict =
+            judgeDisposal(candidate, equipped, inScope[invIdx], cfg);
+        if (verdict != DisposalVerdict::Dispose) continue;
+
+        const double candScore = scoreArmorPiece(candidate, cfg);
+        if (!best.valid || candScore < worstScore - 1e-6) {
+            worstScore = candScore;
+            best.valid = true;
+            best.sourceInventorySlot = static_cast<int>(invIdx);
+            best.verdict = verdict;
+            best.candidateScore = candScore;
+            best.wornScore =
+                scoreArmorPiece(equipped[static_cast<std::size_t>(candidate.slot)], cfg);
+            best.expectedRawNameId = candidate.rawNameId;
+        }
+    }
+    return best;
 }
 
 // Clean 2-tick hotbar equip state machine for server-safe MobEquipmentPacket sync:

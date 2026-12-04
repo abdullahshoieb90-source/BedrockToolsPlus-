@@ -16,6 +16,7 @@
 #include <cstring>
 #include <iostream>
 #include <map>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -195,6 +196,12 @@ void swapFakeStacks(FakeItemStack& a, FakeItemStack& b) {
     else g_stackRawNames[b.bytes.data()] = nameA;
 }
 
+// Distinct addresses standing in for the destructors of three manager
+// classes. Only their identity matters.
+int g_dtorMarkerCrafting = 0;
+int g_dtorMarkerBase = 0;
+int g_dtorMarkerChest = 0;
+
 struct FakeFillingContainer {
     alignas(8) std::array<std::byte, 0x180> bytes{};
     std::vector<FakeItemStack> slots;
@@ -325,6 +332,7 @@ struct FakeContainerManager {
     FakeItemStack cursorSlot{};
     FakeFillingContainer* armor = nullptr;   // nullptr simulates Crafting Table / Chest!
     FakeFillingContainer* inv = nullptr;
+    FakeFillingContainer* container = nullptr;  // the open chest/hopper grid
     bool pocketUi = false;
     bool returnEmptySentinelForEmptySlots = true; // stress-test Bedrock's empty-slot behavior!
     int placeOneCalls = 0;
@@ -360,6 +368,12 @@ struct FakeContainerManager {
         }
         if (name == "cursor_items") {
             return idx == 0 ? &cursorSlot : nullptr;
+        }
+        if (name == "container_items") {
+            if (!container || idx < 0 || idx >= static_cast<int>(container->slots.size())) {
+                return nullptr;
+            }
+            return &container->slots[static_cast<std::size_t>(idx)];
         }
         if (pocketUi) {
             if (name == "combined_hotbar_and_inventory_items" && inv && idx >= 0 && idx < 36) {
@@ -827,6 +841,266 @@ void testOpenInventoryPocketAndClassicUi() {
     std::cout << "[PASS] Open-inventory Pocket UI, Classic UI, cursor pause & Crafting Table rejection\n";
 }
 
+// --- Clean Up Armor ---------------------------------------------------------
+//
+// Giving a player's item away cannot be undone, so every rule in the disposal
+// decision is written to fail towards keeping the piece. These cases pin that
+// down: what it refuses to touch, what it keeps, and the one case where it
+// really does hand something over.
+void testCleanUpArmorDecisionRules() {
+    aa::Config on{};
+    on.cleanUpArmor = true;
+
+    std::array<aa::ArmorPiece, aa::kArmorSlotCount> worn{};
+    worn[static_cast<std::size_t>(aa::ArmorSlot::Chestplate)] =
+        aa::classifyArmorItem("netherite_chestplate");
+    worn[static_cast<std::size_t>(aa::ArmorSlot::Helmet)] =
+        aa::classifyArmorItem("diamond_helmet");
+
+    const auto leatherChest = aa::classifyArmorItem("leather_chestplate");
+    const auto diamondChest = aa::classifyArmorItem("diamond_chestplate");
+
+    // 1. The rule is off by default: nothing is ever given away by accident.
+    {
+        aa::Config off{};
+        assert(!off.cleanUpArmor);
+        assert(aa::judgeDisposal(leatherChest, worn, true, off) == aa::DisposalVerdict::RuleOff);
+    }
+
+    // 2. A piece clearly beaten by what is worn, in scope, is handed back.
+    assert(aa::judgeDisposal(leatherChest, worn, true, on) == aa::DisposalVerdict::Dispose);
+
+    // 3. The same piece out of scope is kept: the default scope only covers
+    //    what arrived during this container visit.
+    assert(aa::judgeDisposal(leatherChest, worn, false, on) == aa::DisposalVerdict::OutOfScope);
+
+    // 4. ...unless the scope is widened to any weaker piece.
+    {
+        aa::Config anyWeaker = on;
+        anyWeaker.disposalScope = aa::DisposalScope::AnyWeaker;
+        assert(aa::judgeDisposal(leatherChest, worn, false, anyWeaker) ==
+               aa::DisposalVerdict::Dispose);
+    }
+
+    // 5. A real gap is a real gap: diamond under netherite is given away, the
+    //    answer the feature was asked for.
+    const std::size_t chestIdx = static_cast<std::size_t>(aa::ArmorSlot::Chestplate);
+    assert(aa::scoreArmorPiece(diamondChest, on) < aa::scoreArmorPiece(worn[chestIdx], on));
+    assert(aa::judgeDisposal(diamondChest, worn, true, on) == aa::DisposalVerdict::Dispose);
+
+    // 6. A near-tie is kept as a spare. Gold and chainmail have the same
+    //    defense and differ only by the tier tie-break, which is not a reason
+    //    to give a player's armor away.
+    {
+        std::array<aa::ArmorPiece, aa::kArmorSlotCount> chainWorn{};
+        chainWorn[chestIdx] = aa::classifyArmorItem("chainmail_chestplate");
+        const auto goldChest = aa::classifyArmorItem("gold_chestplate");
+        assert(aa::scoreArmorPiece(goldChest, on) <
+               aa::scoreArmorPiece(chainWorn[chestIdx], on));
+        assert(aa::judgeDisposal(goldChest, chainWorn, true, on) ==
+               aa::DisposalVerdict::NotClearlyBeaten);
+    }
+
+    // 7. An empty armor slot means the piece is about to be worn, not binned.
+    {
+        std::array<aa::ArmorPiece, aa::kArmorSlotCount> bare{};
+        assert(aa::judgeDisposal(leatherChest, bare, true, on) == aa::DisposalVerdict::SlotEmpty);
+    }
+
+    // 8. Things that are not wearable armor are never this rule's business,
+    //    however worthless they look next to netherite.
+    assert(aa::judgeDisposal(aa::classifyArmorItem("elytra"), worn, true, on) ==
+           aa::DisposalVerdict::NotArmor);
+    assert(aa::judgeDisposal(aa::classifyArmorItem("carved_pumpkin"), worn, true, on) ==
+           aa::DisposalVerdict::NotArmor);
+    assert(aa::judgeDisposal(aa::classifyArmorItem("netherite_sword"), worn, true, on) ==
+           aa::DisposalVerdict::NotArmor);
+
+    // 9. Mending, Thorns and real Protection keep a piece whatever the score
+    //    says; a throwaway Protection I roll does not.
+    {
+        auto mending = aa::classifyArmorItem("leather_chestplate");
+        mending.enchants.applyEnchant(aa::kEnchantMending, 1);
+        assert(aa::judgeDisposal(mending, worn, true, on) == aa::DisposalVerdict::Protected);
+
+        auto thorns = aa::classifyArmorItem("leather_chestplate");
+        thorns.enchants.applyEnchant(aa::kEnchantThorns, 1);
+        assert(aa::judgeDisposal(thorns, worn, true, on) == aa::DisposalVerdict::Protected);
+
+        auto prot3 = aa::classifyArmorItem("leather_chestplate");
+        prot3.enchants.applyEnchant(aa::kEnchantProtection, aa::kKeepProtectionAtLeast);
+        assert(aa::judgeDisposal(prot3, worn, true, on) == aa::DisposalVerdict::Protected);
+
+        auto prot1 = aa::classifyArmorItem("leather_chestplate");
+        prot1.enchants.applyEnchant(aa::kEnchantProtection, 1);
+        assert(aa::judgeDisposal(prot1, worn, true, on) == aa::DisposalVerdict::Dispose);
+
+        // Turning the protection off lets even a Mending piece go.
+        aa::Config noKeep = on;
+        noKeep.keepEnchantedArmor = false;
+        assert(aa::judgeDisposal(mending, worn, true, noKeep) == aa::DisposalVerdict::Dispose);
+    }
+
+    std::cout << "[PASS] Clean Up Armor decision rules\n";
+}
+
+// Picking which piece to hand over, and the one case that must never happen:
+// giving away the very piece that is about to be equipped.
+void testCleanUpArmorSelection() {
+    aa::Config cfg{};
+    cfg.cleanUpArmor = true;
+
+    std::array<aa::ArmorPiece, aa::kArmorSlotCount> worn{};
+    worn[static_cast<std::size_t>(aa::ArmorSlot::Chestplate)] =
+        aa::classifyArmorItem("netherite_chestplate");
+    worn[static_cast<std::size_t>(aa::ArmorSlot::Boots)] =
+        aa::classifyArmorItem("netherite_boots");
+
+    std::array<aa::ArmorPiece, aa::kTotalInventorySlots> inventory{};
+    std::array<bool, aa::kTotalInventorySlots> inScope{};
+
+    inventory[2] = aa::classifyArmorItem("iron_chestplate");   // beaten
+    inventory[5] = aa::classifyArmorItem("leather_chestplate"); // beaten harder
+    inventory[7] = aa::classifyArmorItem("leather_boots");      // beaten, out of scope
+    inScope[2] = true;
+    inScope[5] = true;
+    inScope[7] = false;
+
+    // The worst piece goes first, so the junk clears fastest.
+    const aa::DisposalAction first =
+        aa::selectDisposalAction(worn, inventory, inScope, aa::kTotalInventorySlots, cfg);
+    assert(first.valid);
+    assert(first.sourceInventorySlot == 5);
+    assert(first.expectedRawNameId == "leather_chestplate");
+    assert(first.candidateScore < first.wornScore);
+
+    // With that one gone the iron is next; the out-of-scope boots are not.
+    inventory[5] = aa::ArmorPiece{};
+    inScope[5] = false;
+    const aa::DisposalAction second =
+        aa::selectDisposalAction(worn, inventory, inScope, aa::kTotalInventorySlots, cfg);
+    assert(second.valid);
+    assert(second.sourceInventorySlot == 2);
+
+    inventory[2] = aa::ArmorPiece{};
+    inScope[2] = false;
+    const aa::DisposalAction none =
+        aa::selectDisposalAction(worn, inventory, inScope, aa::kTotalInventorySlots, cfg);
+    assert(!none.valid); // slot 7 stays: it never arrived this session
+
+    // A piece the equip step is about to put on is never handed over in the
+    // same breath, even when it is in scope and beaten on paper.
+    {
+        std::array<aa::ArmorPiece, aa::kArmorSlotCount> bareChest{};
+        bareChest[static_cast<std::size_t>(aa::ArmorSlot::Boots)] =
+            aa::classifyArmorItem("netherite_boots");
+
+        std::array<aa::ArmorPiece, aa::kTotalInventorySlots> inv{};
+        std::array<bool, aa::kTotalInventorySlots> scope{};
+        inv[3] = aa::classifyArmorItem("leather_boots");
+        scope[3] = true;
+
+        aa::EquipAction equipping{};
+        equipping.valid = true;
+        equipping.sourceInventorySlot = 3;
+
+        const aa::DisposalAction blocked = aa::selectDisposalAction(
+            bareChest, inv, scope, aa::kTotalInventorySlots, cfg, equipping);
+        assert(!blocked.valid);
+
+        // Without the pending equip the same piece is fair game.
+        const aa::DisposalAction allowed =
+            aa::selectDisposalAction(bareChest, inv, scope, aa::kTotalInventorySlots, cfg);
+        assert(allowed.valid && allowed.sourceInventorySlot == 3);
+    }
+
+    // The rule switched off selects nothing at all.
+    {
+        aa::Config off{};
+        std::array<aa::ArmorPiece, aa::kTotalInventorySlots> inv{};
+        std::array<bool, aa::kTotalInventorySlots> scope{};
+        inv[0] = aa::classifyArmorItem("leather_chestplate");
+        scope[0] = true;
+        assert(!aa::selectDisposalAction(worn, inv, scope, aa::kTotalInventorySlots, off).valid);
+    }
+
+    std::cout << "[PASS] Clean Up Armor selection order and equip precedence\n";
+}
+
+// ---------------------------------------------------------------------------
+// On-screen keycap
+// ---------------------------------------------------------------------------
+// The module has no overlay of its own, so without this button the only way
+// to switch it off mid-game is to leave the world and open the mod menu.
+
+void testScreenToggleButton() {
+    auto& registry = pl::modmenu::fakeButtons();
+    registry.reset();
+
+    AutoArmorModule mod;
+    mod.moduleId = "autoarmor.AutoArmor";
+
+    // Registered as soon as the launcher has the module, showing "off".
+    mod.onMenuRegistered();
+    const auto* button = registry.find("autoarmor_toggle");
+    assert(button != nullptr);
+    assert(mod.screenButtonRegistered());
+    assert(button->moduleId == "autoarmor.AutoArmor");
+    assert(button->icon.find("#D0D0D0") != std::string::npos);
+    assert(button->icon.find("#7CFF7C") == std::string::npos);
+
+    // A tap switches the module on and repaints the keycap green.
+    assert(registry.fire("autoarmor_toggle"));
+    assert(mod.masterEnabled);
+    assert(mod.enabled);
+    button = registry.find("autoarmor_toggle");
+    assert(button != nullptr);
+    assert(button->icon.find("#7CFF7C") != std::string::npos);
+
+    // Tapping again switches it back off.
+    assert(registry.fire("autoarmor_toggle"));
+    assert(!mod.masterEnabled);
+    assert(!mod.enabled);
+    assert(registry.find("autoarmor_toggle")->icon.find("#D0D0D0") != std::string::npos);
+
+    // Toggling from the mod menu instead of the button keeps the keycap
+    // honest: a Toggle-behaviour button could not do this, because the
+    // launcher owns that state and offers no way to push one into it.
+    mod.setMasterEnabled(true);
+    assert(registry.find("autoarmor_toggle")->icon.find("#7CFF7C") != std::string::npos);
+    mod.setMasterEnabled(false);
+    assert(registry.find("autoarmor_toggle")->icon.find("#D0D0D0") != std::string::npos);
+
+    // Re-applying an unchanged state does not churn the launcher's registry.
+    const int registered = registry.registerCount["autoarmor_toggle"];
+    mod.syncScreenButton();
+    mod.syncScreenButton();
+    assert(registry.registerCount["autoarmor_toggle"] == registered);
+
+    // Switching the setting off removes the button; switching it back on
+    // restores it, and the stored config survives a round trip.
+    assert(mod.onMenuConfigChanged("showScreenButton", "false"));
+    assert(!registry.has("autoarmor_toggle"));
+    assert(!mod.screenButtonRegistered());
+
+    nlohmann::json saved;
+    mod.saveConfig(saved);
+    assert(saved.contains("showScreenButton"));
+    assert(saved["showScreenButton"].get<bool>() == false);
+
+    AutoArmorModule restored;
+    restored.moduleId = "autoarmor.AutoArmor";
+    restored.loadConfig(saved);
+    assert(!registry.has("autoarmor_toggle"));
+
+    saved["showScreenButton"] = true;
+    restored.loadConfig(saved);
+    assert(registry.has("autoarmor_toggle"));
+
+    registry.reset();
+    std::cout << "[PASS] on-screen keycap registers, follows the module and can be hidden\n";
+}
+
 void testConfigPersistenceAndMenuCallbacks() {
     AutoArmorModule mod;
     assert(mod.onMenuConfigChanged("mode", "Inventory Only"));
@@ -839,6 +1113,9 @@ void testConfigPersistenceAndMenuCallbacks() {
     assert(mod.onMenuConfigChanged("restoreHotbarSlot", "false"));
     assert(mod.onMenuConfigChanged("equipWhileUsingItem", "true"));
     assert(mod.onMenuConfigChanged("preferThorns", "false"));
+    assert(mod.onMenuConfigChanged("cleanUpArmor", "true"));
+    assert(mod.onMenuConfigChanged("disposalScope", "Any Weaker"));
+    assert(mod.onMenuConfigChanged("keepEnchantedArmor", "false"));
 
     nlohmann::json saved;
     mod.saveConfig(saved);
@@ -847,6 +1124,7 @@ void testConfigPersistenceAndMenuCallbacks() {
     assert(saved["enchantPriority"].get<std::string>() == "2,Balanced,Protection,Blast,Fire,Projectile");
     assert(saved["equipDelayMs"].get<int>() == 250);
     assert(saved["minDurabilityPercent"].get<int>() == 15);
+    assert(saved["disposalScope"].get<std::string>() == "1,This Chest Only,Any Weaker");
 
     AutoArmorModule restored;
     restored.loadConfig(saved);
@@ -861,6 +1139,24 @@ void testConfigPersistenceAndMenuCallbacks() {
     assert(!cfg.restoreHotbarSlot);
     assert(cfg.equipWhileUsingItem);
     assert(!cfg.preferThorns);
+    assert(cfg.cleanUpArmor);
+    assert(cfg.disposalScope == aa::DisposalScope::AnyWeaker);
+    assert(!cfg.keepEnchantedArmor);
+
+    // Clean Up Armor must be off on a config that predates it, so updating
+    // never silently starts giving a player's spare armor away.
+    {
+        nlohmann::json legacy = saved;
+        legacy.erase("cleanUpArmor");
+        legacy.erase("disposalScope");
+        legacy.erase("keepEnchantedArmor");
+        AutoArmorModule upgraded;
+        upgraded.loadConfig(legacy);
+        const auto legacyCfg = upgraded.snapshotConfig();
+        assert(!legacyCfg.cleanUpArmor);
+        assert(legacyCfg.disposalScope == aa::DisposalScope::SessionLoot);
+        assert(legacyCfg.keepEnchantedArmor);
+    }
 
     // Verify numeric index radio updates (as sent by LeviLauncher) and legacy label configs.
     assert(restored.onMenuConfigChanged("mode", "0"));
@@ -1090,6 +1386,363 @@ void testRealDeviceRegressions() {
     std::cout << "[PASS] Real-device regressions (GameMode @ 0xA08, mSimulation==null, Crafting Table mContainers, mob skull, stale screen recovery)\n";
 }
 
+// ---------------------------------------------------------------------------
+// Clean Up Armor on a real storage screen
+// ---------------------------------------------------------------------------
+// Regression: Clean Up moved armor into a hopper but never into a chest.
+// onContainerTick used to run the manager-class check first, and that check
+// only admits CraftingContainerManagerController and the base class -- its own
+// comment lists "Chest" among the things it throws away. A hopper happens to
+// use the base class, so it slipped through; a chest has its own subclass and
+// was rejected and cached before the Clean Up branch was ever reached.
+//
+// The host tests never caught it because they leave the fake vtable registry
+// empty, which resolves both destructors to 0 and disables the check. This
+// case registers two distinct destructors so the check is live, exactly as it
+// is on a device.
+
+void testCleanUpReachesAChestNotJustAHopper() {
+    // Two different classes, so `s_craftingManagerDtor != s_baseManagerDtor`
+    // holds and the manager-class check actually runs.
+    auto craftingDtor = reinterpret_cast<std::uintptr_t>(&g_dtorMarkerCrafting);
+    auto baseDtor = reinterpret_cast<std::uintptr_t>(&g_dtorMarkerBase);
+    pl::memory::setFakeVtableFunction("34CraftingContainerManagerController", 0, craftingDtor);
+    pl::memory::setFakeVtableFunction("26ContainerManagerController", 0, baseDtor);
+
+    // Builds a storage screen holding one empty grid of `slots` cells, with a
+    // diamond chestplate sitting in the player's inventory and netherite worn.
+    FakeItemDef netheriteChest("netherite_chestplate", 592);
+    FakeItemDef diamondChest("diamond_chestplate", 528);
+
+    struct Scene {
+        FakePlayer player{};
+        FakeFillingContainer grid;
+        FakeContainerManager mgr{};
+        explicit Scene(std::size_t slots) : grid(slots) {}
+    };
+
+    // The Clean Up path reads the worn set from the player, not from the
+    // screen -- a storage screen has no armor_items to read it from.
+    AutoArmorModule::setArmorContainerOverrideForTest(&fakeArmorContainerOverride);
+
+    auto run = [&](std::size_t gridSlots, void* managerDtor, bool cleanUp) {
+        AutoArmorModule::resetRuntimeForTest();
+        AutoArmorModule::setClockOverrideForTest(&fakeClockMs);
+        AutoArmorModule::setArmorContainerOverrideForTest(&fakeArmorContainerOverride);
+        g_nbtTrees.clear();
+        g_stackRawNames.clear();
+        bedrocktools::sdk::armorledger::clearSession();
+
+        auto scene = std::unique_ptr<Scene>(new Scene(gridSlots));
+        g_activeFakePlayer = &scene->player;
+        setFakeStack(scene->player.armor.slots[1], &netheriteChest, "netherite_chestplate");
+        setFakeStack(scene->player.inv.slots[20], &diamondChest, "diamond_chestplate");
+        // Only armor that arrived this visit may be given away.
+        bedrocktools::sdk::armorledger::recordArrived("diamond_chestplate", 0);
+
+        // A storage screen: no armor_items, but a container grid and the
+        // player's own slots.
+        scene->mgr.armor = nullptr;
+        scene->mgr.inv = &scene->player.inv;
+        scene->mgr.container = &scene->grid;
+        scene->mgr.pocketUi = true;
+        scene->mgr.vtable[0] = managerDtor;
+        scene->mgr.populateContainersMap({
+            "container_items",
+            "combined_hotbar_and_inventory_items",
+            "cursor_items",
+        });
+        FakeContainerScreenController screen(&scene->mgr);
+
+        AutoArmorModule mod;
+        mod.enabled = true;
+        mod.onMenuConfigChanged("equipDelayMs", "0");
+        mod.onMenuConfigChanged("cleanUpArmor", cleanUp ? "true" : "false");
+
+        // The tick path reads the worn set from the player, which the equip
+        // path tracks; prime it the way a real session does.
+        g_nowMs += 100ULL;
+        mod.onLocalPlayerTick(scene->player.ptr());
+        // The first container tick only records what the player already had;
+        // the ledger entry above is what puts this piece in scope on the next.
+        for (int tick = 0; tick < 3; ++tick) {
+            g_nowMs += 100ULL;
+            mod.onContainerTick(screen.ptr());
+        }
+
+        const std::string moved = fakeGetRawNameId(scene->grid.slots[0].bytes.data());
+        const std::uint64_t disposed = mod.disposeCount();
+        mod.onContainerLeave(scene->mgr.ptr());
+        g_activeFakePlayer = nullptr;
+        return std::pair<std::string, std::uint64_t>{moved, disposed};
+    };
+
+    // A hopper: 5 slots, base ContainerManagerController. This already worked.
+    {
+        const auto [moved, disposed] = run(5, reinterpret_cast<void*>(baseDtor), true);
+        assert(moved == "diamond_chestplate");
+        assert(disposed == 1);
+    }
+
+    // A chest: 27 slots and its own manager subclass, so its destructor
+    // matches neither of the two the check admits. This is the reported bug.
+    {
+        const auto [moved, disposed] = run(27, &g_dtorMarkerChest, true);
+        assert(moved == "diamond_chestplate");
+        assert(disposed == 1);
+    }
+
+    // A double chest, to make sure nothing assumes a single-grid size.
+    {
+        const auto [moved, disposed] = run(54, &g_dtorMarkerChest, true);
+        assert(moved == "diamond_chestplate");
+        assert(disposed == 1);
+    }
+
+    // And with the rule off, an unfamiliar manager is still left completely
+    // alone -- the class check keeps doing its job for the equip path.
+    {
+        const auto [moved, disposed] = run(27, &g_dtorMarkerChest, false);
+        assert(moved.empty());
+        assert(disposed == 0);
+    }
+
+    // A container whose every slot is occupied keeps the piece: an empty slot
+    // and a slot that does not exist answer with the same shared empty stack,
+    // so "I found no proven free slot" must mean keep, never guess a slot.
+    {
+        AutoArmorModule::resetRuntimeForTest();
+        AutoArmorModule::setClockOverrideForTest(&fakeClockMs);
+        AutoArmorModule::setArmorContainerOverrideForTest(&fakeArmorContainerOverride);
+        g_nbtTrees.clear();
+        g_stackRawNames.clear();
+        bedrocktools::sdk::armorledger::clearSession();
+
+        auto scene = std::unique_ptr<Scene>(new Scene(5));
+        g_activeFakePlayer = &scene->player;
+        setFakeStack(scene->player.armor.slots[1], &netheriteChest, "netherite_chestplate");
+        setFakeStack(scene->player.inv.slots[20], &diamondChest, "diamond_chestplate");
+        bedrocktools::sdk::armorledger::recordArrived("diamond_chestplate", 0);
+        for (auto& cell : scene->grid.slots) {
+            setFakeStack(cell, &diamondChest, "diamond_chestplate");
+        }
+
+        scene->mgr.armor = nullptr;
+        scene->mgr.inv = &scene->player.inv;
+        scene->mgr.container = &scene->grid;
+        scene->mgr.pocketUi = true;
+        scene->mgr.vtable[0] = &g_dtorMarkerChest;
+        scene->mgr.populateContainersMap({
+            "container_items",
+            "combined_hotbar_and_inventory_items",
+            "cursor_items",
+        });
+        FakeContainerScreenController screen(&scene->mgr);
+
+        AutoArmorModule mod;
+        mod.enabled = true;
+        mod.onMenuConfigChanged("equipDelayMs", "0");
+        mod.onMenuConfigChanged("cleanUpArmor", "true");
+
+        g_nowMs += 100ULL;
+        mod.onLocalPlayerTick(scene->player.ptr());
+        for (int tick = 0; tick < 3; ++tick) {
+            g_nowMs += 100ULL;
+            mod.onContainerTick(screen.ptr());
+        }
+
+        assert(mod.disposeCount() == 0);
+        assert(scene->mgr.placeOneCalls == 0);
+        // The piece is still the player's.
+        assert(fakeGetRawNameId(scene->player.inv.slots[20].bytes.data()) == "diamond_chestplate");
+        mod.onContainerLeave(scene->mgr.ptr());
+        g_activeFakePlayer = nullptr;
+    }
+
+    pl::memory::clearFakeVtableFunctions();
+    std::cout << "[PASS] Clean Up reaches a chest, not just a hopper\n";
+}
+
+// ---------------------------------------------------------------------------
+// Scope: armor that arrived during the visit
+// ---------------------------------------------------------------------------
+// Reported: Clean Up handed back the piece an upgrade had taken off, but never
+// the armor the player had looted and never worn.
+//
+// Cause: scope was decided purely from the shared ArmorLedger, and Chest
+// Stealer ships as its own .so. Each library links its own copy of those
+// globals, so Chest Stealer's recordArrived() landed in a registry this module
+// cannot see. The only entries Auto Armor ever found were the ones it wrote
+// itself -- the piece displaced by an upgrade -- which is exactly the half
+// that worked.
+//
+// Auto Armor now answers the question on its own, by comparing the inventory
+// against what the player already had when the screen opened. These cases run
+// with the ledger deliberately empty, the way it really is on a device.
+
+void testArrivedDuringVisitIsInScopeWithoutTheLedger() {
+    FakeItemDef netheriteChest("netherite_chestplate", 592);
+    FakeItemDef diamondChest("diamond_chestplate", 528);
+    FakeItemDef ironChest("iron_chestplate", 240);
+    FakeItemDef cobblestone("cobblestone", 0);
+
+    struct Scene {
+        FakePlayer player{};
+        FakeFillingContainer grid;
+        FakeContainerManager mgr{};
+        explicit Scene(std::size_t slots) : grid(slots) {}
+    };
+
+    auto newScene = [&](Scene& scene) {
+        AutoArmorModule::setClockOverrideForTest(&fakeClockMs);
+        AutoArmorModule::setArmorContainerOverrideForTest(&fakeArmorContainerOverride);
+        scene.mgr.armor = nullptr;
+        scene.mgr.inv = &scene.player.inv;
+        scene.mgr.container = &scene.grid;
+        scene.mgr.pocketUi = true;
+        scene.mgr.populateContainersMap({
+            "container_items",
+            "combined_hotbar_and_inventory_items",
+            "cursor_items",
+        });
+    };
+
+    // 1. Armor the player walked in with is never given away, however badly it
+    //    loses -- and the ledger stays empty throughout.
+    {
+        AutoArmorModule::resetRuntimeForTest();
+        bedrocktools::sdk::armorledger::clearSession();
+        g_nbtTrees.clear();
+        g_stackRawNames.clear();
+
+        auto scene = std::unique_ptr<Scene>(new Scene(27));
+        g_activeFakePlayer = &scene->player;
+        newScene(*scene);
+        setFakeStack(scene->player.armor.slots[1], &netheriteChest, "netherite_chestplate");
+        setFakeStack(scene->player.inv.slots[20], &ironChest, "iron_chestplate");
+        FakeContainerScreenController screen(&scene->mgr);
+
+        AutoArmorModule mod;
+        mod.enabled = true;
+        mod.onMenuConfigChanged("equipDelayMs", "0");
+        mod.onMenuConfigChanged("cleanUpArmor", "true");
+
+        g_nowMs += 100ULL;
+        mod.onLocalPlayerTick(scene->player.ptr());
+        for (int tick = 0; tick < 4; ++tick) {
+            g_nowMs += 100ULL;
+            mod.onContainerTick(screen.ptr());
+        }
+        assert(mod.disposeCount() == 0);
+        assert(fakeGetRawNameId(scene->player.inv.slots[20].bytes.data()) == "iron_chestplate");
+        mod.onContainerLeave(scene->mgr.ptr());
+        g_activeFakePlayer = nullptr;
+    }
+
+    // 2. The reported case: armor that lands in the inventory after the screen
+    //    opened is handed back, with nothing ever recorded in the ledger.
+    {
+        AutoArmorModule::resetRuntimeForTest();
+        bedrocktools::sdk::armorledger::clearSession();
+        g_nbtTrees.clear();
+        g_stackRawNames.clear();
+
+        auto scene = std::unique_ptr<Scene>(new Scene(27));
+        g_activeFakePlayer = &scene->player;
+        newScene(*scene);
+        setFakeStack(scene->player.armor.slots[1], &netheriteChest, "netherite_chestplate");
+        // A chest with something in it: this is a player who walked up with an
+        // empty inventory and is looting.
+        setFakeStack(scene->grid.slots[3], &cobblestone, "cobblestone");
+        FakeContainerScreenController screen(&scene->mgr);
+
+        AutoArmorModule mod;
+        mod.enabled = true;
+        mod.onMenuConfigChanged("equipDelayMs", "0");
+        mod.onMenuConfigChanged("cleanUpArmor", "true");
+
+        // First tick: the baseline. The inventory holds no armor yet.
+        g_nowMs += 100ULL;
+        mod.onLocalPlayerTick(scene->player.ptr());
+        g_nowMs += 100ULL;
+        mod.onContainerTick(screen.ptr());
+        assert(mod.disposeCount() == 0);
+
+        // Chest Stealer drops a weaker chestplate in. Nothing tells Auto Armor
+        // where it came from -- the ledger is another library's and is empty.
+        setFakeStack(scene->player.inv.slots[20], &diamondChest, "diamond_chestplate");
+        assert(!bedrocktools::sdk::armorledger::arrivedThisSession("diamond_chestplate", 0));
+
+        g_nowMs += 100ULL;
+        mod.onContainerTick(screen.ptr());
+        assert(mod.disposeCount() == 1);
+        assert(fakeGetRawNameId(scene->grid.slots[0].bytes.data()) == "diamond_chestplate");
+        assert(fakeGetRawNameId(scene->player.inv.slots[20].bytes.data()).empty());
+
+        // And if it comes straight back, it is the player's again: handing it
+        // over a second time is the loop the two modules would otherwise run.
+        setFakeStack(scene->player.inv.slots[20], &diamondChest, "diamond_chestplate");
+        for (int tick = 0; tick < 3; ++tick) {
+            g_nowMs += 100ULL;
+            mod.onContainerTick(screen.ptr());
+        }
+        assert(mod.disposeCount() == 1);
+        assert(fakeGetRawNameId(scene->player.inv.slots[20].bytes.data()) == "diamond_chestplate");
+
+        mod.onContainerLeave(scene->mgr.ptr());
+        g_activeFakePlayer = nullptr;
+    }
+
+    // 3. Duplicates: the copies the player brought stay theirs, only the
+    //    surplus is in scope.
+    {
+        AutoArmorModule::resetRuntimeForTest();
+        bedrocktools::sdk::armorledger::clearSession();
+        g_nbtTrees.clear();
+        g_stackRawNames.clear();
+
+        auto scene = std::unique_ptr<Scene>(new Scene(27));
+        g_activeFakePlayer = &scene->player;
+        newScene(*scene);
+        setFakeStack(scene->player.armor.slots[1], &netheriteChest, "netherite_chestplate");
+        setFakeStack(scene->player.inv.slots[10], &diamondChest, "diamond_chestplate");
+        setFakeStack(scene->player.inv.slots[11], &diamondChest, "diamond_chestplate");
+        FakeContainerScreenController screen(&scene->mgr);
+
+        AutoArmorModule mod;
+        mod.enabled = true;
+        mod.onMenuConfigChanged("equipDelayMs", "0");
+        mod.onMenuConfigChanged("cleanUpArmor", "true");
+
+        g_nowMs += 100ULL;
+        mod.onLocalPlayerTick(scene->player.ptr());
+        g_nowMs += 100ULL;
+        mod.onContainerTick(screen.ptr());   // baseline: two diamond chestplates
+
+        // A third one arrives.
+        setFakeStack(scene->player.inv.slots[12], &diamondChest, "diamond_chestplate");
+        for (int tick = 0; tick < 5; ++tick) {
+            g_nowMs += 100ULL;
+            mod.onContainerTick(screen.ptr());
+        }
+        // Exactly one given back; the player keeps the two they came with.
+        assert(mod.disposeCount() == 1);
+        int left = 0;
+        for (std::size_t slot = 10; slot <= 12; ++slot) {
+            if (fakeGetRawNameId(scene->player.inv.slots[slot].bytes.data()) ==
+                "diamond_chestplate") {
+                ++left;
+            }
+        }
+        assert(left == 2);
+
+        mod.onContainerLeave(scene->mgr.ptr());
+        g_activeFakePlayer = nullptr;
+    }
+
+    std::cout << "[PASS] Clean Up scopes by what arrived this visit, with no ledger help\n";
+}
+
 } // namespace
 
 int main() {
@@ -1099,8 +1752,13 @@ int main() {
     testSafetyGuardsAndDurabilityRescue();
     testHotbarTwoTickEquipAndRestore();
     testOpenInventoryPocketAndClassicUi();
+    testCleanUpArmorDecisionRules();
+    testCleanUpArmorSelection();
     testConfigPersistenceAndMenuCallbacks();
+    testScreenToggleButton();
     testRealDeviceRegressions();
+    testCleanUpReachesAChestNotJustAHopper();
+    testArrivedDuringVisitIsInScopeWithoutTheLedger();
     std::cout << "ALL AUTO ARMOR TESTS PASSED\n";
     return 0;
 }
