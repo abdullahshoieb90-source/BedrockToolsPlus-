@@ -5,6 +5,7 @@
 #include "modules/visual/hitrange_geometry.hpp"
 #include "config/ConfigManager.hpp"
 #include <pl/ModMenu.hpp>
+#include <pl/Logger.hpp>
 #include <algorithm>
 #include <cctype>
 #include <cstdlib>
@@ -125,8 +126,14 @@ static void onModuleConfigChanged(std::string_view module_id, std::string_view k
 void registerModulesWithLauncher() {
     auto& modules = ModuleRegistry::get().modules();
 
+    int registered = 0;
+    std::string rejected;
     for (auto* mod : modules) {
-        if (!mod->showInMenu) continue;
+        if (!mod->showInMenu) {
+            preloaderLogger.warn("[BedrockToolsPlus] module {} is not shown in the "
+                                 "Mod Menu (showInMenu = false)", mod->moduleId);
+            continue;
+        }
 
         pl::modmenu::ModuleBuilder builder(mod->moduleId, mod->name);
         builder.description(mod->description)
@@ -417,6 +424,24 @@ void registerModulesWithLauncher() {
             builder.config(entry.key, entry.displayName, entry.type, entry.default_value, entry.min_value, entry.max_value, entry.depends_on);
         }
 
-        if (builder.registerModule()) mod->onMenuRegistered();
+        if (builder.registerModule()) {
+            ++registered;
+            mod->onMenuRegistered();
+        } else {
+            rejected = mod->moduleId;
+            // The launcher rejects a duplicate module id, a mod_id that does
+            // not match the owning pack, or a malformed config entry. Say which
+            // module it was, or it just never appears in the list.
+            preloaderLogger.error("[BedrockToolsPlus] Mod Menu rejected module {}",
+                                  mod->moduleId);
+        }
+    }
+    // One line that answers "is the module in the list?" from the log alone.
+    if (rejected.empty()) {
+        preloaderLogger.info("[BedrockToolsPlus] Mod Menu: {} module(s) registered",
+                             registered);
+    } else {
+        preloaderLogger.error("[BedrockToolsPlus] Mod Menu: {} registered, {} rejected",
+                              registered, rejected);
     }
 }

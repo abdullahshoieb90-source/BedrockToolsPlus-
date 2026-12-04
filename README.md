@@ -288,6 +288,23 @@ The decision rules, the selection order and the ledger are covered on the host b
 3. Import the package(s) from LeviLauncher's mod manager and enable them.
 4. Launch Minecraft through LeviLauncher.
 
+### A module is missing from the Mod Menu
+
+Every pack writes a line to the launcher log (`logcat`, tags `Preloader` and `BedrockToolsPlus`) that says whether its menu entry was created, so a missing module can be told apart from a module that loaded but did nothing:
+
+| Log line | Meaning |
+| --- | --- |
+| `[BedrockToolsPlus] Mod Menu entries registered` | The module was registered with the launcher. If it is still not listed, the pack is the wrong one (for example a module that only ships in its own `.levipack`). |
+| `[BedrockToolsPlus] Mod Menu: N module(s) registered` | The final count for that pack. `0` means the pack loaded but nothing was registered. |
+| `[BedrockToolsPlus] Mod Menu: N registered, <id> rejected` | The launcher refused a module: a duplicate id, a `mod_id` that does not match the owning pack, or a malformed config entry. |
+| `[BedrockToolsPlus] signatures not found in libminecraftpe.so` | The game build is not one this mod knows. The menu still appears; the modules cannot act. |
+| `[BedrockToolsPlus] game hooks could not be installed on this build` | Same idea: the menu appears, the tick hooks are missing. |
+| `[BedrockToolsPlus] installed` | Everything is in place. |
+| `HoldAttack: initialised as holdattack.Hold Attack` | The Hold Attack pack ran its module constructor. |
+| `HoldAttack: on-screen button <id> registered` | The keycap was accepted by the launcher. |
+
+If there is no `[BedrockToolsPlus]` line at all, the pack did not load: check that it is enabled in the launcher's mod list, that it is the right package (`HoldAttack.levipack` for Hold Attack, not `BedrockToolsPlus.levipack`), and that the launcher's own log does not report a rejected manifest or a library that failed to open.
+
 ## Development Setup
 
 Requirements:

@@ -15,6 +15,16 @@
 #include <string>
 #include <utility>
 
+// A pack that never shows up in the launcher's Mod Menu is impossible to debug
+// from the outside, so the module says what it is doing in the preloader log:
+// that it registered, why a hold started, and why a swing was refused.
+#if defined(__ANDROID__)
+#include <android/log.h>
+#define HOLDATTACK_LOG(...) __android_log_print(ANDROID_LOG_INFO, "HoldAttack", __VA_ARGS__)
+#else
+#define HOLDATTACK_LOG(...) ((void)0)
+#endif
+
 namespace {
 
 namespace off = bedrocktools::sdk::offsets;
@@ -168,6 +178,7 @@ HoldAttackModule::~HoldAttackModule() {
 
 void HoldAttackModule::onInit() {
     using namespace bedrocktools::events;
+    HOLDATTACK_LOG("initialised as %s", moduleId.c_str());
     bus().subscribe<LocalPlayerTickEvent>([this](auto& event) {
         if (g_module != this) return;
         onPlayerTick(event.player, Clock::now());
@@ -197,6 +208,7 @@ void HoldAttackModule::arm() {
 }
 
 void HoldAttackModule::pressAt(TimePoint now) {
+    HOLDATTACK_LOG("press received (enabled=%d)", enabled ? 1 : 0);
     if (!enabled) arm();
     std::lock_guard lock(mMutex);
     if (!enabled) return;
@@ -246,6 +258,9 @@ void HoldAttackModule::tick(TimePoint now, void* localPlayer) {
     // The game rejected the call: the game mode or the attack slot is not
     // where this build keeps it. Fail closed instead of retrying every tick.
     ++mSwingFailures;
+    if (mSwingFailures == 1) {
+        HOLDATTACK_LOG("could not reach the game's attack slot; the hold was dropped");
+    }
     releaseHold("game unreachable");
 }
 
@@ -339,6 +354,10 @@ void HoldAttackModule::syncScreenButton() {
             if (g_module) g_module->onButtonEvent(event, value);
         });
     const bool registered = builder.registerButton();
+    if (registered != m_buttonRegistered) {
+        HOLDATTACK_LOG("on-screen button %s %s", kButtonId,
+                       registered ? "registered" : "rejected by the launcher");
+    }
     m_buttonRegistered = registered;
     bedrocktools::launcher::refreshExternalButtonsForModule(moduleId);
 }

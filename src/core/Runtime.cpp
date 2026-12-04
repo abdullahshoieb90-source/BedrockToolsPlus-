@@ -8,6 +8,8 @@
 #include <bedrocktools/events/EventBus.hpp>
 #include <bedrocktools/memory/Signatures.hpp>
 #include <pl/Input.hpp>
+#include <pl/Logger.hpp>
+#include <bedrocktools/Version.hpp>
 #include <atomic>
 #include <cstring>
 #include <dlfcn.h>
@@ -26,8 +28,11 @@ thread_local bool resolvingFromDlopen = false;
 void* (*dlopenOriginal)(const char*, int) = nullptr;
 bedrocktools::hooks::Handle dlopenHook = nullptr;
 bool eventsWired = false;
+std::atomic_bool menuRegistered = false;
 int containerDepth = 0;
 int chatDepth = 0;
+// Stage the last log line described, so a retried install() does not repeat it.
+std::atomic_int loggedStage{-1};
 
 class ResolveGuard {
 public:
@@ -107,22 +112,55 @@ void Runtime::wireEvents() {
     });
 }
 
-bool Runtime::install() {
-    std::lock_guard lock(installMutex);
-    if (installed.load(std::memory_order_acquire)) return true;
-    if (!resolved.load(std::memory_order_acquire) && !resolveSignatures()) return false;
-    if (!gamehooks::install()) return false;
+void Runtime::logStage(int stage, const char* message) {
+    if (loggedStage.exchange(stage, std::memory_order_relaxed) == stage) return;
+    // The preloader's shared logger lives at global scope in pl/Logger.hpp.
+    static auto& logger = preloaderLogger;
+    logger.info("[{}] {}", std::string(bedrocktools::Name), message);
+}
+
+// The Mod Menu entry is what a player notices first, so it must not depend on
+// hook placement: on a build where a signature no longer matches,
+// gamehooks::install() fails, and a menu registered after that would never
+// appear at all. Registering it first means the module is at least visible and
+// can report itself, instead of silently missing from the list.
+bool Runtime::registerMenu() {
+    if (menuRegistered.load(std::memory_order_acquire)) return true;
     registerAllModules();
     wireEvents();
     ModuleRegistry::get().initialize();
     bedrocktools::config::ConfigManager::get().load();
     registerModulesWithLauncher();
+    menuRegistered.store(true, std::memory_order_release);
+    logStage(1, "Mod Menu entries registered");
+    return true;
+}
+
+bool Runtime::install() {
+    std::lock_guard lock(installMutex);
+    if (installed.load(std::memory_order_acquire)) return true;
+
+    registerMenu();
+
+    if (!resolved.load(std::memory_order_acquire) && !resolveSignatures()) {
+        logStage(2, "signatures not found in libminecraftpe.so; nothing is hooked");
+        return false;
+    }
+    if (!gamehooks::install()) {
+        logStage(3, "game hooks could not be installed on this build; the menu is "
+                    "registered but modules will not run");
+        return false;
+    }
     installed.store(true, std::memory_order_release);
+    logStage(4, "installed");
     return true;
 }
 
 void Runtime::minecraftLoaded() {
-    if (!resolveSignatures()) return;
+    if (!resolveSignatures()) {
+        logStage(2, "signatures not found in libminecraftpe.so; nothing is hooked");
+        return;
+    }
     if (enabled.load(std::memory_order_acquire)) install();
 }
 
@@ -130,7 +168,16 @@ bool Runtime::load(pl::mod::ModContext& context) {
     bedrocktools::launcher::setJavaVm(context.javaVm());
     mResourceDirectory = context.resourceDir();
     bedrocktools::config::ConfigManager::get().setConfigPath((context.configDir() / "config.json").string());
-    if (!launcherContext()) return true;
+    // The Mod Menu does not depend on the game being present, so it is
+    // registered before anything that can decline: a process-name mismatch or a
+    // missing signature used to skip this whole function and the module simply
+    // was not in the list, with nothing in the log to say why.
+    registerMenu();
+    if (!launcherContext()) {
+        logStage(5, "loaded outside a launcher/game process; the menu is "
+                    "registered but nothing is hooked");
+        return true;
+    }
     void* minecraft = dlopen("libminecraftpe.so", RTLD_NOW | RTLD_NOLOAD);
     if (minecraft) {
         resolveSignatures();
@@ -147,7 +194,12 @@ bool Runtime::load(pl::mod::ModContext& context) {
 
 bool Runtime::enable(pl::mod::ModContext&) {
     enabled.store(true, std::memory_order_release);
-    if (!launcherContext()) return true;
+    registerMenu();
+    if (!launcherContext()) {
+        logStage(5, "loaded outside a launcher/game process; the menu is "
+                    "registered but nothing is hooked");
+        return true;
+    }
     if (!resolved.load(std::memory_order_acquire)) {
         void* minecraft = dlopen("libminecraftpe.so", RTLD_NOW | RTLD_NOLOAD);
         if (!minecraft) return true;

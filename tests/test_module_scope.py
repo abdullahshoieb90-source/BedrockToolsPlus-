@@ -45,9 +45,50 @@ class ModuleScopeTest(unittest.TestCase):
             "BEDROCKTOOLS_AUTOARMOR_ONLY": "AutoArmorModule",
             "BEDROCKTOOLS_CHESTSTEALER_ONLY": "ChestStealerModule",
             "BEDROCKTOOLS_AUTOBOW_ONLY": "AutoBowModule",
+            # A standalone target carries only its own module: if the shared
+            # group above is not excluded for it too, ModuleRegistry.cpp
+            # references every other module's constructor, the .so keeps those
+            # symbols undefined, and the preloader's RTLD_NOW dlopen fails --
+            # the pack never loads and never appears in the Mod Menu.
+            "BEDROCKTOOLS_HOLDATTACK_ONLY": "HoldAttackModule",
         }.items():
             with self.subTest(target=macro):
                 self.assertEqual(registered(macro), [module])
+
+    def test_standalone_registry_references_only_own_module(self):
+        """Every standalone registry must mention exactly one module class.
+
+        A standalone library compiles ModuleRegistry.cpp with only its own
+        module's source file. If the guard for the shared group does not exclude
+        that target too, the registry still names every other module, those
+        constructors stay undefined in the .so, and the preloader's RTLD_NOW
+        dlopen fails: the pack never loads and never shows in the Mod Menu, with
+        nothing in the log to say why. Hold Attack shipped with exactly that
+        bug. This runs the preprocessor on the real file, so it needs no NDK.
+        """
+        import subprocess
+
+        source = (ROOT / "src/modules/ModuleRegistry.cpp").read_text()
+        source = re.sub(r'^\s*#include[^\n]*$', '', source, flags=re.M)
+        for macro, module in {
+            "BEDROCKTOOLS_TRAJECTORY_ONLY": "ProjectileTrajectoryModule",
+            "BEDROCKTOOLS_ITEMHIGHLIGHTER_ONLY": "ItemHighlighterModule",
+            "BEDROCKTOOLS_BETTERF3_ONLY": "BetterF3Module",
+            "BEDROCKTOOLS_IMMERSIVEPORTALS_ONLY": "ImmersivePortalsModule",
+            "BEDROCKTOOLS_AUTOARMOR_ONLY": "AutoArmorModule",
+            "BEDROCKTOOLS_CHESTSTEALER_ONLY": "ChestStealerModule",
+            "BEDROCKTOOLS_AUTOBOW_ONLY": "AutoBowModule",
+            "BEDROCKTOOLS_HOLDATTACK_ONLY": "HoldAttackModule",
+        }.items():
+            with self.subTest(target=macro):
+                result = subprocess.run(
+                    ["c++", "-E", "-P", "-x", "c++", f"-D{macro}", "-"],
+                    input=source, text=True, capture_output=True, check=True,
+                )
+                self.assertEqual(
+                    re.findall(r"registry\.emplace<(\w+)>\(\)", result.stdout),
+                    [module],
+                )
 
     def test_standalone_sources_are_excluded_from_plus(self):
         xmake = (ROOT / "xmake.lua").read_text()
@@ -62,6 +103,7 @@ class ModuleScopeTest(unittest.TestCase):
             "AutoArmor": "src/modules/misc/autoarmor.cpp",
             "ChestStealer": "src/modules/player/cheststealer.cpp",
             "AutoBow": "src/modules/misc/autobow.cpp",
+            "HoldAttack": "src/modules/misc/holdattack.cpp",
         }
         self.assertEqual(set(re.findall(r'"(src/modules/[^"]+\.cpp)"', removed.group(1))), set(standalone.values()))
         workflow = (ROOT / ".github/workflows/build.yml").read_text()
@@ -90,6 +132,7 @@ class ModuleScopeTest(unittest.TestCase):
             "visual/blockoutline.cpp", "visual/wings.cpp", "visual/jumpcircle.cpp",
             "visual/damagecircle.cpp", "visual/hitrange.cpp", "visual/trajectory.cpp",
             "visual/itemhighlighter.cpp", "visual/immersiveportals.cpp",
+            "misc/holdattack.cpp",
         })
         registry = (ROOT / "src/modules/ModuleRegistry.cpp").read_text()
         self.assertNotIn("registry.emplace<AutoFishingModule>", registry)
