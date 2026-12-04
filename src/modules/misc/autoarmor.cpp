@@ -130,6 +130,58 @@ thread_local bool s_inContainerTick = false;
 AutoArmorModule::ClockFn s_clockOverride = nullptr;
 AutoArmorModule::ArmorContainerFn s_armorContainerOverride = nullptr;
 
+// What armor the player already carried when this container screen opened.
+//
+// Clean Up may only give away armor that arrived during the visit, and Auto
+// Armor has to establish that on its own: Chest Stealer ships as a separate
+// .so, so the shared ledger it writes into is a different copy of the globals
+// from the one linked here and is always empty as far as this module is
+// concerned. A baseline taken from the player's own slots needs no other
+// module at all, and also covers armor the player looted by hand.
+//
+// Identity is the same (rawNameId, damage) pair the ledger uses, counted:
+// holding three identical helmets and looting a fourth puts exactly one of
+// them in scope.
+struct InventoryBaseline {
+    struct Entry {
+        std::string name;
+        int damage = 0;
+        int count = 0;
+    };
+
+    void* manager = nullptr;  // the visit this baseline belongs to
+    std::array<Entry, aa::kTotalInventorySlots> entries{};
+    std::size_t size = 0;
+
+    void reset() {
+        manager = nullptr;
+        for (auto& entry : entries) entry = Entry{};
+        size = 0;
+    }
+
+    int countOf(const std::string& name, int damage) const {
+        for (std::size_t i = 0; i < size; ++i) {
+            if (entries[i].name == name && entries[i].damage == damage) return entries[i].count;
+        }
+        return 0;
+    }
+
+    void add(const std::string& name, int damage, int howMany = 1) {
+        if (name.empty() || howMany <= 0) return;
+        for (std::size_t i = 0; i < size; ++i) {
+            if (entries[i].name == name && entries[i].damage == damage) {
+                entries[i].count += howMany;
+                return;
+            }
+        }
+        if (size >= entries.size()) return;  // more identities than slots: impossible
+        entries[size].name = name;
+        entries[size].damage = damage;
+        entries[size].count = howMany;
+        ++size;
+    }
+};
+
 struct RuntimeState {
     void* trackedPlayer = nullptr;
     std::size_t gameModeOffset = 0;
@@ -143,6 +195,7 @@ struct RuntimeState {
     void* rejectedManager = nullptr;
     aa::CooldownTracker cooldown{};
     aa::HotbarEquipStateMachine hotbarSm{};
+    InventoryBaseline containerBaseline{};
 };
 
 std::mutex s_stateMutex;
@@ -849,6 +902,7 @@ void AutoArmorModule::resetRuntimeState() {
     s_state.hotbarSm.reset();
     s_state.cooldown.reset();
     s_state.rejectedManager = nullptr;
+    s_state.containerBaseline.reset();
 }
 
 namespace {
@@ -965,6 +1019,9 @@ void AutoArmorModule::onContainerLeave(void* controllerOrManager) {
         s_state.activeManager = nullptr;
         s_state.rejectedManager = nullptr;
         s_state.containerDepth = 0;
+        // The next screen is a new visit, with its own idea of what the
+        // player already had.
+        s_state.containerBaseline.reset();
     } else if (s_state.containerDepth > 0) {
         --s_state.containerDepth;
     }
@@ -1219,8 +1276,8 @@ bool runCleanUpOnContainerScreen(
             }
         }
     }
+    bool sawClassic = false;
     if (!useCombined) {
-        bool sawClassic = false;
         if (collections.hasHotbar) {
             for (std::size_t rawSlot = 0; rawSlot < aa::kHotbarSlotCount; ++rawSlot) {
                 const void* stack =
@@ -1242,17 +1299,73 @@ bool runCleanUpOnContainerScreen(
                 }
             }
         }
-        if (!sawClassic) return false;
     }
 
-    // Which of those pieces the rule is allowed to touch. With the default
-    // scope only what entered the inventory during this container visit is in
-    // scope, which the shared ledger answers.
+    // A probe that found no stack object anywhere is ambiguous: the game hands
+    // back one shared empty ItemStack both for a slot that holds nothing and
+    // for a slot that does not exist, so "the player carries nothing" and
+    // "this screen does not lay out the player's slots" read the same. The
+    // container grid settles it. If a slot over there answers with a stack
+    // object of its own then the probe works and the player really is
+    // empty-handed - someone who opened a chest with nothing on them, which is
+    // a baseline of zero and the very visit where looted armor shows up.
+    if (!useCombined && !sawClassic) {
+        bool probeWorks = false;
+        for (int slot = 0; slot < static_cast<int>(kMaxContainerSlots); ++slot) {
+            const void* stack = getTakeable(manager, BedrockSlotData{kContainerCollection, slot});
+            if (isValidPtr(stack) && stack != missingSentinel) {
+                probeWorks = true;
+                break;
+            }
+        }
+        if (!probeWorks) return false;
+    }
+
+    // The first tick of a visit only records what the player already had, so
+    // nothing that was in the inventory before the screen opened is ever in
+    // scope. Taking it here rather than on the screen-state event costs at
+    // most one tick of lateness, and a late baseline only ever counts loot as
+    // the player's own - it keeps a piece, it never gives one away.
+    bool freshBaseline = false;
+    {
+        std::lock_guard lock(s_stateMutex);
+        if (s_state.containerBaseline.manager != manager) {
+            s_state.containerBaseline.reset();
+            s_state.containerBaseline.manager = manager;
+            for (const aa::ArmorPiece& piece : inventory) {
+                if (piece.valid && !piece.rawNameId.empty()) {
+                    s_state.containerBaseline.add(piece.rawNameId, piece.damage);
+                }
+            }
+            freshBaseline = true;
+        }
+    }
+    if (freshBaseline) return false;  // nothing has arrived yet by definition
+
+    // Which of those pieces the rule is allowed to touch: the ones the player
+    // did not already have when the screen opened. Counting occurrences in
+    // slot order means the copies the player brought stay theirs and only the
+    // surplus is in scope.
+    //
+    // The ledger is consulted as well, for the piece an upgrade took off
+    // before this screen was ever opened; that one is recorded by this module
+    // itself, so it is in this library's copy of the ledger.
     std::array<bool, aa::kTotalInventorySlots> inScope{};
-    for (std::size_t i = 0; i < aa::kTotalInventorySlots; ++i) {
-        const aa::ArmorPiece& piece = inventory[i];
-        inScope[i] = piece.valid && !piece.rawNameId.empty() &&
-                     bedrocktools::sdk::armorledger::arrivedThisSession(piece.rawNameId, piece.damage);
+    {
+        std::lock_guard lock(s_stateMutex);
+        const InventoryBaseline& baseline = s_state.containerBaseline;
+        InventoryBaseline seen{};
+        for (std::size_t i = 0; i < aa::kTotalInventorySlots; ++i) {
+            const aa::ArmorPiece& piece = inventory[i];
+            if (!piece.valid || piece.rawNameId.empty()) continue;
+            seen.add(piece.rawNameId, piece.damage);
+            const bool arrivedThisVisit =
+                seen.countOf(piece.rawNameId, piece.damage) >
+                baseline.countOf(piece.rawNameId, piece.damage);
+            inScope[i] = arrivedThisVisit ||
+                         bedrocktools::sdk::armorledger::arrivedThisSession(piece.rawNameId,
+                                                                           piece.damage);
+        }
     }
 
     const aa::DisposalAction action =
@@ -1316,15 +1429,31 @@ bool runCleanUpOnContainerScreen(
         ok = handleTakeAll(manager, dstSlot, srcSlot);
     }
 
-    std::lock_guard lock(s_stateMutex);
-    s_state.cooldown.recordAction(nowMs);
+    {
+        std::lock_guard lock(s_stateMutex);
+        s_state.cooldown.recordAction(nowMs);
+    }
     if (!ok) return false;
 
-    // Chest Stealer must not pick this straight back up: that is the loop the
-    // two modules would otherwise run between them.
-    bedrocktools::sdk::armorledger::recordDisposed(
-        action.expectedRawNameId,
-        inventory[static_cast<std::size_t>(action.sourceInventorySlot)].damage);
+    const int disposedDamage =
+        inventory[static_cast<std::size_t>(action.sourceInventorySlot)].damage;
+
+    // Count the piece as something the player already had, so if Chest Stealer
+    // picks it straight back up it is out of scope and is not handed over a
+    // second time. Without this the two modules would pass it back and forth
+    // for as long as the screen is open -- and the ledger below cannot stop
+    // that on its own, because Chest Stealer ships as its own .so and reads a
+    // different copy of these globals.
+    {
+        std::lock_guard lock(s_stateMutex);
+        if (s_state.containerBaseline.manager == manager) {
+            s_state.containerBaseline.add(action.expectedRawNameId, disposedDamage);
+        }
+    }
+
+    // Still recorded: inside a build where both modules live in the same
+    // library this is what stops Chest Stealer wanting the piece again.
+    bedrocktools::sdk::armorledger::recordDisposed(action.expectedRawNameId, disposedDamage);
     return true;
 }
 

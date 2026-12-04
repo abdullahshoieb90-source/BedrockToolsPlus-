@@ -1463,8 +1463,12 @@ void testCleanUpReachesAChestNotJustAHopper() {
         // path tracks; prime it the way a real session does.
         g_nowMs += 100ULL;
         mod.onLocalPlayerTick(scene->player.ptr());
-        g_nowMs += 100ULL;
-        mod.onContainerTick(screen.ptr());
+        // The first container tick only records what the player already had;
+        // the ledger entry above is what puts this piece in scope on the next.
+        for (int tick = 0; tick < 3; ++tick) {
+            g_nowMs += 100ULL;
+            mod.onContainerTick(screen.ptr());
+        }
 
         const std::string moved = fakeGetRawNameId(scene->grid.slots[0].bytes.data());
         const std::uint64_t disposed = mod.disposeCount();
@@ -1542,8 +1546,10 @@ void testCleanUpReachesAChestNotJustAHopper() {
 
         g_nowMs += 100ULL;
         mod.onLocalPlayerTick(scene->player.ptr());
-        g_nowMs += 100ULL;
-        mod.onContainerTick(screen.ptr());
+        for (int tick = 0; tick < 3; ++tick) {
+            g_nowMs += 100ULL;
+            mod.onContainerTick(screen.ptr());
+        }
 
         assert(mod.disposeCount() == 0);
         assert(scene->mgr.placeOneCalls == 0);
@@ -1555,6 +1561,186 @@ void testCleanUpReachesAChestNotJustAHopper() {
 
     pl::memory::clearFakeVtableFunctions();
     std::cout << "[PASS] Clean Up reaches a chest, not just a hopper\n";
+}
+
+// ---------------------------------------------------------------------------
+// Scope: armor that arrived during the visit
+// ---------------------------------------------------------------------------
+// Reported: Clean Up handed back the piece an upgrade had taken off, but never
+// the armor the player had looted and never worn.
+//
+// Cause: scope was decided purely from the shared ArmorLedger, and Chest
+// Stealer ships as its own .so. Each library links its own copy of those
+// globals, so Chest Stealer's recordArrived() landed in a registry this module
+// cannot see. The only entries Auto Armor ever found were the ones it wrote
+// itself -- the piece displaced by an upgrade -- which is exactly the half
+// that worked.
+//
+// Auto Armor now answers the question on its own, by comparing the inventory
+// against what the player already had when the screen opened. These cases run
+// with the ledger deliberately empty, the way it really is on a device.
+
+void testArrivedDuringVisitIsInScopeWithoutTheLedger() {
+    FakeItemDef netheriteChest("netherite_chestplate", 592);
+    FakeItemDef diamondChest("diamond_chestplate", 528);
+    FakeItemDef ironChest("iron_chestplate", 240);
+    FakeItemDef cobblestone("cobblestone", 0);
+
+    struct Scene {
+        FakePlayer player{};
+        FakeFillingContainer grid;
+        FakeContainerManager mgr{};
+        explicit Scene(std::size_t slots) : grid(slots) {}
+    };
+
+    auto newScene = [&](Scene& scene) {
+        AutoArmorModule::setClockOverrideForTest(&fakeClockMs);
+        AutoArmorModule::setArmorContainerOverrideForTest(&fakeArmorContainerOverride);
+        scene.mgr.armor = nullptr;
+        scene.mgr.inv = &scene.player.inv;
+        scene.mgr.container = &scene.grid;
+        scene.mgr.pocketUi = true;
+        scene.mgr.populateContainersMap({
+            "container_items",
+            "combined_hotbar_and_inventory_items",
+            "cursor_items",
+        });
+    };
+
+    // 1. Armor the player walked in with is never given away, however badly it
+    //    loses -- and the ledger stays empty throughout.
+    {
+        AutoArmorModule::resetRuntimeForTest();
+        bedrocktools::sdk::armorledger::clearSession();
+        g_nbtTrees.clear();
+        g_stackRawNames.clear();
+
+        auto scene = std::unique_ptr<Scene>(new Scene(27));
+        g_activeFakePlayer = &scene->player;
+        newScene(*scene);
+        setFakeStack(scene->player.armor.slots[1], &netheriteChest, "netherite_chestplate");
+        setFakeStack(scene->player.inv.slots[20], &ironChest, "iron_chestplate");
+        FakeContainerScreenController screen(&scene->mgr);
+
+        AutoArmorModule mod;
+        mod.enabled = true;
+        mod.onMenuConfigChanged("equipDelayMs", "0");
+        mod.onMenuConfigChanged("cleanUpArmor", "true");
+
+        g_nowMs += 100ULL;
+        mod.onLocalPlayerTick(scene->player.ptr());
+        for (int tick = 0; tick < 4; ++tick) {
+            g_nowMs += 100ULL;
+            mod.onContainerTick(screen.ptr());
+        }
+        assert(mod.disposeCount() == 0);
+        assert(fakeGetRawNameId(scene->player.inv.slots[20].bytes.data()) == "iron_chestplate");
+        mod.onContainerLeave(scene->mgr.ptr());
+        g_activeFakePlayer = nullptr;
+    }
+
+    // 2. The reported case: armor that lands in the inventory after the screen
+    //    opened is handed back, with nothing ever recorded in the ledger.
+    {
+        AutoArmorModule::resetRuntimeForTest();
+        bedrocktools::sdk::armorledger::clearSession();
+        g_nbtTrees.clear();
+        g_stackRawNames.clear();
+
+        auto scene = std::unique_ptr<Scene>(new Scene(27));
+        g_activeFakePlayer = &scene->player;
+        newScene(*scene);
+        setFakeStack(scene->player.armor.slots[1], &netheriteChest, "netherite_chestplate");
+        // A chest with something in it: this is a player who walked up with an
+        // empty inventory and is looting.
+        setFakeStack(scene->grid.slots[3], &cobblestone, "cobblestone");
+        FakeContainerScreenController screen(&scene->mgr);
+
+        AutoArmorModule mod;
+        mod.enabled = true;
+        mod.onMenuConfigChanged("equipDelayMs", "0");
+        mod.onMenuConfigChanged("cleanUpArmor", "true");
+
+        // First tick: the baseline. The inventory holds no armor yet.
+        g_nowMs += 100ULL;
+        mod.onLocalPlayerTick(scene->player.ptr());
+        g_nowMs += 100ULL;
+        mod.onContainerTick(screen.ptr());
+        assert(mod.disposeCount() == 0);
+
+        // Chest Stealer drops a weaker chestplate in. Nothing tells Auto Armor
+        // where it came from -- the ledger is another library's and is empty.
+        setFakeStack(scene->player.inv.slots[20], &diamondChest, "diamond_chestplate");
+        assert(!bedrocktools::sdk::armorledger::arrivedThisSession("diamond_chestplate", 0));
+
+        g_nowMs += 100ULL;
+        mod.onContainerTick(screen.ptr());
+        assert(mod.disposeCount() == 1);
+        assert(fakeGetRawNameId(scene->grid.slots[0].bytes.data()) == "diamond_chestplate");
+        assert(fakeGetRawNameId(scene->player.inv.slots[20].bytes.data()).empty());
+
+        // And if it comes straight back, it is the player's again: handing it
+        // over a second time is the loop the two modules would otherwise run.
+        setFakeStack(scene->player.inv.slots[20], &diamondChest, "diamond_chestplate");
+        for (int tick = 0; tick < 3; ++tick) {
+            g_nowMs += 100ULL;
+            mod.onContainerTick(screen.ptr());
+        }
+        assert(mod.disposeCount() == 1);
+        assert(fakeGetRawNameId(scene->player.inv.slots[20].bytes.data()) == "diamond_chestplate");
+
+        mod.onContainerLeave(scene->mgr.ptr());
+        g_activeFakePlayer = nullptr;
+    }
+
+    // 3. Duplicates: the copies the player brought stay theirs, only the
+    //    surplus is in scope.
+    {
+        AutoArmorModule::resetRuntimeForTest();
+        bedrocktools::sdk::armorledger::clearSession();
+        g_nbtTrees.clear();
+        g_stackRawNames.clear();
+
+        auto scene = std::unique_ptr<Scene>(new Scene(27));
+        g_activeFakePlayer = &scene->player;
+        newScene(*scene);
+        setFakeStack(scene->player.armor.slots[1], &netheriteChest, "netherite_chestplate");
+        setFakeStack(scene->player.inv.slots[10], &diamondChest, "diamond_chestplate");
+        setFakeStack(scene->player.inv.slots[11], &diamondChest, "diamond_chestplate");
+        FakeContainerScreenController screen(&scene->mgr);
+
+        AutoArmorModule mod;
+        mod.enabled = true;
+        mod.onMenuConfigChanged("equipDelayMs", "0");
+        mod.onMenuConfigChanged("cleanUpArmor", "true");
+
+        g_nowMs += 100ULL;
+        mod.onLocalPlayerTick(scene->player.ptr());
+        g_nowMs += 100ULL;
+        mod.onContainerTick(screen.ptr());   // baseline: two diamond chestplates
+
+        // A third one arrives.
+        setFakeStack(scene->player.inv.slots[12], &diamondChest, "diamond_chestplate");
+        for (int tick = 0; tick < 5; ++tick) {
+            g_nowMs += 100ULL;
+            mod.onContainerTick(screen.ptr());
+        }
+        // Exactly one given back; the player keeps the two they came with.
+        assert(mod.disposeCount() == 1);
+        int left = 0;
+        for (std::size_t slot = 10; slot <= 12; ++slot) {
+            if (fakeGetRawNameId(scene->player.inv.slots[slot].bytes.data()) ==
+                "diamond_chestplate") {
+                ++left;
+            }
+        }
+        assert(left == 2);
+
+        mod.onContainerLeave(scene->mgr.ptr());
+        g_activeFakePlayer = nullptr;
+    }
+
+    std::cout << "[PASS] Clean Up scopes by what arrived this visit, with no ledger help\n";
 }
 
 } // namespace
@@ -1572,6 +1758,7 @@ int main() {
     testScreenToggleButton();
     testRealDeviceRegressions();
     testCleanUpReachesAChestNotJustAHopper();
+    testArrivedDuringVisitIsInScopeWithoutTheLedger();
     std::cout << "ALL AUTO ARMOR TESTS PASSED\n";
     return 0;
 }
