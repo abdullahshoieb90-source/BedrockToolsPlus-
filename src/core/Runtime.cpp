@@ -108,6 +108,7 @@ void Runtime::wireEvents() {
 }
 
 bool Runtime::install() {
+    fprintf(stderr, "[Cape DEBUG] Runtime::install called, installed=%d, resolved=%d\n", installed.load() ? 1 : 0, resolved.load() ? 1 : 0);
     std::lock_guard lock(installMutex);
     if (installed.load(std::memory_order_acquire)) return true;
     if (!resolved.load(std::memory_order_acquire) && !resolveSignatures()) return false;
@@ -127,6 +128,7 @@ void Runtime::minecraftLoaded() {
 }
 
 bool Runtime::load(pl::mod::ModContext& context) {
+    fprintf(stderr, "[Cape DEBUG] Runtime::load called\n");
     bedrocktools::launcher::setJavaVm(context.javaVm());
     mResourceDirectory = context.resourceDir();
     bedrocktools::config::ConfigManager::get().setConfigPath((context.configDir() / "config.json").string());
@@ -146,6 +148,7 @@ bool Runtime::load(pl::mod::ModContext& context) {
 }
 
 bool Runtime::enable(pl::mod::ModContext&) {
+    fprintf(stderr, "[Cape DEBUG] Runtime::enable called, launcherContext=%d\n", launcherContext() ? 1 : 0);
     enabled.store(true, std::memory_order_release);
     if (!launcherContext()) return true;
     if (!resolved.load(std::memory_order_acquire)) {
