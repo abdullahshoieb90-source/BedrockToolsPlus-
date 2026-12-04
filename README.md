@@ -269,7 +269,10 @@ The **Sodium** module is a native performance module: it removes draw calls the 
 
 - **Entity Culling** is the master switch. The module hooks `ActorRenderDispatcher::render` — the entry every entity and block-entity model (chests, signs, conduits, chalkboards) is drawn through — and skips the call when the actor is outside the view (**Entity Culling Frustum**), farther away than **Entity Culling Distance** blocks, or hidden behind solid blocks (**Occlusion Culling**, off by default).
 - **Entity Culling Players** opts other players into distance and occlusion culling. It is off by default because a player behind a wall still has a name tag that shows through it.
+- **Entity Culling Budget** caps how many actors one frame may draw. Once a frame has drawn that many, anything farther than 24 blocks is skipped until the next frame; actors near the camera and the local player are always drawn. `0` (the default) means no limit.
+- **Auto Performance** watches the frame rate and, while it stays under **Auto Fps Threshold** (40 by default), shortens the entity distance step by step — down to 30 % of your setting, never below 24 blocks — and at the lowest levels applies a 48-actor budget. It gives the detail back two seconds after the frame rate recovers. It is off by default, and the time **Fps Cap** itself waits is not counted as lag.
 - **Disable V Sync** removes the frame-rate cap for the game surface (more frames, more heat and battery use).
+- **Fps Cap** caps the frame rate of the game surface (`0` = off). A phone that runs flat out heats up and throttles, which is what a cap avoids; it is independent of **Disable V Sync**, so a cap of 60 with V-Sync removed holds 60 on a 120 Hz screen.
 
 Every option fails safe: the local player, anything within 3 blocks of the camera, an actor or camera the module cannot read, and a missing signature are all left to the game. **Occlusion Culling** samples points on the actor's box, so an actor visible only through a very narrow gap can be hidden; keep it off if you notice that.
 

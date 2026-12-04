@@ -14,6 +14,7 @@
 //        -I tests/fakejson -pthread tests/sodium_module_test.cpp -o /tmp/sodium_module_test
 // Run:   /tmp/sodium_module_test
 
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -287,23 +288,98 @@ int main() {
     g_wallEnabled = true;
     module.loadConfig(configWith(true, true, 128, false, false));
 
+    std::printf("entity budget\n");
+    auto mid = makeActor(0.0f, 64.0f, 100.0f);
+    auto close = makeActor(0.0f, 64.0f, 10.0f);
+    nlohmann::json budgetConfig = configWith(true, true, 512, false, false);
+    budgetConfig["entityCullingBudget"] = 2;
+    module.loadConfig(budgetConfig);
+    renderLevelDetour(scene.renderer.data(), nullptr, nullptr);
+    check(renders(ahead->ptr()), "the first actor of a frame is drawn");
+    check(renders(close->ptr()), "the second actor of a frame is drawn");
+    check(!renders(mid->ptr()), "an actor beyond 24 blocks is skipped once the frame spent its budget");
+    check(renders(close->ptr()), "an actor within 24 blocks is still drawn over budget");
+    check(renders(player.ptr()), "the local player is still drawn over budget");
+    renderLevelDetour(scene.renderer.data(), nullptr, nullptr);
+    check(renders(mid->ptr()), "the budget starts over on the next frame");
+    budgetConfig["entityCullingBudget"] = 0;
+    module.loadConfig(budgetConfig);
+    check(renders(mid->ptr()), "a budget of 0 means no limit");
+
+    std::printf("adaptive quality\n");
+    module.loadConfig(configWith(true, true, 512, false, false));
+    check(renders(mid->ptr()), "without a limit an actor 100 blocks away is drawn");
+    g_autoDistanceCap.store(40.0f, std::memory_order_relaxed);
+    check(!renders(mid->ptr()), "the adaptive distance cap culls it");
+    check(renders(close->ptr()), "the adaptive distance cap keeps a close actor");
+    g_autoDistanceCap.store(0.0f, std::memory_order_relaxed);
+    g_autoBudget.store(1, std::memory_order_relaxed);
+    renderLevelDetour(scene.renderer.data(), nullptr, nullptr);
+    check(renders(close->ptr()), "the adaptive budget lets the first actor through");
+    check(!renders(mid->ptr()), "the adaptive budget culls the next distant actor");
+    g_autoBudget.store(0, std::memory_order_relaxed);
+    nlohmann::json autoConfig = configWith(true, true, 512, false, false);
+    autoConfig["autoPerformance"] = true;
+    module.loadConfig(autoConfig);
+    check(g_autoActive.load(std::memory_order_relaxed), "auto performance arms itself when switched on");
+    g_autoDistanceCap.store(40.0f, std::memory_order_relaxed);
+    autoConfig["autoPerformance"] = false;
+    module.loadConfig(autoConfig);
+    check(!g_autoActive.load(std::memory_order_relaxed) && g_autoDistanceCap.load(std::memory_order_relaxed) == 0.0f &&
+              g_autoBudget.load(std::memory_order_relaxed) == 0,
+          "switching auto performance off clears the limits");
+
+    std::printf("frame cap\n");
+    module.loadConfig(configWith(true, true, 128, false, false));
+    module.onFrame();
+    nlohmann::json capConfig = configWith(true, true, 128, false, false);
+    capConfig["fpsCap"] = 60;
+    module.loadConfig(capConfig);
+    check(g_fpsCap.load(std::memory_order_relaxed) == 60, "the cap is published to the frame event");
+    const auto capStart = std::chrono::steady_clock::now();
+    module.onFrame();
+    const double capWaited = std::chrono::duration<double>(std::chrono::steady_clock::now() - capStart).count();
+    check(capWaited >= 0.008, "a frame that arrives early waits for the cap");
+    check(capWaited < 0.5, "the wait is bounded by one frame");
+    const auto onTimeStart = std::chrono::steady_clock::now();
+    module.onFrame();
+    const double onTimeWaited = std::chrono::duration<double>(std::chrono::steady_clock::now() - onTimeStart).count();
+    check(onTimeWaited < 0.012, "a frame that arrives on time is not delayed");
+    capConfig["fpsCap"] = 0;
+    module.loadConfig(capConfig);
+    check(g_fpsCap.load(std::memory_order_relaxed) == 0, "a cap of 0 is published as no cap");
+
     std::printf("config\n");
-    module.loadConfig(configWith(true, false, 64, true, true));
+    nlohmann::json full = configWith(true, false, 64, true, true);
+    full["entityCullingBudget"] = 80;
+    full["autoPerformance"] = true;
+    full["autoFpsThreshold"] = 50;
+    full["fpsCap"] = 45;
+    module.loadConfig(full);
     nlohmann::json saved;
     module.saveConfig(saved);
     check(saved.contains("entityCulling") && saved.contains("entityCullingFrustum") &&
               saved.contains("entityCullingDistance") && saved.contains("entityCullingPlayers") &&
-              saved.contains("occlusionCulling") && saved.contains("disableVSync"),
+              saved.contains("occlusionCulling") && saved.contains("disableVSync") &&
+              saved.contains("entityCullingBudget") && saved.contains("autoPerformance") &&
+              saved.contains("autoFpsThreshold") && saved.contains("fpsCap"),
           "every menu setting is saved");
     SodiumModule restored;
     restored.loadConfig(saved);
     check(restored.entityCulling && !restored.entityCullingFrustum && restored.entityCullingDistance == 64 &&
-              restored.entityCullingPlayers && restored.occlusionCulling && !restored.disableVSync,
+              restored.entityCullingPlayers && restored.occlusionCulling && !restored.disableVSync &&
+              restored.entityCullingBudget == 80 && restored.autoPerformance &&
+              restored.autoFpsThreshold == 50 && restored.fpsCap == 45,
           "a saved config restores the same settings");
     nlohmann::json nonsense;
     nonsense["entityCullingDistance"] = 100000;
+    nonsense["entityCullingBudget"] = 100000;
+    nonsense["autoFpsThreshold"] = 1;
+    nonsense["fpsCap"] = 100000;
     restored.loadConfig(nonsense);
     check(restored.entityCullingDistance == 512, "an out-of-range distance is clamped");
+    check(restored.entityCullingBudget == 512 && restored.autoFpsThreshold == 10 && restored.fpsCap == 240,
+          "an out-of-range budget, threshold and cap are clamped");
 
     std::printf("lifecycle\n");
     module.onFrame();

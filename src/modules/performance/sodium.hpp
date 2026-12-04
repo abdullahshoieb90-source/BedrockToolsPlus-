@@ -1,6 +1,8 @@
 #pragma once
 
 #include "../Module.hpp"
+#include "sodium_adaptive.hpp"
+#include <chrono>
 #include <cstdint>
 
 // Sodium
@@ -17,6 +19,14 @@
 //   * completely outside the view frustum,
 //   * farther away than the configured limit, or
 //   * (opt-in) hidden behind solid blocks.
+//
+// On top of that the module can
+//
+//   * cap how many actors one frame may draw (Entity Culling Budget),
+//   * watch the frame rate and draw less while it stays low (Auto
+//     Performance), and
+//   * cap the frame rate itself (FPS Cap), which keeps a phone from
+//     throttling in the first place.
 //
 // Everything is fail-open: a camera or box that cannot be read, an actor
 // close to the camera, and the local player are always drawn, so a wrong
@@ -50,6 +60,17 @@ public:
     // Removes the V-Sync cap for the game surface (more frames, more heat).
     bool disableVSync = false;
 
+    // Actors one frame may draw. Once a frame has drawn this many, anything
+    // farther than 24 blocks is skipped until the next frame. 0 = no limit.
+    int entityCullingBudget = 0;
+    // Watches the frame rate and shortens the entity distance (and, at the
+    // lowest levels, applies an entity budget) while it stays under
+    // autoFpsThreshold; the settings above are restored as it recovers.
+    bool autoPerformance = false;
+    int autoFpsThreshold = 40; // FPS
+    // Frame-rate cap for the game surface. 0 = off.
+    int fpsCap = 0;
+
     // Actors the dispatcher hook skipped / let through in the last frame
     // that finished rendering. Useful to confirm the module is doing
     // something; they are not shown in the menu.
@@ -59,6 +80,22 @@ public:
 private:
     // Copies the settings into the atomics the render-thread hook reads.
     void publishSettings();
+    // Applies the frame cap and feeds one frame into the frame-rate window.
+    void paceFrame(std::chrono::steady_clock::time_point now);
+    // Evaluates the frame-rate window once a second and moves the adaptive
+    // quality level. Returns the frame rate the window measured (0 = no
+    // measurement yet).
+    double updateFrameRate(std::chrono::steady_clock::time_point now);
 
     bool m_hooksInstalled = false;
+
+    // Frame pacing and the adaptive controller. Only touched from onFrame,
+    // which the frame event calls on the render thread.
+    sodium::AutoController m_auto;
+    std::chrono::steady_clock::time_point m_lastFrame{};
+    std::chrono::steady_clock::time_point m_windowStart{};
+    double m_windowSlept = 0.0;
+    unsigned m_windowFrames = 0;
+    bool m_hasLastFrame = false;
+    bool m_hasWindow = false;
 };

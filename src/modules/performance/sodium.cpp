@@ -15,9 +15,12 @@
 #include <cstdint>
 #include <cstring>
 #include <dlfcn.h>
+#include <thread>
 
-// The culling itself lives in sodium_cull.hpp (pure math, host-tested). This
-// file only reads the game state the hook needs and installs the hooks.
+// The culling itself lives in sodium_cull.hpp and the frame pacing and
+// adaptive quality in sodium_adaptive.hpp (both pure, host-tested). This file
+// only reads the game state the hook needs, installs the hooks and feeds the
+// frame event into the controller.
 
 namespace {
 
@@ -59,6 +62,13 @@ std::atomic<bool> g_distance{true};
 std::atomic<bool> g_occlusion{false};
 std::atomic<bool> g_cullPlayers{false};
 std::atomic<float> g_maxDistance{128.0f};
+std::atomic<int> g_entityBudget{0};
+// Adaptive quality, written once a second by the frame-rate window. A
+// distance cap of 0 means "the player's own limit".
+std::atomic<bool> g_autoActive{false};
+std::atomic<float> g_autoDistanceCap{0.0f};
+std::atomic<int> g_autoBudget{0};
+std::atomic<int> g_fpsCap{0};
 
 // --- Game state observed through passive hooks -----------------------------
 std::atomic<void*> g_localPlayer{nullptr};
@@ -93,6 +103,8 @@ sodium::Settings currentSettings() {
     settings.occlusion = g_occlusion.load(std::memory_order_relaxed);
     settings.cullPlayers = g_cullPlayers.load(std::memory_order_relaxed);
     settings.maxDistance = g_maxDistance.load(std::memory_order_relaxed);
+    const float autoCap = g_autoDistanceCap.load(std::memory_order_relaxed);
+    if (autoCap > 0.0f) settings.maxDistance = std::min(settings.maxDistance, autoCap);
     return settings;
 }
 
@@ -266,6 +278,15 @@ bool shouldSkipActor(void* actor) {
 
     sodium::Settings settings = currentSettings();
     if (!camera.frustumReliable) settings.frustum = false;
+
+    // Entity budget: once this frame spent its allowance, only what is close
+    // to the camera is still drawn.
+    const int budget = std::max(g_entityBudget.load(std::memory_order_relaxed),
+                                g_autoBudget.load(std::memory_order_relaxed));
+    if (budget > 0 && g_drawnThisFrame.load(std::memory_order_relaxed) >= static_cast<std::uint32_t>(budget)) {
+        settings.distance = true;
+        settings.maxDistance = std::min(settings.maxDistance, sodium::kBudgetDistance);
+    }
     const sodium::World world = settings.occlusion ? worldFor(localPlayer) : sodium::World{};
 
     const sodium::Decision decision =
@@ -374,8 +395,9 @@ void applyVSync(bool disable) {
 SodiumModule::SodiumModule()
     : Module("Sodium",
              "Performance: skips drawing entities and block-entity models that are outside the view, too far "
-             "away, or hidden behind solid blocks, and can remove the V-Sync cap. Every option fails safe - "
-             "anything the module cannot read is still drawn.") {
+             "away, or hidden behind solid blocks, can cap how many one frame draws, can lower the detail by "
+             "itself while the frame rate is low, and can cap or uncap the frame rate. Every option fails safe "
+             "- anything the module cannot read is still drawn.") {
     // Nothing to drag around in the HUD editor.
     hideInHudEditor = true;
 }
@@ -397,6 +419,19 @@ void SodiumModule::publishSettings() {
     g_cullPlayers.store(entityCullingPlayers, std::memory_order_relaxed);
     g_maxDistance.store(static_cast<float>(std::clamp(entityCullingDistance, 0, 512)), std::memory_order_relaxed);
     g_cullingActive.store(enabled && entityCulling, std::memory_order_relaxed);
+    g_entityBudget.store(std::clamp(entityCullingBudget, 0, 512), std::memory_order_relaxed);
+    g_fpsCap.store(enabled ? std::clamp(fpsCap, 0, 240) : 0, std::memory_order_relaxed);
+
+    // The adaptive controller only runs while the module, the master switch
+    // and Auto Performance are all on; any other combination starts over
+    // from the player's own settings.
+    const bool autoActive = enabled && autoPerformance && entityCulling;
+    g_autoActive.store(autoActive, std::memory_order_relaxed);
+    if (!autoActive) {
+        m_auto.reset();
+        g_autoDistanceCap.store(0.0f, std::memory_order_relaxed);
+        g_autoBudget.store(0, std::memory_order_relaxed);
+    }
 }
 
 void SodiumModule::onInit() {
@@ -430,17 +465,75 @@ void SodiumModule::onInit() {
 
 void SodiumModule::onEnable() {
     publishSettings();
+    m_hasLastFrame = false;
+    m_hasWindow = false;
 }
 
 void SodiumModule::onDisable() {
     publishSettings();
     applyVSync(false);
+    m_hasLastFrame = false;
+    m_hasWindow = false;
+}
+
+// Frame cap: waits before the frame is presented so the frame rate does not
+// exceed the cap. It only ever waits; a frame that already took longer than
+// the budget is never delayed.
+void SodiumModule::paceFrame(std::chrono::steady_clock::time_point now) {
+    const int cap = g_fpsCap.load(std::memory_order_relaxed);
+    if (cap > 0 && m_hasLastFrame) {
+        const double elapsed = std::chrono::duration<double>(now - m_lastFrame).count();
+        const double wait = sodium::frameWaitSeconds(cap, elapsed);
+        if (wait > 0.0) {
+            std::this_thread::sleep_for(std::chrono::duration<double>(wait));
+            m_windowSlept += wait;
+        }
+    }
+    // The next frame is measured from this frame's start, before any wait.
+    m_lastFrame = now;
+    m_hasLastFrame = true;
+}
+
+// One-second frame-rate window. Once a second it hands the measured rate to
+// the adaptive controller, which shortens the entity distance (and applies an
+// entity budget at the lowest levels) while the rate stays low.
+double SodiumModule::updateFrameRate(std::chrono::steady_clock::time_point now) {
+    if (!m_hasWindow) {
+        m_windowStart = now;
+        m_windowFrames = 0;
+        m_windowSlept = 0.0;
+        m_hasWindow = true;
+        return 0.0;
+    }
+
+    ++m_windowFrames;
+    const double windowSeconds = std::chrono::duration<double>(now - m_windowStart).count();
+    if (windowSeconds < 1.0) return 0.0;
+
+    // A capped frame rate is not lag: the time the module itself waited is
+    // taken out before the rate is judged.
+    const double effective = windowSeconds - m_windowSlept;
+    const double fps = effective > 0.0 ? static_cast<double>(m_windowFrames) / effective : 0.0;
+    m_windowStart = now;
+    m_windowFrames = 0;
+    m_windowSlept = 0.0;
+
+    if (!g_autoActive.load(std::memory_order_relaxed)) return fps;
+    m_auto.update(fps, autoFpsThreshold);
+    g_autoDistanceCap.store(sodium::autoDistanceCap(m_auto.level, g_maxDistance.load(std::memory_order_relaxed)),
+                            std::memory_order_relaxed);
+    g_autoBudget.store(sodium::autoEntityBudget(m_auto.level), std::memory_order_relaxed);
+    return fps;
 }
 
 void SodiumModule::onFrame() {
     // Called from the frame event with the game's EGL context current. It
     // retries every frame until the driver accepts the interval, then stops.
     applyVSync(disableVSync);
+
+    const auto now = std::chrono::steady_clock::now();
+    paceFrame(now);
+    updateFrameRate(now);
 }
 
 void SodiumModule::loadConfig(const nlohmann::json& j) {
@@ -464,6 +557,18 @@ void SodiumModule::loadConfig(const nlohmann::json& j) {
     if (j.contains("disableVSync")) {
         try { disableVSync = j["disableVSync"].get<bool>(); } catch (...) {}
     }
+    if (j.contains("entityCullingBudget")) {
+        try { entityCullingBudget = std::clamp(j["entityCullingBudget"].get<int>(), 0, 512); } catch (...) {}
+    }
+    if (j.contains("autoPerformance")) {
+        try { autoPerformance = j["autoPerformance"].get<bool>(); } catch (...) {}
+    }
+    if (j.contains("autoFpsThreshold")) {
+        try { autoFpsThreshold = std::clamp(j["autoFpsThreshold"].get<int>(), 10, 120); } catch (...) {}
+    }
+    if (j.contains("fpsCap")) {
+        try { fpsCap = std::clamp(j["fpsCap"].get<int>(), 0, 240); } catch (...) {}
+    }
 
     publishSettings();
 }
@@ -477,4 +582,8 @@ void SodiumModule::saveConfig(nlohmann::json& j) {
     j["entityCullingPlayers"] = entityCullingPlayers;
     j["occlusionCulling"] = occlusionCulling;
     j["disableVSync"] = disableVSync;
+    j["entityCullingBudget"] = entityCullingBudget;
+    j["autoPerformance"] = autoPerformance;
+    j["autoFpsThreshold"] = autoFpsThreshold;
+    j["fpsCap"] = fpsCap;
 }

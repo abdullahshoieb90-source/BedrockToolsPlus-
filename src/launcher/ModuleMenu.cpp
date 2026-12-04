@@ -47,6 +47,10 @@ static const ExplicitDependency kExplicitDependencies[] = {
     // the owning toggle, so the prefix heuristic cannot find it.
     {"disposalScope", "cleanUpArmor"},
     {"keepEnchantedArmor", "cleanUpArmor"},
+
+    // Sodium: the frame rate Auto Performance aims for only matters while
+    // Auto Performance itself is on.
+    {"autoFpsThreshold", "autoPerformance"},
 };
 
 static const char* explicitParentFor(const std::string& key) {
@@ -228,6 +232,16 @@ void registerModulesWithLauncher() {
                         // Sodium: how far away entities are still drawn, in blocks.
                         minVal = 16;
                         maxVal = 512;
+                    } else if (kLower == "entitycullingbudget") {
+                        // Sodium: actors one frame may draw (0 = no limit).
+                        maxVal = 256;
+                    } else if (kLower == "autofpsthreshold") {
+                        // Sodium: the frame rate Auto Performance aims for.
+                        minVal = 10;
+                        maxVal = 120;
+                    } else if (kLower == "fpscap") {
+                        // Sodium: frame-rate cap (0 = off).
+                        maxVal = 240;
                     } else if (kLower == "portalrange") {
                         minVal = 8;
                         maxVal = 40;
