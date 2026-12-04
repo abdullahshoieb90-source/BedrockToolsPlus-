@@ -15,7 +15,7 @@ The source is public so people can study how a real LeviLauncher mod is structur
 ## Features
 
 - Native C++20 mod built for LeviLauncher and Preloader
-- 13 configurable modules in the main pack, plus single-module packs built from the same tree
+- 14 configurable modules in the main pack, plus single-module packs built from the same tree
 - Public headers for Minecraft wrappers, offsets, signatures, and utilities
 - Typed event system with runtime subscriptions for other native mods
 - LeviLauncher mod-menu integration and persistent configuration
@@ -28,6 +28,8 @@ The source is public so people can study how a real LeviLauncher mod is structur
 **HUD:** Effect Display, Crosshair, Inventory HUD, Armor
 
 **Misc:** Hit Sound, CommentKey, Command Hotkey
+
+**Performance:** Sodium
 
 ### Standalone packs
 
@@ -44,6 +46,8 @@ Some modules are not part of `BedrockToolsPlus.levipack` at all: they are built 
 | `ImmersivePortals.levipack` | Immersive Portals |
 
 A standalone pack carries only the hooks its own module needs, keeps its settings in its own `config.json` (for example `/sdcard/games/ChestStealer/config.json`), and shows up as its own entry in the launcher's mod list — it does not add anything to the BedrockToolsPlus menu.
+
+`Sodium.levipack` is built the same way, with one difference: Sodium is also a module of `BedrockToolsPlus.levipack`, so that pack is the same module for players who only want this one.
 
 ### On-screen buttons
 
@@ -258,6 +262,22 @@ It works on every storage screen, not only the ones whose container manager happ
 "Arrived during this visit" is answered by Auto Armor itself: the first tick with a storage screen open records what you were already carrying, and anything beyond that record arrived here. That matters because the packs are separate libraries — `AutoArmor.levipack` and `ChestStealer.levipack` each carry their own copy of the shared ledger, so what Chest Stealer notes down is not visible to Auto Armor when the two are installed side by side. Deciding from its own observation also covers the armor you picked up by hand, which no ledger ever hears about. A piece Auto Armor hands back is immediately counted as yours again, so if Chest Stealer takes it out once more the two do not pass it between them; inside the combined build the shared ledger (`include/bedrocktools/sdk/ArmorLedger.hpp`) stops that on the other side too.
 
 The decision rules, the selection order and the ledger are covered on the host by `tests/autoarmor_test.cpp` and `tests/armorledger_test.cpp`. The shared on-screen keycap is covered by `tests/overlaytoggle_test.cpp`.
+
+## Sodium
+
+The **Sodium** module is a native performance module: it removes draw calls the game would spend on actors nobody can see. It is *not* the Java Edition Sodium mod (Bedrock's renderer cannot be replaced from a client module) and it makes no FPS promise.
+
+- **Entity Culling** is the master switch. The module hooks `ActorRenderDispatcher::render` — the entry every entity and block-entity model (chests, signs, conduits, chalkboards) is drawn through — and skips the call when the actor is outside the view (**Entity Culling Frustum**), farther away than **Entity Culling Distance** blocks, or hidden behind solid blocks (**Occlusion Culling**, off by default).
+- **Entity Culling Players** opts other players into distance and occlusion culling. It is off by default because a player behind a wall still has a name tag that shows through it.
+- **Entity Culling Budget** caps how many actors one frame may draw. Once a frame has drawn that many, anything farther than 24 blocks is skipped until the next frame; actors near the camera and the local player are always drawn. `0` (the default) means no limit.
+- **Auto Performance** watches the frame rate and, while it stays under **Auto Fps Threshold** (40 by default), shortens the entity distance step by step — down to 30 % of your setting, never below 24 blocks — and at the lowest levels applies a 48-actor budget. It gives the detail back two seconds after the frame rate recovers. It is off by default, and the time **Fps Cap** itself waits is not counted as lag.
+- **Disable V Sync** removes the frame-rate cap for the game surface (more frames, more heat and battery use).
+- **Fps Cap** caps the frame rate of the game surface (`0` = off). A phone that runs flat out heats up and throttles, which is what a cap avoids; it is independent of **Disable V Sync**, so a cap of 60 with V-Sync removed holds 60 on a 120 Hz screen.
+- **Particle Density** sets the share of the particles that is drawn (`100` = all of them, the default; `0` = none). Both particle engines are handed a list of what to draw and only read it, so the module copies the particles it keeps into a buffer of its own and draws those: the game's memory is never written, the same particles are kept every frame (nothing flickers), and a list that does not have the expected shape is drawn in full. This option hooks two functions beyond the ones the module was built around (the two particle render passes); it was derived from the 1.26.x `libminecraftpe.so` and is the one part of Sodium that has not been tried on a device yet.
+
+Every option fails safe: the local player, anything within 3 blocks of the camera, an actor or camera the module cannot read, and a missing signature are all left to the game. **Occlusion Culling** samples points on the actor's box, so an actor visible only through a very narrow gap can be hidden; keep it off if you notice that.
+
+The module is also built on its own as `Sodium.levipack` for players who only want this one; it is the same module with its own `/sdcard/games/Sodium/config.json`.
 
 ## System Requirements
 
