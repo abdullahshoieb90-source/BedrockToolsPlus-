@@ -31,6 +31,8 @@ public:
     Module(const char* n, const char* d) : name(n), description(d), moduleId(std::string("cheststealer.") + n) {}
 #elif defined(BEDROCKTOOLS_AUTOBOW_ONLY)
     Module(const char* n, const char* d) : name(n), description(d), moduleId(std::string("autobow.") + n) {}
+#elif defined(BEDROCKTOOLS_CAPE_ONLY)
+    Module(const char* n, const char* d) : name(n), description(d), moduleId(std::string("cape.") + n) {}
 #else
     Module(const char* n, const char* d) : name(n), description(d), moduleId(std::string("bedrocktoolsplus.") + n) {}
 #endif

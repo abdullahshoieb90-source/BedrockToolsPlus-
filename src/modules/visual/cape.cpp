@@ -86,8 +86,9 @@ static AABB getActorAABB(void* actor) {
 // ===========================================================================
 
 CapeModule::CapeModule()
-    : Module("Cape", "Makes your original cape wave with your movement. Modifies the game's cape texture pixels directly (mCapeImage) so the vanilla cape itself becomes wavy - no overlay, no skin replacement.") {
+    : Module("Wavey Capes", "Makes your original cape wave with your movement. Modifies the game's cape texture pixels directly (mCapeImage) so the vanilla cape itself becomes wavy - no overlay, no skin replacement.") {
     showInMenu = true;
+    moduleId = "cape.waveycapes"; // stable id without spaces
     hideInHudEditor = true;
 }
 
