@@ -158,6 +158,8 @@ The **Sodium** module is a native performance module: it removes draw calls the 
 
 Every option fails safe: the local player, anything within 3 blocks of the camera, an actor or camera the module cannot read, and a missing signature are all left to the game. **Occlusion Culling** samples points on the actor's box, so an actor visible only through a very narrow gap can be hidden; keep it off if you notice that.
 
+The module is also built on its own as `Sodium.levipack` for players who only want this one; it is the same module with its own `/sdcard/games/Sodium/config.json`.
+
 ## System Requirements
 
 - Android 9 or newer
