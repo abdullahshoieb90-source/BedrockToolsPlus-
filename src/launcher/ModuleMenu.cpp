@@ -242,6 +242,9 @@ void registerModulesWithLauncher() {
                     } else if (kLower == "fpscap") {
                         // Sodium: frame-rate cap (0 = off).
                         maxVal = 240;
+                    } else if (kLower == "particledensity") {
+                        // Sodium: share of the particles that is drawn.
+                        maxVal = 100;
                     } else if (kLower == "portalrange") {
                         minVal = 8;
                         maxVal = 40;

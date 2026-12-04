@@ -2,6 +2,7 @@
 
 #include "../Module.hpp"
 #include "sodium_adaptive.hpp"
+#include "sodium_particles.hpp"
 #include <chrono>
 #include <cstdint>
 
@@ -26,7 +27,8 @@
 //   * watch the frame rate and draw less while it stays low (Auto
 //     Performance), and
 //   * cap the frame rate itself (FPS Cap), which keeps a phone from
-//     throttling in the first place.
+//     throttling in the first place, and
+//   * draw only a share of the particles (Particle Density).
 //
 // Everything is fail-open: a camera or box that cannot be read, an actor
 // close to the camera, and the local player are always drawn, so a wrong
@@ -70,6 +72,9 @@ public:
     int autoFpsThreshold = 40; // FPS
     // Frame-rate cap for the game surface. 0 = off.
     int fpsCap = 0;
+    // Share of the particles that is drawn, in percent. 100 = all of them,
+    // 0 = none. The same particles are kept every frame, so nothing flickers.
+    int particleDensity = 100;
 
     // Actors the dispatcher hook skipped / let through in the last frame
     // that finished rendering. Useful to confirm the module is doing

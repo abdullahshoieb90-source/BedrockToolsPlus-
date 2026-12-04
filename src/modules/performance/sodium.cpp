@@ -1,5 +1,6 @@
 #include "sodium.hpp"
 #include "sodium_cull.hpp"
+#include "sodium_particles.hpp"
 
 #include "core/memory/Hooks.hpp"
 #include <bedrocktools/events/EventBus.hpp>
@@ -16,11 +17,13 @@
 #include <cstring>
 #include <dlfcn.h>
 #include <thread>
+#include <vector>
 
-// The culling itself lives in sodium_cull.hpp and the frame pacing and
-// adaptive quality in sodium_adaptive.hpp (both pure, host-tested). This file
-// only reads the game state the hook needs, installs the hooks and feeds the
-// frame event into the controller.
+// The culling itself lives in sodium_cull.hpp, the frame pacing and adaptive
+// quality in sodium_adaptive.hpp and the particle thinning in
+// sodium_particles.hpp (all pure, host-tested). This file only reads the game
+// state the hook needs, installs the hooks and feeds the frame event into the
+// controller.
 
 namespace {
 
@@ -40,6 +43,12 @@ using GetFovFn = float (*)(void*, float, bool);
 using GetPerspectiveFn = int (*)(void*);
 using ActorIsPlayerFn = bool (*)(void*);
 using IsSolidBlockingBlockFn = bool (*)(void*, const BlockPos&);
+// ParticleEngine::render(renderContext, engine): draws every entry of the
+// engine's particle list. Returns void and only reads the list.
+using ParticleEngineRenderFn = void (*)(void*, void*);
+// The particle system's inner render pass(list, levelRenderer, context,
+// cameraPosition, particlePool): draws every index of the batch's index list.
+using ParticleSystemRenderFn = void (*)(void*, void*, void*, const void*, void*);
 
 DispatcherRenderFn g_renderOriginal = nullptr;
 RenderLevelFn g_renderLevelOriginal = nullptr;
@@ -47,6 +56,8 @@ GetFovFn g_getFovOriginal = nullptr;
 GetPerspectiveFn g_getPerspectiveOriginal = nullptr;
 ActorIsPlayerFn g_actorIsPlayer = nullptr;
 IsSolidBlockingBlockFn g_isSolidBlockingBlock = nullptr;
+ParticleEngineRenderFn g_particleEngineRenderOriginal = nullptr;
+ParticleSystemRenderFn g_particleSystemRenderOriginal = nullptr;
 bool g_renderLevelHooked = false;
 
 // Voxel lookups the occlusion test may spend per rendered frame.
@@ -69,6 +80,7 @@ std::atomic<bool> g_autoActive{false};
 std::atomic<float> g_autoDistanceCap{0.0f};
 std::atomic<int> g_autoBudget{0};
 std::atomic<int> g_fpsCap{0};
+std::atomic<int> g_particleDensity{100};
 
 // --- Game state observed through passive hooks -----------------------------
 std::atomic<void*> g_localPlayer{nullptr};
@@ -295,6 +307,103 @@ bool shouldSkipActor(void* actor) {
     return decision != sodium::Decision::Draw;
 }
 
+// --- Particles -------------------------------------------------------------
+// Both particle passes are handed a list of what to draw and only read it, so
+// the module draws a share of the particles by calling the original with a
+// copy of the list header that points at a copy of the entries it keeps (see
+// sodium_particles.hpp). Game memory is never written and a list that does not
+// have the expected shape is drawn in full.
+void particleEngineRenderDetour(void* renderContext, void* engine) {
+    if (!g_particleEngineRenderOriginal) return;
+    const int density = g_particleDensity.load(std::memory_order_relaxed);
+    if (density >= 100) {
+        g_particleEngineRenderOriginal(renderContext, engine);
+        return;
+    }
+    if (density <= 0) return; // nothing to draw
+
+    std::uintptr_t begin = 0;
+    std::uintptr_t end = 0;
+    if (!readField(engine, sodium::kLegacyHeaderBegin, begin) || !readField(engine, sodium::kLegacyHeaderEnd, end) ||
+        end < begin || (end - begin) / sodium::kLegacyEntrySize > sodium::kMaxParticles) {
+        g_particleEngineRenderOriginal(renderContext, engine);
+        return;
+    }
+    const std::size_t count = (end - begin) / sodium::kLegacyEntrySize;
+    static thread_local std::vector<std::uint8_t> entries;
+    entries.resize(count * sodium::kLegacyEntrySize);
+    const sodium::Selection selection =
+        sodium::selectLegacyParticles(reinterpret_cast<const void*>(begin), reinterpret_cast<const void*>(end),
+                                      density, entries.data());
+    if (!selection.usable) {
+        g_particleEngineRenderOriginal(renderContext, engine);
+        return;
+    }
+
+    std::uint64_t header[sodium::kLegacyHeaderSize / sizeof(std::uint64_t)];
+    std::memcpy(header, engine, sizeof(header));
+    header[sodium::kLegacyHeaderBegin / sizeof(std::uint64_t)] = reinterpret_cast<std::uint64_t>(entries.data());
+    header[sodium::kLegacyHeaderEnd / sizeof(std::uint64_t)] =
+        reinterpret_cast<std::uint64_t>(entries.data() + selection.kept * sodium::kLegacyEntrySize);
+    g_particleEngineRenderOriginal(renderContext, header);
+}
+
+void particleSystemRenderDetour(void* list, void* levelRenderer, void* context, const void* camera, void* pool) {
+    if (!g_particleSystemRenderOriginal) return;
+    const int density = g_particleDensity.load(std::memory_order_relaxed);
+    if (density >= 100) {
+        g_particleSystemRenderOriginal(list, levelRenderer, context, camera, pool);
+        return;
+    }
+    if (density <= 0) return; // nothing to draw
+
+    // list+0x10 -> batch, batch+0x00 -> owner, owner+0x18/+0x20 = begin/end.
+    constexpr std::size_t kWords = sodium::kSystemHeaderSize / sizeof(std::uint64_t);
+    std::uint64_t listCopy[kWords];
+    std::uint64_t batchCopy[kWords];
+    std::uint64_t ownerCopy[kWords];
+    if (!isValidPtr(list)) {
+        g_particleSystemRenderOriginal(list, levelRenderer, context, camera, pool);
+        return;
+    }
+    std::memcpy(listCopy, list, sizeof(listCopy));
+    const auto batch = static_cast<std::uintptr_t>(listCopy[sodium::kSystemListBatch / sizeof(std::uint64_t)]);
+    if (!isValidPtr(reinterpret_cast<const void*>(batch))) {
+        g_particleSystemRenderOriginal(list, levelRenderer, context, camera, pool);
+        return;
+    }
+    std::memcpy(batchCopy, reinterpret_cast<const void*>(batch), sizeof(batchCopy));
+    const auto owner = static_cast<std::uintptr_t>(batchCopy[sodium::kSystemBatchOwner / sizeof(std::uint64_t)]);
+    if (!isValidPtr(reinterpret_cast<const void*>(owner))) {
+        g_particleSystemRenderOriginal(list, levelRenderer, context, camera, pool);
+        return;
+    }
+    std::memcpy(ownerCopy, reinterpret_cast<const void*>(owner), sizeof(ownerCopy));
+    const auto begin = static_cast<std::uintptr_t>(ownerCopy[sodium::kSystemBatchBegin / sizeof(std::uint64_t)]);
+    const auto end = static_cast<std::uintptr_t>(ownerCopy[sodium::kSystemBatchEnd / sizeof(std::uint64_t)]);
+    if (end < begin || (end - begin) / sodium::kSystemIndexSize > sodium::kMaxParticles) {
+        g_particleSystemRenderOriginal(list, levelRenderer, context, camera, pool);
+        return;
+    }
+    const std::size_t count = (end - begin) / sodium::kSystemIndexSize;
+    static thread_local std::vector<std::uint64_t> indices;
+    indices.resize(count);
+    const sodium::Selection selection = sodium::selectSystemParticles(
+        reinterpret_cast<const std::uint64_t*>(begin), reinterpret_cast<const std::uint64_t*>(end), density,
+        indices.data());
+    if (!selection.usable) {
+        g_particleSystemRenderOriginal(list, levelRenderer, context, camera, pool);
+        return;
+    }
+
+    ownerCopy[sodium::kSystemBatchBegin / sizeof(std::uint64_t)] = reinterpret_cast<std::uint64_t>(indices.data());
+    ownerCopy[sodium::kSystemBatchEnd / sizeof(std::uint64_t)] =
+        reinterpret_cast<std::uint64_t>(indices.data() + selection.kept);
+    batchCopy[sodium::kSystemBatchOwner / sizeof(std::uint64_t)] = reinterpret_cast<std::uint64_t>(ownerCopy);
+    listCopy[sodium::kSystemListBatch / sizeof(std::uint64_t)] = reinterpret_cast<std::uint64_t>(batchCopy);
+    g_particleSystemRenderOriginal(listCopy, levelRenderer, context, camera, pool);
+}
+
 // --- Hooks -----------------------------------------------------------------
 void dispatcherRenderDetour(void* dispatcher, void* renderContext, void* actor, void* a3, void* a4, bool flag) {
     if (g_cullingActive.load(std::memory_order_relaxed) && shouldSkipActor(actor)) {
@@ -396,8 +505,8 @@ SodiumModule::SodiumModule()
     : Module("Sodium",
              "Performance: skips drawing entities and block-entity models that are outside the view, too far "
              "away, or hidden behind solid blocks, can cap how many one frame draws, can lower the detail by "
-             "itself while the frame rate is low, and can cap or uncap the frame rate. Every option fails safe "
-             "- anything the module cannot read is still drawn.") {
+             "itself while the frame rate is low, can cap or uncap the frame rate, and can draw only a share of "
+             "the particles. Every option fails safe - anything the module cannot read is still drawn.") {
     // Nothing to drag around in the HUD editor.
     hideInHudEditor = true;
 }
@@ -421,6 +530,7 @@ void SodiumModule::publishSettings() {
     g_cullingActive.store(enabled && entityCulling, std::memory_order_relaxed);
     g_entityBudget.store(std::clamp(entityCullingBudget, 0, 512), std::memory_order_relaxed);
     g_fpsCap.store(enabled ? std::clamp(fpsCap, 0, 240) : 0, std::memory_order_relaxed);
+    g_particleDensity.store(enabled ? std::clamp(particleDensity, 0, 100) : 100, std::memory_order_relaxed);
 
     // The adaptive controller only runs while the module, the master switch
     // and Auto Performance are all on; any other combination starts over
@@ -444,6 +554,11 @@ void SodiumModule::onInit() {
     const bool levelHooked = installHook(mem::SignatureId::RenderLevel,
                                          reinterpret_cast<void*>(&renderLevelDetour), g_renderLevelOriginal);
     g_renderLevelHooked = levelHooked;
+    // Optional: without them the module simply draws every particle.
+    installHook(mem::SignatureId::ParticleEngineRender, reinterpret_cast<void*>(&particleEngineRenderDetour),
+                g_particleEngineRenderOriginal);
+    installHook(mem::SignatureId::ParticleSystemRender, reinterpret_cast<void*>(&particleSystemRenderDetour),
+                g_particleSystemRenderOriginal);
     installHook(mem::SignatureId::GetFov, reinterpret_cast<void*>(&getFovDetour), g_getFovOriginal);
     installHook(mem::SignatureId::GetPerspective, reinterpret_cast<void*>(&getPerspectiveDetour),
                 g_getPerspectiveOriginal);
@@ -569,6 +684,9 @@ void SodiumModule::loadConfig(const nlohmann::json& j) {
     if (j.contains("fpsCap")) {
         try { fpsCap = std::clamp(j["fpsCap"].get<int>(), 0, 240); } catch (...) {}
     }
+    if (j.contains("particleDensity")) {
+        try { particleDensity = std::clamp(j["particleDensity"].get<int>(), 0, 100); } catch (...) {}
+    }
 
     publishSettings();
 }
@@ -586,4 +704,5 @@ void SodiumModule::saveConfig(nlohmann::json& j) {
     j["autoPerformance"] = autoPerformance;
     j["autoFpsThreshold"] = autoFpsThreshold;
     j["fpsCap"] = fpsCap;
+    j["particleDensity"] = particleDensity;
 }

@@ -153,6 +153,49 @@ void countingOriginal(void*, void*, void* actor, void*, void*, bool) {
     g_lastActor = actor;
 }
 
+// The two particle passes. The fakes record what the detour handed them.
+int g_legacyCalls = 0;
+void* g_legacyEngine = nullptr;
+std::size_t g_legacyEntries = 0;
+std::uint64_t g_legacyMarker = 0;
+std::uint64_t g_legacyFirst = 0;
+
+void fakeLegacyRender(void*, void* engine) {
+    ++g_legacyCalls;
+    g_legacyEngine = engine;
+    std::uint64_t begin = 0;
+    std::uint64_t end = 0;
+    std::memcpy(&begin, engine, sizeof(begin));
+    std::memcpy(&end, static_cast<const char*>(engine) + sodium::kLegacyHeaderEnd, sizeof(end));
+    std::memcpy(&g_legacyMarker, static_cast<const char*>(engine) + 0x28, sizeof(g_legacyMarker));
+    std::memcpy(&g_legacyFirst, reinterpret_cast<const void*>(begin), sizeof(g_legacyFirst));
+    g_legacyEntries = static_cast<std::size_t>((end - begin) / sodium::kLegacyEntrySize);
+}
+
+int g_systemCalls = 0;
+void* g_systemList = nullptr;
+void* g_systemPool = nullptr;
+std::size_t g_systemIndices = 0;
+std::uint64_t g_systemFirst = 0;
+
+void fakeSystemRender(void* list, void*, void*, const void*, void* pool) {
+    ++g_systemCalls;
+    g_systemList = list;
+    g_systemPool = pool;
+    std::uint64_t batch = 0;
+    std::uint64_t owner = 0;
+    std::uint64_t begin = 0;
+    std::uint64_t end = 0;
+    std::memcpy(&batch, static_cast<const char*>(list) + sodium::kSystemListBatch, sizeof(batch));
+    if (!batch) return;
+    std::memcpy(&owner, reinterpret_cast<const void*>(batch), sizeof(owner));
+    if (!owner) return;
+    std::memcpy(&begin, reinterpret_cast<const char*>(owner) + sodium::kSystemBatchBegin, sizeof(begin));
+    std::memcpy(&end, reinterpret_cast<const char*>(owner) + sodium::kSystemBatchEnd, sizeof(end));
+    std::memcpy(&g_systemFirst, reinterpret_cast<const void*>(begin), sizeof(g_systemFirst));
+    g_systemIndices = static_cast<std::size_t>((end - begin) / sodium::kSystemIndexSize);
+}
+
 // The fake world: every voxel with zMin <= z < zMax is a solid block.
 bool g_wallEnabled = true;
 int g_wallZMin = 10;
@@ -349,12 +392,129 @@ int main() {
     module.loadConfig(capConfig);
     check(g_fpsCap.load(std::memory_order_relaxed) == 0, "a cap of 0 is published as no cap");
 
+    std::printf("particles\n");
+    {
+        // The legacy engine: a header whose begin/end span 0x38-byte entries,
+        // each starting with the particle pointer.
+        constexpr std::size_t kEntries = 64;
+        Blob engine{0x40};
+        Blob entries{kEntries * sodium::kLegacyEntrySize};
+        for (std::size_t i = 0; i < kEntries; ++i) {
+            const std::uint64_t particle = 0x200000 + i * 0x40;
+            entries.set(i * sodium::kLegacyEntrySize, particle);
+        }
+        const std::uint64_t begin = reinterpret_cast<std::uint64_t>(entries.data());
+        const std::uint64_t end = begin + kEntries * sodium::kLegacyEntrySize;
+        engine.set(sodium::kLegacyHeaderBegin, begin);
+        engine.set(sodium::kLegacyHeaderEnd, end);
+        engine.set(0x28, std::uint64_t{0xABCD});
+
+        g_legacyCalls = 0;
+        g_legacyEngine = nullptr;
+        g_legacyEntries = 0;
+        g_legacyMarker = 0;
+        g_particleEngineRenderOriginal = &fakeLegacyRender;
+        g_particleDensity.store(100, std::memory_order_relaxed);
+        particleEngineRenderDetour(nullptr, engine.data());
+        check(g_legacyCalls == 1 && g_legacyEngine == engine.data() && g_legacyEntries == kEntries,
+              "at full density the engine draws its own list");
+
+        g_legacyCalls = 0;
+        g_particleDensity.store(50, std::memory_order_relaxed);
+        particleEngineRenderDetour(nullptr, engine.data());
+        check(g_legacyCalls == 1 && g_legacyEngine != engine.data() && g_legacyEntries > 10 && g_legacyEntries < 54,
+              "at half density the engine draws a copy holding about half of the entries");
+        check(g_legacyMarker == 0xABCD, "the rest of the engine header is passed on unchanged");
+        const std::size_t firstRun = g_legacyEntries;
+        const std::uint64_t firstParticle = g_legacyFirst;
+        particleEngineRenderDetour(nullptr, engine.data());
+        check(g_legacyEntries == firstRun && g_legacyFirst == firstParticle,
+              "the same particles are drawn on the next frame");
+
+        g_legacyCalls = 0;
+        g_particleDensity.store(0, std::memory_order_relaxed);
+        particleEngineRenderDetour(nullptr, engine.data());
+        check(g_legacyCalls == 0, "at zero density nothing is drawn");
+
+        // A list that does not have the expected shape is drawn in full.
+        engine.set(sodium::kLegacyHeaderEnd, end - 8);
+        g_legacyCalls = 0;
+        g_particleDensity.store(50, std::memory_order_relaxed);
+        particleEngineRenderDetour(nullptr, engine.data());
+        check(g_legacyCalls == 1 && g_legacyEngine == engine.data(), "a list of the wrong shape is drawn in full");
+        engine.set(sodium::kLegacyHeaderEnd, begin);
+        g_legacyCalls = 0;
+        particleEngineRenderDetour(nullptr, engine.data());
+        check(g_legacyCalls == 1 && g_legacyEngine == engine.data(), "an empty list is drawn in full");
+        g_particleDensity.store(100, std::memory_order_relaxed);
+    }
+    {
+        // The particle system: list+0x10 -> batch, batch+0x00 -> owner,
+        // owner+0x18/+0x20 = begin/end of the pool indices.
+        constexpr std::size_t kIndices = 64;
+        Blob list{0x30};
+        Blob batch{0x30};
+        Blob owner{0x30};
+        Blob indices{kIndices * sizeof(std::uint64_t)};
+        for (std::size_t i = 0; i < kIndices; ++i) {
+            indices.set(i * sizeof(std::uint64_t), std::uint64_t{1000 + i});
+        }
+        const std::uint64_t begin = reinterpret_cast<std::uint64_t>(indices.data());
+        const std::uint64_t end = begin + kIndices * sizeof(std::uint64_t);
+        owner.set(sodium::kSystemBatchBegin, begin);
+        owner.set(sodium::kSystemBatchEnd, end);
+        batch.set(sodium::kSystemBatchOwner, reinterpret_cast<std::uint64_t>(owner.data()));
+        list.set(sodium::kSystemListBatch, reinterpret_cast<std::uint64_t>(batch.data()));
+
+        g_systemCalls = 0;
+        g_systemList = nullptr;
+        g_systemIndices = 0;
+        g_systemFirst = 0;
+        g_systemPool = nullptr;
+        g_particleSystemRenderOriginal = &fakeSystemRender;
+        g_particleDensity.store(100, std::memory_order_relaxed);
+        particleSystemRenderDetour(list.data(), nullptr, nullptr, nullptr, reinterpret_cast<void*>(0x5000));
+        check(g_systemCalls == 1 && g_systemList == list.data() && g_systemIndices == kIndices &&
+                  g_systemPool == reinterpret_cast<void*>(0x5000),
+              "at full density the particle system draws its own list");
+
+        g_systemCalls = 0;
+        g_particleDensity.store(25, std::memory_order_relaxed);
+        particleSystemRenderDetour(list.data(), nullptr, nullptr, nullptr, reinterpret_cast<void*>(0x5000));
+        check(g_systemCalls == 1 && g_systemList != list.data() && g_systemIndices > 5 && g_systemIndices < 40,
+              "at quarter density the particle system draws a copy holding about a quarter of the indices");
+        check(g_systemFirst == 1000, "the index the pass reads first is still there");
+
+        g_systemCalls = 0;
+        g_particleDensity.store(0, std::memory_order_relaxed);
+        particleSystemRenderDetour(list.data(), nullptr, nullptr, nullptr, reinterpret_cast<void*>(0x5000));
+        check(g_systemCalls == 0, "at zero density nothing is drawn");
+
+        list.set(sodium::kSystemListBatch, std::uint64_t{0});
+        g_systemCalls = 0;
+        g_particleDensity.store(25, std::memory_order_relaxed);
+        particleSystemRenderDetour(list.data(), nullptr, nullptr, nullptr, reinterpret_cast<void*>(0x5000));
+        check(g_systemCalls == 1 && g_systemList == list.data(), "a list without a batch is drawn in full");
+        list.set(sodium::kSystemListBatch, reinterpret_cast<std::uint64_t>(batch.data()));
+        g_particleDensity.store(100, std::memory_order_relaxed);
+    }
+    {
+        nlohmann::json density = configWith(true, true, 128, false, false);
+        density["particleDensity"] = 40;
+        module.loadConfig(density);
+        check(g_particleDensity.load(std::memory_order_relaxed) == 40, "the density is published");
+        module.setMasterEnabled(false);
+        check(g_particleDensity.load(std::memory_order_relaxed) == 100, "a disabled module draws every particle");
+        module.setMasterEnabled(true);
+    }
+
     std::printf("config\n");
     nlohmann::json full = configWith(true, false, 64, true, true);
     full["entityCullingBudget"] = 80;
     full["autoPerformance"] = true;
     full["autoFpsThreshold"] = 50;
     full["fpsCap"] = 45;
+    full["particleDensity"] = 40;
     module.loadConfig(full);
     nlohmann::json saved;
     module.saveConfig(saved);
@@ -362,24 +522,27 @@ int main() {
               saved.contains("entityCullingDistance") && saved.contains("entityCullingPlayers") &&
               saved.contains("occlusionCulling") && saved.contains("disableVSync") &&
               saved.contains("entityCullingBudget") && saved.contains("autoPerformance") &&
-              saved.contains("autoFpsThreshold") && saved.contains("fpsCap"),
+              saved.contains("autoFpsThreshold") && saved.contains("fpsCap") &&
+              saved.contains("particleDensity"),
           "every menu setting is saved");
     SodiumModule restored;
     restored.loadConfig(saved);
     check(restored.entityCulling && !restored.entityCullingFrustum && restored.entityCullingDistance == 64 &&
               restored.entityCullingPlayers && restored.occlusionCulling && !restored.disableVSync &&
               restored.entityCullingBudget == 80 && restored.autoPerformance &&
-              restored.autoFpsThreshold == 50 && restored.fpsCap == 45,
+              restored.autoFpsThreshold == 50 && restored.fpsCap == 45 && restored.particleDensity == 40,
           "a saved config restores the same settings");
     nlohmann::json nonsense;
     nonsense["entityCullingDistance"] = 100000;
     nonsense["entityCullingBudget"] = 100000;
     nonsense["autoFpsThreshold"] = 1;
     nonsense["fpsCap"] = 100000;
+    nonsense["particleDensity"] = 100000;
     restored.loadConfig(nonsense);
     check(restored.entityCullingDistance == 512, "an out-of-range distance is clamped");
-    check(restored.entityCullingBudget == 512 && restored.autoFpsThreshold == 10 && restored.fpsCap == 240,
-          "an out-of-range budget, threshold and cap are clamped");
+    check(restored.entityCullingBudget == 512 && restored.autoFpsThreshold == 10 && restored.fpsCap == 240 &&
+              restored.particleDensity == 100,
+          "an out-of-range budget, threshold, cap and density are clamped");
 
     std::printf("lifecycle\n");
     module.onFrame();

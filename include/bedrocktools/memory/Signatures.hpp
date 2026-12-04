@@ -162,6 +162,8 @@ enum class SignatureId : std::uint16_t {
     DimensionTransitionTickPortal,
     ItemStackCopyCtor,
     ItemStackBaseSameItem,
+    ParticleEngineRender,
+    ParticleSystemRender,
     Count
 };
 
