@@ -63,6 +63,18 @@ jobs:
 
       - uses: actions/upload-artifact@v5
         with:
+          name: ChestStealer-levipack
+          path: build/android/arm64-v8a/release/ChestStealer.levipack
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v5
+        with:
+          name: AutoBow-levipack
+          path: build/android/arm64-v8a/release/AutoBow.levipack
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v5
+        with:
           name: Sodium-levipack
           path: build/android/arm64-v8a/release/Sodium.levipack
           if-no-files-found: error

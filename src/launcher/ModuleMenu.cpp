@@ -41,6 +41,12 @@ static const ExplicitDependency kExplicitDependencies[] = {
     // Effect Display: the potion-icon size only matters while the icons are
     // shown at all.
     {"m_iconScale", "m_showIcons"},
+
+    // Auto Armor: what the Clean Up rule may give away, and what it must keep,
+    // only matter while Clean Up Armor itself is on. Neither name begins with
+    // the owning toggle, so the prefix heuristic cannot find it.
+    {"disposalScope", "cleanUpArmor"},
+    {"keepEnchantedArmor", "cleanUpArmor"},
 };
 
 static const char* explicitParentFor(const std::string& key) {
@@ -190,13 +196,15 @@ void registerModulesWithLauncher() {
             entry.displayName = displayName;
 
             if (v.is_boolean()) {
-                std::string kLower = k;
-                std::transform(kLower.begin(), kLower.end(), kLower.begin(), ::tolower);
-                if (kLower.find("button") != std::string::npos) {
-                    entry.type = pl::modmenu::ConfigType::Button;
-                } else {
-                    entry.type = pl::modmenu::ConfigType::Toggle;
-                }
+                // A stored boolean is a setting with two states, so it is
+                // always a Toggle. It used to become a ConfigType::Button
+                // whenever its name contained "button" -- but the launcher
+                // draws that as a push-button that only ever sends "true", so
+                // a setting like "Show Screen Button" could be switched on
+                // from the menu and never back off. The only key that ever
+                // matched was a button-visibility toggle, which is exactly the
+                // case the rule broke.
+                entry.type = pl::modmenu::ConfigType::Toggle;
                 entry.default_value = v.get<bool>() ? "true" : "false";
             } else if (v.is_number_integer()) {
                 entry.type = pl::modmenu::ConfigType::SliderInt;
@@ -226,6 +234,10 @@ void registerModulesWithLauncher() {
                     } else if (kLower == "maxportals") {
                         minVal = 1;
                         maxVal = 6;
+                    } else if (kLower == "delay") {
+                        // ChestStealer pacing in milliseconds.
+                        minVal = 1;
+                        maxVal = 1000;
                     } else if (kLower == "equipdelayms") {
                         minVal = 0;
                         maxVal = 1000;

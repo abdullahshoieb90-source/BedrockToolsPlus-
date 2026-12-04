@@ -48,9 +48,35 @@ for source in "${root}"/tests/*_test.cpp; do
             extra+=(-I "${root}/tests/fakejson" -pthread)
             extra_srcs+=("${root}/src/modules/misc/autofishing.cpp")
             ;;
-        paperdoll_test|autobow_test|autoarmor_test|trajectory_test|itemhighlighter_test|betterf3_test|chest_diagnostics_test)
+        paperdoll_test|trajectory_test|itemhighlighter_test|betterf3_test|chest_diagnostics_test)
             extra+=(-I "${root}/tests/fakepl" -I "${root}/tests/fakejson")
             extra_srcs+=("${root}/src/core/events/Events.cpp")
+            ;;
+        overlaytoggle_test|autobow_test)
+            # Also links the launcher overlay bridge the on-screen keycap
+            # refreshes through; it compiles to a no-op off Android.
+            extra+=(-I "${root}/tests/fakepl" -I "${root}/tests/fakejson")
+            extra_srcs+=("${root}/src/core/events/Events.cpp"
+                         "${root}/src/launcher/ExternalButtonRefresh.cpp")
+            ;;
+        autoarmor_test)
+            # Also links the shared armor ledger (Clean Up Armor asks it which
+            # pieces arrived during this container visit) and the launcher
+            # overlay bridge the on-screen keycap refreshes through, which
+            # compiles to a no-op off Android.
+            extra+=(-I "${root}/tests/fakepl" -I "${root}/tests/fakejson")
+            extra_srcs+=("${root}/src/core/events/Events.cpp"
+                         "${root}/src/core/ArmorLedger.cpp"
+                         "${root}/src/launcher/ExternalButtonRefresh.cpp")
+            ;;
+        cheststealer_test)
+            # Also links the game-build gate, which decides whether the
+            # offset-derived container layout may be used at all.
+            extra+=(-I "${root}/tests/fakepl" -I "${root}/tests/fakejson")
+            extra_srcs+=("${root}/src/core/events/Events.cpp"
+                         "${root}/src/core/GameBuild.cpp"
+                         "${root}/src/core/ArmorLedger.cpp"
+                         "${root}/src/launcher/ExternalButtonRefresh.cpp")
             ;;
         blockoutline_test|immersiveportals_test)
             # Includes the production renderer with host substitutes for the
@@ -92,8 +118,17 @@ for source in "${root}"/tests/*_test.cpp; do
                 skip="preloader/nlohmann_json/entt headers (set PRE_LOADER_INCLUDE, JSON_INCLUDE and ENTT_INCLUDE)"
             fi
             ;;
-        externalbuttonrefresh_test)
+        externalbuttonrefresh_test|keyinjection_test)
             extra+=(-I "${root}/tests/fakejni")
+            ;;
+        armorledger_test)
+            # Links the shared ledger itself; one of its cases drives both
+            # modules' threads at once, so it needs pthread.
+            extra+=(-pthread)
+            extra_srcs+=("${root}/src/core/ArmorLedger.cpp")
+            ;;
+        gamebuild_test)
+            # Pure header logic: the version gate and the safe-memory guards.
             ;;
         hitbox_patch_test)
             # Includes the production module; the preloader and

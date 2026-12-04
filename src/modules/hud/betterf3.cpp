@@ -1595,6 +1595,7 @@ b3::Config BetterF3Module::buildConfig() const {
     cfg.showF3Button = showF3Button;
     cfg.nativeCoordsMode = b3::safeNativeCoordsMode(nativeCoordsMode);
     cfg.shadowText = shadowText;
+    cfg.whiteText = whiteText;
     cfg.spaceModules = spaceModules;
     cfg.enableAnimations = enableAnimations;
     cfg.animationSpeed = std::clamp(animationSpeed, 0.2f, 3.0f);
@@ -1798,6 +1799,9 @@ bool BetterF3Module::onMenuConfigChanged(std::string_view key, std::string_view 
     } else if (key == "shadowText") {
         shadowText = parseBoolString(value);
         return true;
+    } else if (key == "whiteText") {
+        whiteText = parseBoolString(value);
+        return true;
     } else if (key == "spaceModules") {
         spaceModules = parseBoolString(value);
         return true;
@@ -1860,6 +1864,7 @@ void BetterF3Module::saveConfig(nlohmann::json& j) {
     j["showF3Button"] = showF3Button;
     j["nativeCoords"] = b3::nativeCoordsRadioValue(nativeCoordsMode);
     j["shadowText"] = shadowText;
+    j["whiteText"] = whiteText;
     j["spaceModules"] = spaceModules;
     j["enableAnimations"] = enableAnimations;
     j["animationSpeed"] = animationSpeed;
@@ -1903,6 +1908,7 @@ void BetterF3Module::loadConfig(const nlohmann::json& j) {
         }
     }
     loadBool("shadowText", shadowText);
+    loadBool("whiteText", whiteText);
     loadBool("spaceModules", spaceModules);
     loadBool("enableAnimations", enableAnimations);
     loadFloat("animationSpeed", animationSpeed, 0.2f, 3.0f);

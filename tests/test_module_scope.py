@@ -32,7 +32,6 @@ class ModuleScopeTest(unittest.TestCase):
             "CrosshairModule", "WingsModule", "InventoryHudModule",
             "ArmorModule", "PaperDollModule", "JumpCircleModule",
             "DamageCircleModule", "HitRangeModule", "SodiumModule",
-            "AutoBowModule",
         ]
         self.assertEqual(registered(), plus)
         diagnostics = registered("BEDROCKTOOLS_CHEST_DIAGNOSTICS")
@@ -44,6 +43,8 @@ class ModuleScopeTest(unittest.TestCase):
             "BEDROCKTOOLS_BETTERF3_ONLY": "BetterF3Module",
             "BEDROCKTOOLS_IMMERSIVEPORTALS_ONLY": "ImmersivePortalsModule",
             "BEDROCKTOOLS_AUTOARMOR_ONLY": "AutoArmorModule",
+            "BEDROCKTOOLS_CHESTSTEALER_ONLY": "ChestStealerModule",
+            "BEDROCKTOOLS_AUTOBOW_ONLY": "AutoBowModule",
             "BEDROCKTOOLS_SODIUM_ONLY": "SodiumModule",
         }.items():
             with self.subTest(target=macro):
@@ -62,6 +63,8 @@ class ModuleScopeTest(unittest.TestCase):
             "BetterF3": "src/modules/hud/betterf3.cpp",
             "ImmersivePortals": "src/modules/visual/immersiveportals.cpp",
             "AutoArmor": "src/modules/misc/autoarmor.cpp",
+            "ChestStealer": "src/modules/player/cheststealer.cpp",
+            "AutoBow": "src/modules/misc/autobow.cpp",
         }
         self.assertEqual(removed_files, set(excluded.values()))
         # Sodium is both a Plus module and a standalone pack, so it stays in
@@ -91,7 +94,7 @@ class ModuleScopeTest(unittest.TestCase):
             "ModuleRegistry.cpp", "misc/hitsound.cpp", "misc/commentkey.cpp",
             "misc/commandhotkey.cpp", "misc/autobow.cpp", "misc/autoarmor.cpp",
             "misc/autofishing.cpp", "misc/chest_diagnostics.cpp",
-            "hud/effectdisplay.cpp",
+            "player/cheststealer.cpp", "hud/effectdisplay.cpp",
             "hud/crosshair.cpp", "hud/huditems.cpp",
             "hud/inventoryhud.cpp", "hud/armorhud.cpp", "hud/paperdoll.cpp",
             "hud/betterf3.cpp", "visual/hitbox.cpp",
@@ -110,7 +113,15 @@ class ModuleScopeTest(unittest.TestCase):
         manifest = json.loads((ROOT / "levimod.json").read_text())
         self.assertEqual(manifest["id"], "bedrocktoolsplus")
         self.assertEqual(manifest["version"], "1.5.9")
-        self.assertEqual(manifest["minecraft_versions"], ["1.26.60.X"])
+        self.assertEqual(manifest["minecraft_versions"], ["1.26.60.X", "1.26.66.X"])
+        # Only builds whose layout was actually read may enable the
+        # offset-derived container paths; the manifest listing a build is not
+        # the same claim (see include/bedrocktools/sdk/GameBuild.hpp).
+        gate = (ROOT / "include/bedrocktools/sdk/GameBuild.hpp").read_text()
+        verified = re.search(r"kContainerAbiVerifiedBuilds\[\] = \{(.*?)\};", gate, re.S)
+        self.assertIsNotNone(verified)
+        self.assertEqual(re.findall(r"\{\s*(\d+),\s*(\d+),\s*(\d+)\s*\}", verified.group(1)),
+                         [("1", "26", "60")])
         version = (ROOT / "include/bedrocktools/Version.hpp").read_text()
         self.assertIn('Version = "1.5.9"', version)
 
@@ -123,7 +134,7 @@ class ModuleScopeTest(unittest.TestCase):
         match = re.search(r'target\("BetterF3"\).*?os\.vrunv\(python\.program, args\)', xmake, re.S)
         self.assertIsNotNone(match)
         self.assertIn('table.insert(args, "--version")', match.group(0))
-        self.assertIn('table.insert(args, "1.0.2")', match.group(0))
+        self.assertIn('table.insert(args, "1.0.3")', match.group(0))
 
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
@@ -139,7 +150,7 @@ class ModuleScopeTest(unittest.TestCase):
                     "--font", str(ROOT / "resources/minecraft.ttf"),
                     "--version-header", str(ROOT / "include/bedrocktools/Version.hpp"),
                     "--name", "Better F3",
-                    "--version", "1.0.2",
+                    "--version", "1.0.3",
                     "--description", "Modular, color-coded BetterF3 debug HUD overlay for Minecraft Bedrock.",
                     "--entry", "libBetterF3.so",
                     "--output", str(out_pack),
@@ -151,7 +162,7 @@ class ModuleScopeTest(unittest.TestCase):
             with zipfile.ZipFile(out_pack, "r") as zf:
                 pkg_manifest = json.loads(zf.read("manifest.json"))
             self.assertEqual(pkg_manifest["name"], "Better F3")
-            self.assertEqual(pkg_manifest["version"], "1.0.2")
+            self.assertEqual(pkg_manifest["version"], "1.0.3")
             self.assertEqual(pkg_manifest["entry"], "libBetterF3.so")
 
     def test_autoarmor_standalone_package_version(self):
@@ -163,7 +174,7 @@ class ModuleScopeTest(unittest.TestCase):
         match = re.search(r'target\("AutoArmor"\).*?os\.vrunv\(python\.program, args\)', xmake, re.S)
         self.assertIsNotNone(match)
         self.assertIn('table.insert(args, "--version")', match.group(0))
-        self.assertIn('table.insert(args, "1.0.0")', match.group(0))
+        self.assertIn('table.insert(args, "1.0.1")', match.group(0))
         self.assertIn('table.insert(args, "libAutoArmor.so")', match.group(0))
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -179,7 +190,7 @@ class ModuleScopeTest(unittest.TestCase):
                     "--icon", str(ROOT / "assets/bedrocktoolsplus.png"),
                     "--version-header", str(ROOT / "include/bedrocktools/Version.hpp"),
                     "--name", "Auto Armor",
-                    "--version", "1.0.0",
+                    "--version", "1.0.1",
                     "--description", "Automatically equips and upgrades the best armor from your hotbar and inventory (Singleplayer & Multiplayer).",
                     "--entry", "libAutoArmor.so",
                     "--output", str(out_pack),
@@ -191,8 +202,140 @@ class ModuleScopeTest(unittest.TestCase):
             with zipfile.ZipFile(out_pack, "r") as zf:
                 pkg_manifest = json.loads(zf.read("manifest.json"))
             self.assertEqual(pkg_manifest["name"], "Auto Armor")
-            self.assertEqual(pkg_manifest["version"], "1.0.0")
+            self.assertEqual(pkg_manifest["version"], "1.0.1")
             self.assertEqual(pkg_manifest["entry"], "libAutoArmor.so")
+
+    def test_cheststealer_standalone_package_version(self):
+        import subprocess
+        import tempfile
+        import zipfile
+
+        xmake = (ROOT / "xmake.lua").read_text()
+        match = re.search(r'target\("ChestStealer"\).*?os\.vrunv\(python\.program, args\)', xmake, re.S)
+        self.assertIsNotNone(match)
+        block = match.group(0)
+        self.assertIn('add_defines("BEDROCKTOOLS_CHESTSTEALER_ONLY=1")', block)
+        self.assertIn('table.insert(args, "libChestStealer.so")', block)
+        # The build gate decides whether the offset-derived container paths may
+        # run at all, so the standalone pack must link it like the Plus target
+        # does through its src/core glob.
+        self.assertIn('"src/core/GameBuild.cpp"', block)
+        self.assertIn('"src/core/ContainerScreenController.cpp"', block)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            fake_lib = tmp_path / "libChestStealer.so"
+            fake_lib.write_bytes(b"ELF")
+            out_pack = tmp_path / "ChestStealer.levipack"
+            subprocess.run(
+                [
+                    "python3",
+                    str(ROOT / "scripts/package_levipack.py"),
+                    "--library", str(fake_lib),
+                    "--icon", str(ROOT / "assets/bedrocktoolsplus.png"),
+                    "--version-header", str(ROOT / "include/bedrocktools/Version.hpp"),
+                    "--name", "Chest Stealer",
+                    "--version", "1.0.0",
+                    "--description", "Empties an opened chest into your inventory with the game's own quick-move, with item filters and an armor upgrade rule.",
+                    "--entry", "libChestStealer.so",
+                    "--output", str(out_pack),
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            with zipfile.ZipFile(out_pack, "r") as zf:
+                pkg_manifest = json.loads(zf.read("manifest.json"))
+            self.assertEqual(pkg_manifest["name"], "Chest Stealer")
+            self.assertEqual(pkg_manifest["version"], "1.0.0")
+            self.assertEqual(pkg_manifest["entry"], "libChestStealer.so")
+
+    def test_cheststealer_target_signature_scope(self):
+        """The standalone pack must resolve every signature its own code calls."""
+        signatures = (ROOT / "src/core/memory/Signatures.cpp").read_text()
+        arm = signatures.split('#elif defined(BEDROCKTOOLS_CHESTSTEALER_ONLY)', 1)[1]
+        arm = arm.split('#elif defined(', 1)[0]
+        resolved = set(re.findall(r"case SignatureId::(\w+):", arm))
+        required = {
+            # hooked in core/GameHooks.cpp for this target
+            "NormalTick", "ClientInstanceUpdate", "VersionString",
+            "ContainerScreenControllerOpen", "ContainerScreenControllerDtor",
+            "ChatScreenOpen", "ChatScreenDtor",
+            "GameModeUseItemOn", "SurvivalModeUseItemOn",
+            # called by the module and the container adapter
+            "BlockSourceGetBlock", "ContainerScreenControllerGetItemStack",
+            "ContainerScreenControllerHandleAutoPlace",
+            "ItemStackBaseGetRawNameId", "ItemStackBaseGetDamageValue",
+        }
+        self.assertEqual(resolved, required)
+        # VersionString in particular: without it the build gate never sees a
+        # version and Chest Stealer would sit in reduced mode forever.
+        hooks = (ROOT / "src/core/GameHooks.cpp").read_text()
+        arm = hooks.split('#elif defined(BEDROCKTOOLS_CHESTSTEALER_ONLY)', 1)[1].split('#elif defined(', 1)[0]
+        self.assertIn("SignatureId::VersionString", arm)
+        version_accessor = hooks.split("std::string gameVersion() {", 1)[1].split("#else", 1)[0]
+        self.assertNotIn("BEDROCKTOOLS_CHESTSTEALER_ONLY", version_accessor)
+
+    def test_autobow_standalone_package_version(self):
+        import subprocess
+        import tempfile
+        import zipfile
+
+        xmake = (ROOT / "xmake.lua").read_text()
+        match = re.search(r'target\("AutoBow"\).*?os\.vrunv\(python\.program, args\)', xmake, re.S)
+        self.assertIsNotNone(match)
+        block = match.group(0)
+        self.assertIn('add_defines("BEDROCKTOOLS_AUTOBOW_ONLY=1")', block)
+        self.assertIn('table.insert(args, "libAutoBow.so")', block)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            fake_lib = tmp_path / "libAutoBow.so"
+            fake_lib.write_bytes(b"ELF")
+            out_pack = tmp_path / "AutoBow.levipack"
+            subprocess.run(
+                [
+                    "python3",
+                    str(ROOT / "scripts/package_levipack.py"),
+                    "--library", str(fake_lib),
+                    "--icon", str(ROOT / "assets/bedrocktoolsplus.png"),
+                    "--version-header", str(ROOT / "include/bedrocktools/Version.hpp"),
+                    "--name", "Auto Bow",
+                    "--version", "1.0.0",
+                    "--description", "Automatically aims the crosshair at a nearby player or mob while drawing a bow or crossbow.",
+                    "--entry", "libAutoBow.so",
+                    "--output", str(out_pack),
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            with zipfile.ZipFile(out_pack, "r") as zf:
+                pkg_manifest = json.loads(zf.read("manifest.json"))
+            self.assertEqual(pkg_manifest["name"], "Auto Bow")
+            self.assertEqual(pkg_manifest["version"], "1.0.0")
+            self.assertEqual(pkg_manifest["entry"], "libAutoBow.so")
+
+    def test_autobow_target_signature_scope(self):
+        """The standalone pack must resolve every signature its own code calls."""
+        signatures = (ROOT / "src/core/memory/Signatures.cpp").read_text()
+        arm = signatures.split('#elif defined(BEDROCKTOOLS_AUTOBOW_ONLY)', 1)[1]
+        arm = arm.split('#elif defined(', 1)[0]
+        resolved = set(re.findall(r"case SignatureId::(\w+):", arm))
+        required = {
+            # hooked in core/GameHooks.cpp for this target
+            "NormalTick", "ClientInstanceUpdate",
+            "ContainerScreenControllerOpen", "ContainerScreenControllerDtor",
+            "ChatScreenOpen", "ChatScreenDtor",
+            # resolved by resolveNativeFunctions() in the module itself
+            "LocalPlayerApplyTurnDelta", "ActorFetchNearbyActorsSorted",
+            "ActorIsPlayer", "ActorIsInvisible",
+            "BlockSourceIsSolidBlockingBlock", "ItemStackBaseGetRawNameId",
+        }
+        self.assertEqual(resolved, required)
+        module = (ROOT / "src/modules/misc/autobow.cpp").read_text()
+        called = set(re.findall(r"SignatureId::(\w+)\)", module))
+        self.assertTrue(called <= resolved, called - resolved)
 
     def test_sodium_standalone_package_version(self):
         import subprocess
