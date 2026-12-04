@@ -122,7 +122,7 @@ class ModuleScopeTest(unittest.TestCase):
         match = re.search(r'target\("BetterF3"\).*?os\.vrunv\(python\.program, args\)', xmake, re.S)
         self.assertIsNotNone(match)
         self.assertIn('table.insert(args, "--version")', match.group(0))
-        self.assertIn('table.insert(args, "1.0.2")', match.group(0))
+        self.assertIn('table.insert(args, "1.0.3")', match.group(0))
 
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
@@ -138,7 +138,7 @@ class ModuleScopeTest(unittest.TestCase):
                     "--font", str(ROOT / "resources/minecraft.ttf"),
                     "--version-header", str(ROOT / "include/bedrocktools/Version.hpp"),
                     "--name", "Better F3",
-                    "--version", "1.0.2",
+                    "--version", "1.0.3",
                     "--description", "Modular, color-coded BetterF3 debug HUD overlay for Minecraft Bedrock.",
                     "--entry", "libBetterF3.so",
                     "--output", str(out_pack),
@@ -150,7 +150,7 @@ class ModuleScopeTest(unittest.TestCase):
             with zipfile.ZipFile(out_pack, "r") as zf:
                 pkg_manifest = json.loads(zf.read("manifest.json"))
             self.assertEqual(pkg_manifest["name"], "Better F3")
-            self.assertEqual(pkg_manifest["version"], "1.0.2")
+            self.assertEqual(pkg_manifest["version"], "1.0.3")
             self.assertEqual(pkg_manifest["entry"], "libBetterF3.so")
 
     def test_autoarmor_standalone_package_version(self):
