@@ -98,9 +98,6 @@ bool ModuleRegistry::keybindBlocked() const {
 void registerAllModules() {
     auto& registry = ModuleRegistry::get();
     if (!registry.modules().empty()) return;
-#ifdef BEDROCKTOOLS_CAPE_ONLY
-    fprintf(stderr, "[Cape DEBUG] registerAllModules: BEDROCKTOOLS_CAPE_ONLY defined, registering CapeModule\n");
-#endif
 #if !defined(BEDROCKTOOLS_TRAJECTORY_ONLY) && !defined(BEDROCKTOOLS_ITEMHIGHLIGHTER_ONLY) && !defined(BEDROCKTOOLS_AUTOBOW_ONLY) && !defined(BEDROCKTOOLS_BETTERF3_ONLY) && !defined(BEDROCKTOOLS_IMMERSIVEPORTALS_ONLY) && !defined(BEDROCKTOOLS_AUTOARMOR_ONLY) && !defined(BEDROCKTOOLS_CHESTSTEALER_ONLY) && !defined(BEDROCKTOOLS_CAPE_ONLY)
     registry.emplace<HitSoundModule>();
     registry.emplace<EffectDisplayModule>();
@@ -143,6 +140,5 @@ void registerAllModules() {
 #endif
 #if defined(BEDROCKTOOLS_CAPE_ONLY)
     registry.emplace<CapeModule>();
-    fprintf(stderr, "[Cape DEBUG] registerAllModules: CapeModule emplaced, total modules=%zu\n", registry.modules().size());
 #endif
 }

@@ -122,9 +122,8 @@ static void onModuleConfigChanged(std::string_view module_id, std::string_view k
 
 void registerModulesWithLauncher() {
     auto& modules = ModuleRegistry::get().modules();
-    fprintf(stderr, "[Cape DEBUG] registerModulesWithLauncher: %zu modules registered\n", modules.size());
+
     for (auto* mod : modules) {
-        fprintf(stderr, "[Cape DEBUG]   module: id=%s name=%s showInMenu=%d\n", mod->moduleId.c_str(), mod->name, mod->showInMenu ? 1 : 0);
         if (!mod->showInMenu) continue;
 
         pl::modmenu::ModuleBuilder builder(mod->moduleId, mod->name);
@@ -422,8 +421,6 @@ void registerModulesWithLauncher() {
             builder.config(entry.key, entry.displayName, entry.type, entry.default_value, entry.min_value, entry.max_value, entry.depends_on);
         }
 
-        bool regOk = builder.registerModule();
-        fprintf(stderr, "[Cape DEBUG] registerModulesWithLauncher: registered module=%s result=%d\n", mod->moduleId.c_str(), regOk ? 1 : 0);
-        if (regOk) mod->onMenuRegistered();
+        if (builder.registerModule()) mod->onMenuRegistered();
     }
 }
