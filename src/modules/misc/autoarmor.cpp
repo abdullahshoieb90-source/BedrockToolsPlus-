@@ -1261,15 +1261,41 @@ bool runCleanUpOnContainerScreen(
 
     // A free slot in the container to put it in. Placing onto an occupied slot
     // would either stack or swap; neither is wanted here.
+    //
+    // An empty slot and a slot that does not exist can be indistinguishable:
+    // the game hands back one shared empty ItemStack both for "this slot holds
+    // nothing" and for "no such slot", which is why the probe above can detect
+    // a missing collection at all. Placing into a slot that does not exist
+    // would hand nullptr to ContainerController::getItem, so a slot is only
+    // used once it is proven to be inside the grid:
+    //   * a slot answering with a stack object of its own is real;
+    //   * slot 0 is real whenever the collection itself is present, which the
+    //     manager's map already confirmed;
+    //   * any slot before one that holds an item is real, because a container
+    //     grid is contiguous.
+    // Anything still unproven is treated as a full container, which keeps the
+    // piece instead of risking it.
     int freeContainerSlot = -1;
+    int unprovenEmptySlot = -1;
+    int lastOccupiedSlot = -1;
     for (int slot = 0; slot < static_cast<int>(kMaxContainerSlots); ++slot) {
         const void* stack = getTakeable(manager, BedrockSlotData{kContainerCollection, slot});
-        if (!isValidPtr(stack) || stack == missingSentinel) break; // past the end of this grid
+        const bool ownStackObject = isValidPtr(stack) && stack != missingSentinel;
         void* item = nullptr;
-        if (!isStackNonEmpty(stack, item)) {
-            freeContainerSlot = slot;
+        if (ownStackObject && isStackNonEmpty(stack, item)) {
+            lastOccupiedSlot = slot;
+            continue;
+        }
+        if (ownStackObject) {
+            freeContainerSlot = slot; // a real slot that is empty
             break;
         }
+        if (unprovenEmptySlot < 0) unprovenEmptySlot = slot;
+        if (unprovenEmptySlot == 0) break; // slot 0 exists; no need to scan on
+    }
+    if (freeContainerSlot < 0 && unprovenEmptySlot >= 0 &&
+        (unprovenEmptySlot == 0 || unprovenEmptySlot < lastOccupiedSlot)) {
+        freeContainerSlot = unprovenEmptySlot;
     }
     if (freeContainerSlot < 0) return false; // the container is full: keep the piece
 
@@ -1339,12 +1365,55 @@ void AutoArmorModule::onContainerTick(void* screenController) {
         if (!s_state.cooldown.canAct(nowMs, cfg.equipDelayMs)) return;
     }
 
-    // Filter out non-inventory container managers (Chest, Furnace, Anvil, Shulker, Horse,
-    // Hud, Trade, etc.) when RTTI resolved CraftingContainerManagerController / base
-    // ContainerManagerController destructors. Both Survival and Creative player inventories
-    // use CraftingContainerManagerController (or base ContainerManagerController), and we
-    // further require "armor_items" in mContainers below to distinguish Player Inventory
-    // from Crafting Table.
+    // NOTE: On Bedrock Android 1.26.60.X client, ContainerManagerController::mSimulation
+    // (+0x88) is always nullptr. handlePlaceOne/handleTakeAll/handleSwap all run the
+    // non-simulation _transfer() path directly and flush ItemStackRequestScope automatically,
+    // so we must NOT require +0x88 to be non-null.
+
+    // Inspect ContainerManagerController::mContainers (+0x28) to learn which UI collections
+    // this screen actually has, BEFORE calling any transfer method. On a Crafting Table,
+    // "armor_items" is absent and calling _transfer("armor_items") would pass nullptr into
+    // ContainerController::getItem and crash.
+    //
+    // This walk is read-only and fault-probed, and it calls no virtual, so it is safe to run
+    // on a manager of any class. It has to come before the manager-class check further down:
+    // that check only admits CraftingContainerManagerController and the base class, which is
+    // right for equipping but throws away exactly the screens Clean Up exists for. A chest
+    // has its own manager subclass, so with the check first Clean Up only ever fired on the
+    // containers that happen to use the base class - a hopper worked, a chest never did.
+    const ManagerCollectionInfo collections = inspectManagerCollections(manager);
+    if (collections.inspectedMap && !collections.hasArmor) {
+        // A storage screen: the player's armor slots are not part of it, so
+        // nothing can be equipped here. It is, however, the only screen the
+        // Clean Up rule can hand a piece back on, and the armor the player
+        // wears is read from the player rather than from the screen.
+        //
+        // Running this without the manager-class check is sound because the
+        // check guards a different hazard: _transfer("armor_items") on a
+        // screen that has no such collection. Clean Up never names
+        // "armor_items", and every collection it does name was just confirmed
+        // present in the map above. Walking that map to its end and decoding
+        // the game's own collection names out of it is itself the evidence
+        // that this object really is a ContainerManagerController - a
+        // stronger guarantee for this path than knowing the exact subclass,
+        // because it verifies the very layout the path goes on to use.
+        if (cfg.cleanUpArmor && collections.hasContainer) {
+            if (runCleanUpOnContainerScreen(manager, collections, cfg, nowMs)) {
+                m_disposeCount.fetch_add(1, std::memory_order_relaxed);
+            }
+            return;
+        }
+        std::lock_guard lock(s_stateMutex);
+        s_state.rejectedManager = manager;
+        return;
+    }
+
+    // Equipping only from here on. Filter out non-inventory container managers (Chest,
+    // Furnace, Anvil, Shulker, Horse, Hud, Trade, etc.) when RTTI resolved
+    // CraftingContainerManagerController / base ContainerManagerController destructors.
+    // Both Survival and Creative player inventories use CraftingContainerManagerController
+    // (or base ContainerManagerController), and "armor_items" in mContainers above already
+    // distinguished Player Inventory from Crafting Table.
     if (s_craftingManagerDtor && s_baseManagerDtor && s_craftingManagerDtor != s_baseManagerDtor) {
         void* managerDtor = readVtableSlot(manager, 0);
         const std::uintptr_t dtorAddr = untagAddress(managerDtor);
@@ -1356,32 +1425,6 @@ void AutoArmorModule::onContainerTick(void* screenController) {
             s_state.rejectedManager = manager;
             return;
         }
-    }
-
-    // NOTE: On Bedrock Android 1.26.60.X client, ContainerManagerController::mSimulation
-    // (+0x88) is always nullptr. handlePlaceOne/handleTakeAll/handleSwap all run the
-    // non-simulation _transfer() path directly and flush ItemStackRequestScope automatically,
-    // so we must NOT require +0x88 to be non-null.
-
-    // Inspect ContainerManagerController::mContainers (+0x28) to confirm "armor_items"
-    // actually exists in this screen BEFORE calling any transfer method. On a Crafting Table,
-    // "armor_items" is absent and calling _transfer("armor_items") would pass nullptr into
-    // ContainerController::getItem and crash.
-    const ManagerCollectionInfo collections = inspectManagerCollections(manager);
-    if (collections.inspectedMap && !collections.hasArmor) {
-        // A storage screen: the player's armor slots are not part of it, so
-        // nothing can be equipped here. It is, however, the only screen the
-        // Clean Up rule can hand a piece back on, and the armor the player
-        // wears is read from the player rather than from the screen.
-        if (cfg.cleanUpArmor && collections.hasContainer) {
-            if (runCleanUpOnContainerScreen(manager, collections, cfg, nowMs)) {
-                m_disposeCount.fetch_add(1, std::memory_order_relaxed);
-            }
-            return;
-        }
-        std::lock_guard lock(s_stateMutex);
-        s_state.rejectedManager = manager;
-        return;
     }
 
     void* getTakeableRaw = readVtableSlot(manager, off::VTable::ContainerManagerControllerGetTakeableItemStackBase);

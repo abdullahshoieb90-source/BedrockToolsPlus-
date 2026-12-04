@@ -250,10 +250,10 @@ The rule is deliberately narrow — it hands items away, so every doubt resolves
 | Enchantments win | **Keep Enchanted Armor** (on by default) keeps anything with Mending, Thorns or Protection III and above, whatever its score. |
 | Only armor | Only a wearable armor piece is ever disposed of. Elytra, pumpkins, tools and blocks are not this rule's business. |
 | An unreadable worn set stops it | If the armor you are wearing cannot be read, nothing is given away — "no answer" never becomes "wearing nothing". |
-| A full chest stops it | With no free slot in the open container the piece stays in your inventory. |
+| A full chest stops it | With no free slot in the open container the piece stays in your inventory. The game answers "this slot is empty" and "there is no such slot" with the same object, so a slot is only used once it is proven to be inside the grid — an unproven one counts as full. |
 | Nothing is dropped on the ground | Phase 1 only moves items into the open container, using the game's own place/take calls. A true ground drop needs a vtable slot that has not been read from a real build, so it is not guessed. |
 
-One piece moves per tick, weakest first, and a piece the equip path is about to wear is skipped. Each disposal is remembered for the session, so an item returned to a chest is not picked straight back up by Chest Stealer — the two modules share one ledger (`include/bedrocktools/sdk/ArmorLedger.hpp`) instead of chasing each other in a loop.
+It works on every storage screen, not only the ones whose container manager happens to be the base class: the screen is identified by the UI collections it actually carries rather than by its manager's exact subclass. One piece moves per tick, weakest first, and a piece the equip path is about to wear is skipped. Each disposal is remembered for the session, so an item returned to a chest is not picked straight back up by Chest Stealer — the two modules share one ledger (`include/bedrocktools/sdk/ArmorLedger.hpp`) instead of chasing each other in a loop.
 
 The decision rules, the selection order and the ledger are covered on the host by `tests/autoarmor_test.cpp` and `tests/armorledger_test.cpp`. The shared on-screen keycap is covered by `tests/overlaytoggle_test.cpp`.
 

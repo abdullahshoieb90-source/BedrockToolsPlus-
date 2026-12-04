@@ -16,6 +16,7 @@
 #include <cstring>
 #include <iostream>
 #include <map>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -195,6 +196,12 @@ void swapFakeStacks(FakeItemStack& a, FakeItemStack& b) {
     else g_stackRawNames[b.bytes.data()] = nameA;
 }
 
+// Distinct addresses standing in for the destructors of three manager
+// classes. Only their identity matters.
+int g_dtorMarkerCrafting = 0;
+int g_dtorMarkerBase = 0;
+int g_dtorMarkerChest = 0;
+
 struct FakeFillingContainer {
     alignas(8) std::array<std::byte, 0x180> bytes{};
     std::vector<FakeItemStack> slots;
@@ -325,6 +332,7 @@ struct FakeContainerManager {
     FakeItemStack cursorSlot{};
     FakeFillingContainer* armor = nullptr;   // nullptr simulates Crafting Table / Chest!
     FakeFillingContainer* inv = nullptr;
+    FakeFillingContainer* container = nullptr;  // the open chest/hopper grid
     bool pocketUi = false;
     bool returnEmptySentinelForEmptySlots = true; // stress-test Bedrock's empty-slot behavior!
     int placeOneCalls = 0;
@@ -360,6 +368,12 @@ struct FakeContainerManager {
         }
         if (name == "cursor_items") {
             return idx == 0 ? &cursorSlot : nullptr;
+        }
+        if (name == "container_items") {
+            if (!container || idx < 0 || idx >= static_cast<int>(container->slots.size())) {
+                return nullptr;
+            }
+            return &container->slots[static_cast<std::size_t>(idx)];
         }
         if (pocketUi) {
             if (name == "combined_hotbar_and_inventory_items" && inv && idx >= 0 && idx < 36) {
@@ -1372,6 +1386,177 @@ void testRealDeviceRegressions() {
     std::cout << "[PASS] Real-device regressions (GameMode @ 0xA08, mSimulation==null, Crafting Table mContainers, mob skull, stale screen recovery)\n";
 }
 
+// ---------------------------------------------------------------------------
+// Clean Up Armor on a real storage screen
+// ---------------------------------------------------------------------------
+// Regression: Clean Up moved armor into a hopper but never into a chest.
+// onContainerTick used to run the manager-class check first, and that check
+// only admits CraftingContainerManagerController and the base class -- its own
+// comment lists "Chest" among the things it throws away. A hopper happens to
+// use the base class, so it slipped through; a chest has its own subclass and
+// was rejected and cached before the Clean Up branch was ever reached.
+//
+// The host tests never caught it because they leave the fake vtable registry
+// empty, which resolves both destructors to 0 and disables the check. This
+// case registers two distinct destructors so the check is live, exactly as it
+// is on a device.
+
+void testCleanUpReachesAChestNotJustAHopper() {
+    // Two different classes, so `s_craftingManagerDtor != s_baseManagerDtor`
+    // holds and the manager-class check actually runs.
+    auto craftingDtor = reinterpret_cast<std::uintptr_t>(&g_dtorMarkerCrafting);
+    auto baseDtor = reinterpret_cast<std::uintptr_t>(&g_dtorMarkerBase);
+    pl::memory::setFakeVtableFunction("34CraftingContainerManagerController", 0, craftingDtor);
+    pl::memory::setFakeVtableFunction("26ContainerManagerController", 0, baseDtor);
+
+    // Builds a storage screen holding one empty grid of `slots` cells, with a
+    // diamond chestplate sitting in the player's inventory and netherite worn.
+    FakeItemDef netheriteChest("netherite_chestplate", 592);
+    FakeItemDef diamondChest("diamond_chestplate", 528);
+
+    struct Scene {
+        FakePlayer player{};
+        FakeFillingContainer grid;
+        FakeContainerManager mgr{};
+        explicit Scene(std::size_t slots) : grid(slots) {}
+    };
+
+    // The Clean Up path reads the worn set from the player, not from the
+    // screen -- a storage screen has no armor_items to read it from.
+    AutoArmorModule::setArmorContainerOverrideForTest(&fakeArmorContainerOverride);
+
+    auto run = [&](std::size_t gridSlots, void* managerDtor, bool cleanUp) {
+        AutoArmorModule::resetRuntimeForTest();
+        AutoArmorModule::setClockOverrideForTest(&fakeClockMs);
+        AutoArmorModule::setArmorContainerOverrideForTest(&fakeArmorContainerOverride);
+        g_nbtTrees.clear();
+        g_stackRawNames.clear();
+        bedrocktools::sdk::armorledger::clearSession();
+
+        auto scene = std::unique_ptr<Scene>(new Scene(gridSlots));
+        g_activeFakePlayer = &scene->player;
+        setFakeStack(scene->player.armor.slots[1], &netheriteChest, "netherite_chestplate");
+        setFakeStack(scene->player.inv.slots[20], &diamondChest, "diamond_chestplate");
+        // Only armor that arrived this visit may be given away.
+        bedrocktools::sdk::armorledger::recordArrived("diamond_chestplate", 0);
+
+        // A storage screen: no armor_items, but a container grid and the
+        // player's own slots.
+        scene->mgr.armor = nullptr;
+        scene->mgr.inv = &scene->player.inv;
+        scene->mgr.container = &scene->grid;
+        scene->mgr.pocketUi = true;
+        scene->mgr.vtable[0] = managerDtor;
+        scene->mgr.populateContainersMap({
+            "container_items",
+            "combined_hotbar_and_inventory_items",
+            "cursor_items",
+        });
+        FakeContainerScreenController screen(&scene->mgr);
+
+        AutoArmorModule mod;
+        mod.enabled = true;
+        mod.onMenuConfigChanged("equipDelayMs", "0");
+        mod.onMenuConfigChanged("cleanUpArmor", cleanUp ? "true" : "false");
+
+        // The tick path reads the worn set from the player, which the equip
+        // path tracks; prime it the way a real session does.
+        g_nowMs += 100ULL;
+        mod.onLocalPlayerTick(scene->player.ptr());
+        g_nowMs += 100ULL;
+        mod.onContainerTick(screen.ptr());
+
+        const std::string moved = fakeGetRawNameId(scene->grid.slots[0].bytes.data());
+        const std::uint64_t disposed = mod.disposeCount();
+        mod.onContainerLeave(scene->mgr.ptr());
+        g_activeFakePlayer = nullptr;
+        return std::pair<std::string, std::uint64_t>{moved, disposed};
+    };
+
+    // A hopper: 5 slots, base ContainerManagerController. This already worked.
+    {
+        const auto [moved, disposed] = run(5, reinterpret_cast<void*>(baseDtor), true);
+        assert(moved == "diamond_chestplate");
+        assert(disposed == 1);
+    }
+
+    // A chest: 27 slots and its own manager subclass, so its destructor
+    // matches neither of the two the check admits. This is the reported bug.
+    {
+        const auto [moved, disposed] = run(27, &g_dtorMarkerChest, true);
+        assert(moved == "diamond_chestplate");
+        assert(disposed == 1);
+    }
+
+    // A double chest, to make sure nothing assumes a single-grid size.
+    {
+        const auto [moved, disposed] = run(54, &g_dtorMarkerChest, true);
+        assert(moved == "diamond_chestplate");
+        assert(disposed == 1);
+    }
+
+    // And with the rule off, an unfamiliar manager is still left completely
+    // alone -- the class check keeps doing its job for the equip path.
+    {
+        const auto [moved, disposed] = run(27, &g_dtorMarkerChest, false);
+        assert(moved.empty());
+        assert(disposed == 0);
+    }
+
+    // A container whose every slot is occupied keeps the piece: an empty slot
+    // and a slot that does not exist answer with the same shared empty stack,
+    // so "I found no proven free slot" must mean keep, never guess a slot.
+    {
+        AutoArmorModule::resetRuntimeForTest();
+        AutoArmorModule::setClockOverrideForTest(&fakeClockMs);
+        AutoArmorModule::setArmorContainerOverrideForTest(&fakeArmorContainerOverride);
+        g_nbtTrees.clear();
+        g_stackRawNames.clear();
+        bedrocktools::sdk::armorledger::clearSession();
+
+        auto scene = std::unique_ptr<Scene>(new Scene(5));
+        g_activeFakePlayer = &scene->player;
+        setFakeStack(scene->player.armor.slots[1], &netheriteChest, "netherite_chestplate");
+        setFakeStack(scene->player.inv.slots[20], &diamondChest, "diamond_chestplate");
+        bedrocktools::sdk::armorledger::recordArrived("diamond_chestplate", 0);
+        for (auto& cell : scene->grid.slots) {
+            setFakeStack(cell, &diamondChest, "diamond_chestplate");
+        }
+
+        scene->mgr.armor = nullptr;
+        scene->mgr.inv = &scene->player.inv;
+        scene->mgr.container = &scene->grid;
+        scene->mgr.pocketUi = true;
+        scene->mgr.vtable[0] = &g_dtorMarkerChest;
+        scene->mgr.populateContainersMap({
+            "container_items",
+            "combined_hotbar_and_inventory_items",
+            "cursor_items",
+        });
+        FakeContainerScreenController screen(&scene->mgr);
+
+        AutoArmorModule mod;
+        mod.enabled = true;
+        mod.onMenuConfigChanged("equipDelayMs", "0");
+        mod.onMenuConfigChanged("cleanUpArmor", "true");
+
+        g_nowMs += 100ULL;
+        mod.onLocalPlayerTick(scene->player.ptr());
+        g_nowMs += 100ULL;
+        mod.onContainerTick(screen.ptr());
+
+        assert(mod.disposeCount() == 0);
+        assert(scene->mgr.placeOneCalls == 0);
+        // The piece is still the player's.
+        assert(fakeGetRawNameId(scene->player.inv.slots[20].bytes.data()) == "diamond_chestplate");
+        mod.onContainerLeave(scene->mgr.ptr());
+        g_activeFakePlayer = nullptr;
+    }
+
+    pl::memory::clearFakeVtableFunctions();
+    std::cout << "[PASS] Clean Up reaches a chest, not just a hopper\n";
+}
+
 } // namespace
 
 int main() {
@@ -1386,6 +1571,7 @@ int main() {
     testConfigPersistenceAndMenuCallbacks();
     testScreenToggleButton();
     testRealDeviceRegressions();
+    testCleanUpReachesAChestNotJustAHopper();
     std::cout << "ALL AUTO ARMOR TESTS PASSED\n";
     return 0;
 }
