@@ -50,6 +50,8 @@ inline constexpr std::uint32_t kColorSystemValue    = 0x55FFFFu; // Aqua
 inline constexpr std::uint32_t kColorTargetName     = 0x00AAFFu; // Sky Blue
 inline constexpr std::uint32_t kColorTargetValue    = 0xFFFF55u; // Yellow
 
+inline constexpr std::uint32_t kColorWhiteText      = 0xFFFFFFu; // Pure white (vanilla F3 style)
+
 inline constexpr std::uint32_t kColorDefaultBgRgb   = 0x505050u; // BetterF3 0x6F505050
 inline constexpr float         kDefaultBgOpacity    = 0.44f;
 
@@ -901,6 +903,7 @@ struct Config {
     bool showF3Button = true;
     int nativeCoordsMode = kNativeCoordsAlwaysHide;
     bool shadowText = true;
+    bool whiteText = false;
     bool spaceModules = true;
     bool enableAnimations = true;
     float animationSpeed = 1.0f;
@@ -1051,6 +1054,15 @@ inline DebugLine makeKeyValueLine(std::string name, std::uint32_t nameRgb,
 inline void appendModuleSpacer(std::vector<DebugLine>& lines, bool spaceModules) {
     if (spaceModules && !lines.empty() && !lines.back().empty()) {
         lines.emplace_back();
+    }
+}
+
+inline void applyWhiteTextIfEnabled(std::vector<DebugLine>& lines, const Config& cfg) noexcept {
+    if (!cfg.whiteText) return;
+    for (auto& line : lines) {
+        for (auto& span : line.spans) {
+            span.rgb = kColorWhiteText;
+        }
     }
 }
 
@@ -1264,6 +1276,7 @@ inline std::vector<DebugLine> buildLeftLines(const DebugSnapshot& s, const Confi
         }
     }
 
+    applyWhiteTextIfEnabled(lines, cfg);
     return lines;
 }
 
@@ -1350,6 +1363,7 @@ inline std::vector<DebugLine> buildRightLines(const DebugSnapshot& s, const Conf
         }
     }
 
+    applyWhiteTextIfEnabled(lines, cfg);
     return lines;
 }
 
@@ -1435,7 +1449,8 @@ inline LayoutOutput buildLayout(const std::vector<DebugLine>& leftLines,
             float cursorX = startX;
             for (const auto& span : line.spans) {
                 const float spanW = measureTextWidth(span.text, baseFontSize);
-                const std::uint32_t fgColor = withAlpha(span.rgb, fadeAlpha);
+                const std::uint32_t spanRgb = cfg.whiteText ? kColorWhiteText : span.rgb;
+                const std::uint32_t fgColor = withAlpha(spanRgb, fadeAlpha);
                 const float boxW = spanW + baseFontSize * 2.0f;
 
                 if (cfg.shadowText) {

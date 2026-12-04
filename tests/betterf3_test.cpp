@@ -430,6 +430,44 @@ void testLineBuilderAndLayoutEngine() {
     const auto sliding = b3::buildLayout(left, right, 1920.0f, 1080.0f, cfg, 0.25f);
     assert(sliding.rects.front().x < layout.rects.front().x - 100.0f);
     assert(sliding.rects.back().x > layout.rects.back().x + 100.0f);
+
+    // All-white text mode: every span in left & right columns becomes 0xFFFFFF
+    // (overriding FPS, XYZ, Memory Usage, and module colors), shadows stay dark gray,
+    // and background rects keep their configured background color.
+    b3::Config whiteCfg = cfg;
+    whiteCfg.whiteText = true;
+    const auto whiteLeft = b3::buildLeftLines(snap, whiteCfg);
+    const auto whiteRight = b3::buildRightLines(snap, whiteCfg);
+    assert(whiteLeft.size() == left.size());
+    assert(whiteRight.size() == right.size());
+    for (const auto& line : whiteLeft) {
+        for (const auto& span : line.spans) {
+            assert(span.rgb == b3::kColorWhiteText);
+        }
+    }
+    for (const auto& line : whiteRight) {
+        for (const auto& span : line.spans) {
+            assert(span.rgb == b3::kColorWhiteText);
+        }
+    }
+
+    const auto whiteLayout = b3::buildLayout(whiteLeft, whiteRight, 1920.0f, 1080.0f, whiteCfg, 1.0f);
+    assert(whiteLayout.texts.size() == layout.texts.size());
+    assert(whiteLayout.rects.size() == layout.rects.size());
+    assert(whiteLayout.rects.front().color == layout.rects.front().color);
+    for (std::size_t i = 0; i < whiteLayout.texts.size(); i += 2) {
+        assert(whiteLayout.texts[i].color == b3::shadowColor(0xFFFFFFFFu));
+        assert(whiteLayout.texts[i + 1].color == 0xFFFFFFFFu);
+    }
+
+    // Even if lines were pre-built with RGB colors, buildLayout with whiteText=true renders white.
+    b3::Config whiteNoShadow = whiteCfg;
+    whiteNoShadow.shadowText = false;
+    const auto whiteFromColored = b3::buildLayout(left, right, 1920.0f, 1080.0f, whiteNoShadow, 1.0f);
+    assert(!whiteFromColored.texts.empty());
+    for (const auto& t : whiteFromColored.texts) {
+        assert(t.color == 0xFFFFFFFFu);
+    }
 }
 
 void testLibcxxStringSafeReader() {
@@ -719,11 +757,28 @@ void testProductionModuleEndToEnd() {
     assert(mod.onMenuConfigChanged("fontScale", "1.5"));
     assert(mod.onMenuConfigChanged("backgroundColor", "#112233"));
     assert(mod.onMenuConfigChanged("showSystem", "false"));
+    assert(mod.onMenuConfigChanged("whiteText", "true"));
+    assert(mod.whiteText == true);
+    assert(mod.buildConfig().whiteText == true);
     assert(mod.onMenuConfigChanged("nativeCoords", "Only On F3"));
     assert(mod.nativeCoordsMode == b3::kNativeCoordsOnlyOnF3);
+
+    // Rendering with whiteText enabled submits exclusively white foreground (and dark-gray shadow) text.
+    pl::modmenu::g_fakeSubmittedCommands.clear();
+    mod.onFrame();
+    std::size_t whiteTextCmdCount = 0;
+    for (const auto& cmd : pl::modmenu::g_fakeSubmittedCommands) {
+        if (cmd.type == pl::modmenu::DrawCommandType::Text) {
+            ++whiteTextCmdCount;
+            assert(cmd.color == 0xFFFFFFFFu || cmd.color == b3::shadowColor(0xFFFFFFFFu));
+        }
+    }
+    assert(whiteTextCmdCount > 0);
+
     nlohmann::json saved;
     mod.saveConfig(saved);
     assert(saved["nativeCoords"].get<std::string>() == "1,Always Hide,Only On F3,Vanilla");
+    assert(saved["whiteText"].get<bool>() == true);
     mod.setMasterEnabled(false);
     assert(pl::modmenu::g_fakeSubmittedCommands.empty());
 
@@ -732,6 +787,7 @@ void testProductionModuleEndToEnd() {
     assert(near(restored.fontScale, 1.5f));
     assert(restored.backgroundColor == "#112233");
     assert(restored.showSystem == false);
+    assert(restored.whiteText == true);
     assert(restored.nativeCoordsMode == b3::kNativeCoordsOnlyOnF3);
 }
 

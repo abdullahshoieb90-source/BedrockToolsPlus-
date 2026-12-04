@@ -17,6 +17,7 @@ public:
     bool showF3Button = true;
     int nativeCoordsMode = bedrocktools::betterf3::kNativeCoordsAlwaysHide;
     bool shadowText = true;
+    bool whiteText = false;
     bool spaceModules = true;
     bool enableAnimations = true;
     float animationSpeed = 1.0f;
