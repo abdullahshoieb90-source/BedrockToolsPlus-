@@ -56,6 +56,11 @@ const std::filesystem::path& Runtime::resourceDirectory() const noexcept {
 }
 
 bool Runtime::launcherContext() const {
+#ifdef BEDROCKTOOLS_CAPE_ONLY
+    // Cape standalone pack must always register its module in ModMenu,
+    // regardless of how the process name is reported by the Android runtime.
+    return true;
+#endif
     int fd = open("/proc/self/cmdline", O_RDONLY);
     if (fd < 0) return false;
     char command[256]{};
