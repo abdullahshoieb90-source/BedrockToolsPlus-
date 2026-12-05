@@ -164,6 +164,12 @@ enum class SignatureId : std::uint16_t {
     ItemStackBaseSameItem,
     ParticleEngineRender,
     ParticleSystemRender,
+    // Click Limiter: the per-tick destroy repeat the game drives while a break
+    // target is held down. Appended at the end rather than grouped with the
+    // other GameMode entries so no existing SignatureId value changes - these
+    // are public SDK enum values.
+    GameModeContinueDestroyBlock,
+    SurvivalModeContinueDestroyBlock,
     Count
 };
 

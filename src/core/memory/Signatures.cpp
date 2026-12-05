@@ -173,6 +173,27 @@ const std::array<SignatureDefinition, SignatureCount> definitions{{
     SignatureDefinition{SignatureId::InventoryItemRendererRenderInternal, "EC 0F 17 FC EB 2B 01 6D E9 23 02 6D FD 7B 03 A9 FC 6F 04 A9 FA 67 05 A9 F8 5F 06 A9 F6 57 07 A9 F4 4F 08 A9 FD C3 00 91 FF 03 06 D1 5A D0 3B D5"},
     SignatureDefinition{SignatureId::CameraPortalDistortionTick, "FF 03 03 D1 EA 23 00 FD E9 23 05 6D FD 7B 06 A9 FC 6F 07 A9 FA 67 08 A9 F8 5F 09 A9 F6 57 0A A9 F4 4F 0B A9 FD 83 01 91 54 D0 3B D5 F3 03 00 AA"},
     SignatureDefinition{SignatureId::DimensionTransitionTickPortal, "FF C3 02 D1 FD 7B 05 A9 FC 6F 06 A9 FA 67 07 A9 F8 5F 08 A9 F6 57 09 A9 F4 4F 0A A9 FD 43 01 91 48 D0 3B D5 F4 03 01 AA F3 03 00 AA E8 03 00 F9"},
+    // Click Limiter: the per-tick destroy repeat driven while a break target is
+    // held down. Deliberately inert - no byte pattern and no RTTI name - so
+    // resolve() returns 0 and the module never arms these hooks.
+    //
+    // They belong in the GameMode vtable, next to the slots this SDK already
+    // knows (VTable::GameModeUseItem == 12, and attack at 16 per
+    // attackKindFor()), which makes the layout derivable rather than guessable.
+    // Deriving it still means reading it off the actual library: calling a
+    // wrong vtable slot does not return a wrong value, it jumps into whatever
+    // sits there and takes the game down (see sdk/GameBuild.hpp).
+    //
+    //     python3 scripts/find_clicklimiter_vtable.py /path/to/libminecraftpe.so
+    //
+    // calibrates against those two known anchors, refuses to report a slot when
+    // they do not line up, and prints the ready-to-paste definitions. Enabling
+    // them then looks like:
+    //
+    //     SignatureDefinition{SignatureId::GameModeContinueDestroyBlock, "", "8GameMode", <slot>},
+    //     SignatureDefinition{SignatureId::SurvivalModeContinueDestroyBlock, "", "12SurvivalMode", <slot>},
+    SignatureDefinition{SignatureId::GameModeContinueDestroyBlock, ""},
+    SignatureDefinition{SignatureId::SurvivalModeContinueDestroyBlock, ""},
 }};
 
 #ifdef BEDROCKTOOLS_TRAJECTORY_ONLY

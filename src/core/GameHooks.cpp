@@ -120,6 +120,22 @@ public:
         bus().publish(event);
     }
 
+    // Asks subscribers whether this click may run at all, BEFORE the original
+    // is called. Returns true when it must be dropped, in which case the
+    // caller returns its own "nothing happened" value and never calls through.
+    //
+    // Like publish(), this only fires for the outermost interaction: a nested
+    // call (a build triggered from inside a use-on, say) is one physical
+    // click's continuation and must not be charged or vetoed a second time.
+    // When the outer call was vetoed the original never runs, so there is no
+    // nested call to worry about.
+    bool veto(InteractionRequest request, const void* blockPosition = nullptr) const {
+        if (!mOuter) return false;
+        InteractionRequestEvent event{mModeKind, request, mGameMode, blockPosition};
+        bus().publish(event);
+        return event.cancelled();
+    }
+
 private:
     GameModeType mModeKind;
     void* mGameMode;
@@ -164,6 +180,12 @@ void tickDetour(void* actor) {
 #if !defined(BEDROCKTOOLS_TRAJECTORY_ONLY) && !defined(BEDROCKTOOLS_ITEMHIGHLIGHTER_ONLY) && !defined(BEDROCKTOOLS_AUTOBOW_ONLY) && !defined(BEDROCKTOOLS_BETTERF3_ONLY) && !defined(BEDROCKTOOLS_IMMERSIVEPORTALS_ONLY) && !defined(BEDROCKTOOLS_AUTOARMOR_ONLY)
 bool gameModeStartDestroyBlockDetour(void* gameMode, const void* position, std::uint8_t face, bool* destroyed) {
     GameModeActionScope scope{GameModeType::GameMode, gameMode};
+    if (scope.veto(InteractionRequest::StartDestroyBlock, position)) {
+        // Report "nothing broke" rather than leaving the caller's out-parameter
+        // untouched: the game reads it to decide whether to keep mining.
+        if (destroyed) *destroyed = false;
+        return false;
+    }
     const bool result = gameModeStartDestroyBlockOriginal ? gameModeStartDestroyBlockOriginal(gameMode, position, face, destroyed) : false;
     scope.publish(GameModeAction::StartDestroyBlock);
     return result;
@@ -171,6 +193,10 @@ bool gameModeStartDestroyBlockDetour(void* gameMode, const void* position, std::
 
 bool survivalModeStartDestroyBlockDetour(void* gameMode, const void* position, std::uint8_t face, bool* destroyed) {
     GameModeActionScope scope{GameModeType::SurvivalMode, gameMode};
+    if (scope.veto(InteractionRequest::StartDestroyBlock, position)) {
+        if (destroyed) *destroyed = false;
+        return false;
+    }
     const bool result = survivalModeStartDestroyBlockOriginal ? survivalModeStartDestroyBlockOriginal(gameMode, position, face, destroyed) : false;
     scope.publish(GameModeAction::StartDestroyBlock);
     return result;
@@ -185,18 +211,21 @@ void gameModeStopDestroyBlockDetour(void* gameMode, const void* position) {
 
 void gameModeStartBuildBlockDetour(void* gameMode, const void* position, std::uint8_t face, std::uint32_t interactionMode) {
     GameModeActionScope scope{GameModeType::GameMode, gameMode};
+    if (scope.veto(InteractionRequest::StartBuildBlock, position)) return;
     if (gameModeStartBuildBlockOriginal) gameModeStartBuildBlockOriginal(gameMode, position, face, interactionMode);
     scope.publish(GameModeAction::StartBuildBlock);
 }
 
 void survivalModeStartBuildBlockDetour(void* gameMode, const void* position, std::uint8_t face, std::uint32_t interactionMode) {
     GameModeActionScope scope{GameModeType::SurvivalMode, gameMode};
+    if (scope.veto(InteractionRequest::StartBuildBlock, position)) return;
     if (survivalModeStartBuildBlockOriginal) survivalModeStartBuildBlockOriginal(gameMode, position, face, interactionMode);
     scope.publish(GameModeAction::StartBuildBlock);
 }
 
 bool gameModeUseItemDetour(void* gameMode, void* item, std::uint32_t interactionMode) {
     GameModeActionScope scope{GameModeType::GameMode, gameMode};
+    if (scope.veto(InteractionRequest::UseItem)) return false;
     const bool result = gameModeUseItemOriginal ? gameModeUseItemOriginal(gameMode, item, interactionMode) : false;
     scope.publish(GameModeAction::UseItem, true, result);
     return result;
@@ -204,6 +233,7 @@ bool gameModeUseItemDetour(void* gameMode, void* item, std::uint32_t interaction
 
 bool survivalModeUseItemDetour(void* gameMode, void* item, std::uint32_t interactionMode) {
     GameModeActionScope scope{GameModeType::SurvivalMode, gameMode};
+    if (scope.veto(InteractionRequest::UseItem)) return false;
     const bool result = survivalModeUseItemOriginal ? survivalModeUseItemOriginal(gameMode, item, interactionMode) : false;
     scope.publish(GameModeAction::UseItem, true, result);
     return result;
@@ -211,6 +241,7 @@ bool survivalModeUseItemDetour(void* gameMode, void* item, std::uint32_t interac
 
 bool gameModeUseItemAsAttackDetour(void* gameMode, void* item, const void* direction, std::uint32_t interactionMode) {
     GameModeActionScope scope{GameModeType::GameMode, gameMode};
+    if (scope.veto(InteractionRequest::UseItemAsAttack)) return false;
     const bool result = gameModeUseItemAsAttackOriginal ? gameModeUseItemAsAttackOriginal(gameMode, item, direction, interactionMode) : false;
     if (result) scope.publish(GameModeAction::UseItemAsAttack);
     return result;
@@ -218,6 +249,7 @@ bool gameModeUseItemAsAttackDetour(void* gameMode, void* item, const void* direc
 
 bool survivalModeUseItemAsAttackDetour(void* gameMode, void* item, const void* direction, std::uint32_t interactionMode) {
     GameModeActionScope scope{GameModeType::SurvivalMode, gameMode};
+    if (scope.veto(InteractionRequest::UseItemAsAttack)) return false;
     const bool result = survivalModeUseItemAsAttackOriginal ? survivalModeUseItemAsAttackOriginal(gameMode, item, direction, interactionMode) : false;
     if (result) scope.publish(GameModeAction::UseItemAsAttack);
     return result;
@@ -225,6 +257,10 @@ bool survivalModeUseItemAsAttackDetour(void* gameMode, void* item, const void* d
 
 InteractionResultValue gameModeUseItemOnDetour(void* gameMode, void* item, const void* position, std::uint8_t face, const void* hit, std::uint32_t interactionMode, const void* block, bool firstEvent) {
     GameModeActionScope scope{GameModeType::GameMode, gameMode};
+    // The game calls this twice per placement (the predictive pass and the
+    // authoritative one); charging both would halve every use budget. Only the
+    // first pass is a click.
+    if (firstEvent && scope.veto(InteractionRequest::UseItemOn, position)) return InteractionResultValue{};
     const auto result = gameModeUseItemOnOriginal ? gameModeUseItemOnOriginal(gameMode, item, position, face, hit, interactionMode, block, firstEvent) : InteractionResultValue{};
     if (firstEvent && (interactionSucceeded(result) || (interactionSwings(result) && itemStackHasItem(item))))
         scope.publish(GameModeAction::UseItemOn, false, false, position);
@@ -233,6 +269,7 @@ InteractionResultValue gameModeUseItemOnDetour(void* gameMode, void* item, const
 
 InteractionResultValue survivalModeUseItemOnDetour(void* gameMode, void* item, const void* position, std::uint8_t face, const void* hit, std::uint32_t interactionMode, const void* block, bool firstEvent) {
     GameModeActionScope scope{GameModeType::SurvivalMode, gameMode};
+    if (firstEvent && scope.veto(InteractionRequest::UseItemOn, position)) return InteractionResultValue{};
     const auto result = survivalModeUseItemOnOriginal ? survivalModeUseItemOnOriginal(gameMode, item, position, face, hit, interactionMode, block, firstEvent) : InteractionResultValue{};
     if (firstEvent && (interactionSucceeded(result) || (interactionSwings(result) && itemStackHasItem(item))))
         scope.publish(GameModeAction::UseItemOn, false, false, position);
@@ -241,6 +278,7 @@ InteractionResultValue survivalModeUseItemOnDetour(void* gameMode, void* item, c
 
 bool gameModeInteractDetour(void* gameMode, void* target, const void* location, std::uint32_t interactionMode) {
     GameModeActionScope scope{GameModeType::GameMode, gameMode};
+    if (scope.veto(InteractionRequest::Interact)) return false;
     const bool result = gameModeInteractOriginal ? gameModeInteractOriginal(gameMode, target, location, interactionMode) : false;
     if (result) scope.publish(GameModeAction::Interact);
     return result;
@@ -248,6 +286,7 @@ bool gameModeInteractDetour(void* gameMode, void* target, const void* location, 
 
 bool survivalModeInteractDetour(void* gameMode, void* target, const void* location, std::uint32_t interactionMode) {
     GameModeActionScope scope{GameModeType::SurvivalMode, gameMode};
+    if (scope.veto(InteractionRequest::Interact)) return false;
     const bool result = survivalModeInteractOriginal ? survivalModeInteractOriginal(gameMode, target, location, interactionMode) : false;
     if (result) scope.publish(GameModeAction::Interact);
     return result;

@@ -51,6 +51,11 @@ static const ExplicitDependency kExplicitDependencies[] = {
     // Sodium: the frame rate Auto Performance aims for only matters while
     // Auto Performance itself is on.
     {"autoFpsThreshold", "autoPerformance"},
+
+    // Click Limiter: the hold-to-mine rate is a kind of breaking, so it belongs
+    // under the Break toggle, but its name does not start with that toggle's
+    // key ("break" is not a prefix of "holdBreakCps").
+    {"holdBreakCps", "break"},
 };
 
 static const char* explicitParentFor(const std::string& key) {
@@ -261,6 +266,12 @@ void registerModulesWithLauncher() {
                     } else if (kLower == "mindurabilitypercent") {
                         minVal = 0;
                         maxVal = 50;
+                    } else if (kLower == "jitterpercent") {
+                        // Click Limiter: share of the base gap that jitter may
+                        // add. It only ever lengthens a gap, so 100 means "up to
+                        // twice the base interval" and 0 means metronomic.
+                        minVal = 0;
+                        maxVal = 100;
                     } else if (kLower.find("time") != std::string::npos) {
                         maxVal = 24000;
                     } else if (kLower.find("red") != std::string::npos ||

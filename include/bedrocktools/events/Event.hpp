@@ -13,7 +13,12 @@ enum class EventType : std::uint32_t {
     ScreenState,
     LocalPlayerPreTick,
     GameModeAction,
-    ContainerSlotSelected
+    ContainerSlotSelected,
+    // Published before the game runs a player interaction, and cancellable.
+    // Appended rather than inserted: these values are the public SDK's
+    // subscription keys, so a third-party mod built against an older header
+    // must keep meaning the same event.
+    InteractionRequest
 };
 
 enum class EventPriority : std::int32_t {

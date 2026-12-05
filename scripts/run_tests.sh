@@ -52,6 +52,17 @@ for source in "${root}"/tests/*_test.cpp; do
             extra+=(-I "${root}/tests/fakepl" -I "${root}/tests/fakejson")
             extra_srcs+=("${root}/src/core/events/Events.cpp")
             ;;
+        clicklimiter_logic_test)
+            # Pure header logic: the limiter, its interval maths and the packed
+            # settings hand-off. No game, no preloader and no JSON.
+            ;;
+        clicklimiter_test)
+            # Includes the production module and drives it through the real
+            # event bus. The preloader hook fake counts installs per address so
+            # the double-hook guard on the hold-to-mine repeat can be asserted.
+            extra+=(-I "${root}/tests/clicklimiter_fakepl" -I "${root}/tests/fakejson" -pthread)
+            extra_srcs+=("${root}/src/core/events/Events.cpp")
+            ;;
         overlaytoggle_test|autobow_test)
             # Also links the launcher overlay bridge the on-screen keycap
             # refreshes through; it compiles to a no-op off Android.

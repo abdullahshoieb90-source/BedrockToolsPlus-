@@ -29,10 +29,10 @@ class ModuleScopeTest(unittest.TestCase):
         plus = [
             "HitSoundModule", "EffectDisplayModule", "HitboxModule",
             "BlockOutlineModule", "CommentKey", "CommandHotkeyModule",
-            "CrosshairModule", "WingsModule", "InventoryHudModule",
-            "ArmorModule", "PaperDollModule", "JumpCircleModule",
-            "DamageCircleModule", "HitRangeModule", "PhysicsCapeModule",
-            "SodiumModule",
+            "ClickLimiterModule", "CrosshairModule", "WingsModule",
+            "InventoryHudModule", "ArmorModule", "PaperDollModule",
+            "JumpCircleModule", "DamageCircleModule", "HitRangeModule",
+            "PhysicsCapeModule", "SodiumModule",
         ]
         self.assertEqual(registered(), plus)
         diagnostics = registered("BEDROCKTOOLS_CHEST_DIAGNOSTICS")
@@ -93,7 +93,8 @@ class ModuleScopeTest(unittest.TestCase):
         }
         self.assertEqual(actual, {
             "ModuleRegistry.cpp", "misc/hitsound.cpp", "misc/commentkey.cpp",
-            "misc/commandhotkey.cpp", "misc/autobow.cpp", "misc/autoarmor.cpp",
+            "misc/commandhotkey.cpp", "misc/clicklimiter.cpp",
+            "misc/autobow.cpp", "misc/autoarmor.cpp",
             "misc/autofishing.cpp", "misc/chest_diagnostics.cpp",
             "player/cheststealer.cpp", "hud/effectdisplay.cpp",
             "hud/crosshair.cpp", "hud/huditems.cpp",

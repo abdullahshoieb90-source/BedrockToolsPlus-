@@ -27,7 +27,7 @@ The source is public so people can study how a real LeviLauncher mod is structur
 
 **HUD:** Effect Display, Crosshair, Inventory HUD, Armor
 
-**Misc:** Hit Sound, CommentKey, Command Hotkey
+**Misc:** Hit Sound, CommentKey, Command Hotkey, Click Limiter
 
 **Performance:** Sodium
 
@@ -171,6 +171,32 @@ The **Hit Sound** module plays a custom sound of your choice every time you land
 3. Pick a file in the module's **Sound** selector — every audio file in the folder shows up there. Choose `None` to keep the vanilla behavior. The **Volume** slider sets how loud the sound plays.
 
 The sound is a purely client-side overlay: the victim's own hurt sound is not cancelled or replaced, and nothing is sent to the server. Files whose names contain a comma are ignored (the menu picker cannot represent them), and sounds that fail to decode on your device are simply skipped.
+
+## Click Limiter
+
+The **Click Limiter** module caps how fast your presses reach the game, so a mouse or a touchscreen that reports more clicks per second than a human could produce stops being visible in what you do. It draws nothing: there is no CPS counter and no on-screen feedback, it works purely in the background.
+
+Presses are paced in **three independent budgets**, each with its own toggle and its own CPS slider (1–30):
+
+- **Attack** (12 CPS by default) — melee hits.
+- **Use** (15 CPS by default) — using the held item: placing a block, eating, drawing a bow, throwing, interacting with a block or entity, and starting to build.
+- **Break** (15 CPS by default) — starting to destroy a block.
+
+A press that arrives before its budget's next slot is **dropped, not delayed**. Nothing is queued and replayed later, so what you see in game is exactly what the limiter let through, and a burst never catches up on itself.
+
+**Jitter Percent** (0–100, 25 by default) randomizes the gap between two allowed presses so the pacing is not a metronome. Jitter can only ever *lengthen* a gap, never shorten it, which means the CPS you set is a ceiling rather than an average — at 25% the real rate sits between the set value and about 80% of it, and at 100% between the set value and half of it. Set it to 0 for an exact interval if you want the configured number to be the real one, at the cost of a perfectly regular rhythm.
+
+### Hold-to-break
+
+Holding a block down makes the game call `continueDestroyBlock` itself, up to once per tick (20 times a second), which is faster than any Break setting above 20 CPS would allow. Limiting that repeat is not a click budget: it needs a hook on a function no click passes through, reached by a **vtable slot number**.
+
+That slot is deliberately still inert in `src/core/memory/Signatures.cpp`. A wrong slot number does not give a wrong value — it makes the game jump into whatever else sits at that index and crash, so it is only filled in once it has been read out of the exact `libminecraftpe.so` being targeted, and cross-checked against the slots the SDK already commits to (`VTable::GameModeUseItem == 12`, attack at 16). `scripts/find_clicklimiter_vtable.py` does that derivation and refuses to print anything to paste when the cross-check fails; `tools/click_limiter_colab.ipynb` runs it in Google Colab against a library too large to keep in the repository.
+
+Until then the **Hold Break Cps** slider is saved and shown but has no effect, and the Break budget still limits every *new* break you start.
+
+### Game builds
+
+The three click budgets need no field offsets and no vtable slots — they sit on the same byte-pattern-resolved functions the rest of the mod already hooks — so they work on every build the pack supports. Only the hold-to-break path above is build-specific, which is why it is the part that stays off until it has been read from a concrete library.
 
 ## Chest Stealer
 
