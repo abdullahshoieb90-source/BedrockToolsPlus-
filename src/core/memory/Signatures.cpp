@@ -155,6 +155,8 @@ const std::array<SignatureDefinition, SignatureCount> definitions{{
     SignatureDefinition{SignatureId::MinecraftUIRenderContextDrawDebugText, "? ? ? D1 ? ? ? FD ? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? 91 5A D0 3B D5 F3 03 00 AA ? ? ? 91 ? ? ? F9 F6 03 06 AA"},
     SignatureDefinition{SignatureId::ItemInHandRendererRenderHand, "? ? ? D1 ? ? ? FD ? ? ? 6D ? ? ? 6D ? ? ? 6D ? ? ? A9 ? ? ? F9 ? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? 91 59 D0 3B D5"},
     SignatureDefinition{SignatureId::ActorRenderDispatcherRender, "E6 03 05 2A E5 03 04 AA E4 03 03 AA ? ? ? ? ? ? ? 91 ? ? ? ? ? ? ? D1 ? ? ? FD"},
+    SignatureDefinition{SignatureId::ParticleEngineRender, "? ? ? D1 ? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? 91 ? ? ? D5 ? ? ? F9 ? ? ? F8 ? ? ? A9 ? ? ? EB ? ? ? 54 ? ? ? AA ? ? ? AA ? ? ? F0 ? ? ? 91 ? ? ? 52 ? ? ? F0"},
+    SignatureDefinition{SignatureId::ParticleSystemRender, "? ? ? 6D ? ? ? 6D ? ? ? 6D ? ? ? 6D ? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? 91 ? ? ? D1 ? ? ? D5 ? ? ? AA ? ? ? AA ? ? ? F9 ? ? ? AA ? ? ? AA ? ? ? F9 ? ? ? F8 ? ? ? F9 ? ? ? F9 ? ? ? AA ? ? ? 95"},
     SignatureDefinition{SignatureId::ItemInHandRenderObject, "? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? A9 FD 03 00 91 ? ? ? D1 5A D0 3B D5 F7 03 00 AA E0 03 01 AA"},
     SignatureDefinition{SignatureId::ItemInHandRendererTransformWorldMatrixFromJson, "? ? ? D1 ? ? ? FD ? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? 91 59 D0 3B D5 F3 03 00 AA E0 03 01 AA ? ? ? F9 08 40 20 1E"},
     SignatureDefinition{SignatureId::ItemInHandRendererApplyDefaultItemTransforms, "? ? ? D1 ? ? ? FD ? ? ? 6D ? ? ? A9 ? ? ? F9 ? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? 91 5B D0 3B D5 ? ? ? 1E ? ? ? 1E ? ? ? F9 F3 03 00 AA"},
@@ -344,6 +346,23 @@ bool shouldResolveSignature(SignatureId id) noexcept {
             return false;
     }
 }
+#elif defined(BEDROCKTOOLS_SODIUM_ONLY)
+bool shouldResolveSignature(SignatureId id) noexcept {
+    switch (id) {
+        case SignatureId::NormalTick:
+        case SignatureId::ActorRenderDispatcherRender:
+        case SignatureId::RenderLevel:
+        case SignatureId::GetFov:
+        case SignatureId::GetPerspective:
+        case SignatureId::ActorIsPlayer:
+        case SignatureId::BlockSourceIsSolidBlockingBlock:
+        case SignatureId::ParticleEngineRender:
+        case SignatureId::ParticleSystemRender:
+            return true;
+        default:
+            return false;
+    }
+}
 #endif
 }
 
@@ -352,7 +371,7 @@ bool resolveAll(std::string_view libraryName) {
     std::vector<std::string> patterns;
     patterns.reserve(definitions.size());
     for (const auto& definition : definitions) {
-#if defined(BEDROCKTOOLS_TRAJECTORY_ONLY) || defined(BEDROCKTOOLS_ITEMHIGHLIGHTER_ONLY) || defined(BEDROCKTOOLS_AUTOBOW_ONLY) || defined(BEDROCKTOOLS_BETTERF3_ONLY) || defined(BEDROCKTOOLS_IMMERSIVEPORTALS_ONLY) || defined(BEDROCKTOOLS_AUTOARMOR_ONLY) || defined(BEDROCKTOOLS_CHESTSTEALER_ONLY)
+#if defined(BEDROCKTOOLS_TRAJECTORY_ONLY) || defined(BEDROCKTOOLS_ITEMHIGHLIGHTER_ONLY) || defined(BEDROCKTOOLS_AUTOBOW_ONLY) || defined(BEDROCKTOOLS_BETTERF3_ONLY) || defined(BEDROCKTOOLS_IMMERSIVEPORTALS_ONLY) || defined(BEDROCKTOOLS_AUTOARMOR_ONLY) || defined(BEDROCKTOOLS_CHESTSTEALER_ONLY) || defined(BEDROCKTOOLS_SODIUM_ONLY)
         if (!shouldResolveSignature(definition.id)) continue;
 #endif
         if (!definition.pattern.empty()) patterns.emplace_back(definition.pattern);
@@ -361,7 +380,7 @@ bool resolveAll(std::string_view libraryName) {
     addresses.fill(0);
     bool any = false;
     for (const auto& definition : definitions) {
-#if defined(BEDROCKTOOLS_TRAJECTORY_ONLY) || defined(BEDROCKTOOLS_ITEMHIGHLIGHTER_ONLY) || defined(BEDROCKTOOLS_AUTOBOW_ONLY) || defined(BEDROCKTOOLS_BETTERF3_ONLY) || defined(BEDROCKTOOLS_IMMERSIVEPORTALS_ONLY) || defined(BEDROCKTOOLS_AUTOARMOR_ONLY) || defined(BEDROCKTOOLS_CHESTSTEALER_ONLY)
+#if defined(BEDROCKTOOLS_TRAJECTORY_ONLY) || defined(BEDROCKTOOLS_ITEMHIGHLIGHTER_ONLY) || defined(BEDROCKTOOLS_AUTOBOW_ONLY) || defined(BEDROCKTOOLS_BETTERF3_ONLY) || defined(BEDROCKTOOLS_IMMERSIVEPORTALS_ONLY) || defined(BEDROCKTOOLS_AUTOARMOR_ONLY) || defined(BEDROCKTOOLS_CHESTSTEALER_ONLY) || defined(BEDROCKTOOLS_SODIUM_ONLY)
         if (!shouldResolveSignature(definition.id)) continue;
 #endif
         std::uintptr_t address = 0;

@@ -373,6 +373,11 @@ bool install() {
     hookSignature(SignatureId::ClientInstanceUpdate, reinterpret_cast<void*>(clientUpdateDetour), &clientUpdateOriginal);
     hookEgl();
     installed = tickOriginal != nullptr && clientUpdateOriginal != nullptr;
+#elif defined(BEDROCKTOOLS_SODIUM_ONLY)
+    // Sodium needs the local-player tick and the frame event (V-Sync). Its
+    // own render hooks are installed by the module itself.
+    hookEgl();
+    installed = tickOriginal != nullptr;
 #else
     hookSignature(SignatureId::VersionString, reinterpret_cast<void*>(versionDetour), &versionOriginal);
     hookSignature(SignatureId::GameModeStartDestroyBlock, reinterpret_cast<void*>(gameModeStartDestroyBlockDetour), &gameModeStartDestroyBlockOriginal);
