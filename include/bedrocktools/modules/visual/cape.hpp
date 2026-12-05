@@ -123,6 +123,17 @@ private:
     // ---- Render-thread helpers -----------------------------------------
     CapeState computeCapeState() const;
 
+    // ---- Animation state ----------------------------------------------
+    float m_waveTime = 0.0f;     // accumulated wave animation time (seconds)
+    float m_wavePhase = 0.0f;    // current wave phase offset
+    float m_swayAngle = 0.0f;    // whole-cape left/right sway angle (radians)
+    float m_intensity = 0.0f;    // smoothed motion intensity 0..1
+    float m_glide = 0.0f;        // smoothed underwater glide 0..1
+
+    static constexpr float kWaveBaseRate = 2.0f;    // base wave animation rate (rad/s)
+    static constexpr float kIntensityAttackRate = 8.0f;  // intensity rise rate (1/s)
+    static constexpr float kIntensityDecayRate = 6.0f;   // intensity fall rate (1/s)
+
     // ---- Skin / cape texture access ------------------------------------
     // Safe access to the player's cape image (mce::Image inside SerializedSkinImpl)
     struct CapeImageInfo {
