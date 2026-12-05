@@ -47,7 +47,12 @@ static CapeImageInfo getCapeImageInfo(void* skinImpl) {
     CapeImageInfo info{};
     if (!skinImpl) return info;
 
-    std::uintptr_t base = (std::uintptr_t)skinImpl + SerializedSkinImpl::mCapeImage;  // 168
+    // mCapeImage is a pointer to mce::Image (SerializedSkinImpl + 168),
+    // not the Image struct itself. Read the pointer first.
+    void* capeImageObj = *(void**)(std::uintptr_t(skinImpl) + SerializedSkinImpl::mCapeImage);
+    if (!capeImageObj) return info;
+
+    std::uintptr_t base = (std::uintptr_t)capeImageObj;
 
     info.format  = *(std::uint32_t*)(base + Image::mImageFormat);      // 0x00
     info.width   = *(std::uint32_t*)(base + SkinImage::mWidth);        // 0x04
@@ -201,20 +206,7 @@ void CapeModule::advanceCapeAnimation(float dtSeconds, float horizontalSpeed, fl
 }
 
 void CapeModule::onLocalPlayerTick(void* player) {
-    if (!player || !enabled) {
-        static int skipCount = 0;
-        skipCount++;
-        if (skipCount <= 5) {
-            fprintf(stderr, "[Cape DEBUG] onLocalPlayerTick SKIP: player=%p enabled=%d\n", player, enabled ? 1 : 0);
-        }
-        return;
-    }
-
-    static int tickCount = 0;
-    tickCount++;
-    if (tickCount % 100 == 0) {
-        fprintf(stderr, "[Cape DEBUG] onLocalPlayerTick called, tick=%d, enabled=%d, player=%p\n", tickCount, enabled ? 1 : 0, player);
-    }
+    if (!player || !enabled) return;
 
     const auto now = std::chrono::steady_clock::now();
     float dt = 0.0f;
@@ -265,57 +257,17 @@ void CapeModule::onLocalPlayerTick(void* player) {
     // Directly modify the original cape texture pixels (mCapeImage)
     // -----------------------------------------------------------------------
     CapeWaveState wave = currentWaveState();
-    static int intensityLogged = 0;
-    if (intensityLogged < 10) {
-        fprintf(stderr, "[Cape DEBUG] wave.intensity=%.6f wave.wavePhase=%.6f\n", wave.intensity, wave.wavePhase);
-        intensityLogged++;
-    }
     if (wave.intensity < 0.01f) return;  // nothing to do when the cape is still
 
     void* skinRef = getPlayerSkinRef(player);
-    if (!skinRef) {
-        static int skinRefLogged = 0;
-        if (skinRefLogged < 5) {
-            fprintf(stderr, "[Cape DEBUG] skinRef is NULL (player+0xA18)\n");
-            skinRefLogged++;
-        }
-        return;
-    }
+    if (!skinRef) return;
 
     void* skinImpl = getSkinImpl(skinRef);
-    if (!skinImpl) {
-        static int skinImplLogged = 0;
-        if (skinImplLogged < 5) {
-            fprintf(stderr, "[Cape DEBUG] skinImpl is NULL (skinRef+0x00)\n");
-            skinImplLogged++;
-        }
-        return;
-    }
+    if (!skinImpl) return;
 
     CapeImageInfo capeImg = getCapeImageInfo(skinImpl);
-
-    static int capeInfoLogged = 0;
-    if (!capeImg.pixelPtr || capeImg.width == 0 || capeImg.height == 0) {
-        if (capeInfoLogged < 10) {
-            fprintf(stderr, "[Cape DEBUG] No cape image data: pixelPtr=%p width=%u height=%u format=%u\n",
-                capeImg.pixelPtr, capeImg.width, capeImg.height, capeImg.format);
-            capeInfoLogged++;
-        }
-        return;
-    }
-    if (capeImg.format != 3) {
-        if (capeInfoLogged < 20) {
-            fprintf(stderr, "[Cape DEBUG] Cape format=%u (expected 3=RGBA8Unorm), w=%u h=%u\n",
-                capeImg.format, capeImg.width, capeImg.height);
-            capeInfoLogged++;
-        }
-        return;
-    }
-    if (capeInfoLogged < 5) {
-        fprintf(stderr, "[Cape DEBUG] Cape image found: w=%u h=%u format=%u pixelPtr=%p pixelSize=%zu\n",
-            capeImg.width, capeImg.height, capeImg.format, capeImg.pixelPtr, capeImg.pixelSize);
-        capeInfoLogged++;
-    }
+    if (!capeImg.pixelPtr || capeImg.width == 0 || capeImg.height == 0) return;
+    if (capeImg.format != 3) return;  // only RGBA8Unorm capes
 
     const int w = (int)capeImg.width;
     const int h = (int)capeImg.height;
@@ -337,7 +289,6 @@ void CapeModule::onLocalPlayerTick(void* player) {
 
     // Apply a horizontal shift to each row: the shift is a sine wave that
     // travels down the cape height, giving the classic "flowing fabric" look.
-    static int pixelsModified = 0;
     // The whole cape also sways left/right with the wind component.
     for (int row = 0; row < h; ++row) {
         const float t = row / (float)(h - 1);           // 0 at top, 1 at hem
@@ -349,13 +300,7 @@ void CapeModule::onLocalPlayerTick(void* player) {
 
         if (rowOffset == 0) continue;
 
-        pixelsModified++;
-        if (pixelsModified <= 3) {
-            fprintf(stderr, "[Cape DEBUG] Modifying row %d/%d, offset=%d, intensity=%.3f, wavePhase=%.3f\n",
-                row, h, rowOffset, intensity, wavePhase);
-        }
-
-        const uint8_t* rowSrc = src + (size_t)row * rowBytes;
+            const uint8_t* rowSrc = src + (size_t)row * rowBytes;
         uint8_t* rowDst = dst + (size_t)row * rowBytes;
 
         // Clamp shift so we never read outside the row
