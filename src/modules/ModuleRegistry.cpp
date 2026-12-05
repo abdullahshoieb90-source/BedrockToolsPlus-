@@ -28,6 +28,7 @@
 #include "visual/jumpcircle.hpp"
 #include "visual/damagecircle.hpp"
 #include "visual/hitrange.hpp"
+#include "visual/physicscape.hpp"
 #include "misc/commentkey.hpp"
 #include "misc/commandhotkey.hpp"
 #ifdef BEDROCKTOOLS_CHEST_DIAGNOSTICS
@@ -112,6 +113,7 @@ void registerAllModules() {
     registry.emplace<JumpCircleModule>();
     registry.emplace<DamageCircleModule>();
     registry.emplace<HitRangeModule>();
+    registry.emplace<PhysicsCapeModule>();
     registry.emplace<SodiumModule>();
 #ifdef BEDROCKTOOLS_CHEST_DIAGNOSTICS
     registry.emplace<ChestDiagnosticsModule>();

@@ -31,7 +31,8 @@ class ModuleScopeTest(unittest.TestCase):
             "BlockOutlineModule", "CommentKey", "CommandHotkeyModule",
             "CrosshairModule", "WingsModule", "InventoryHudModule",
             "ArmorModule", "PaperDollModule", "JumpCircleModule",
-            "DamageCircleModule", "HitRangeModule", "SodiumModule",
+            "DamageCircleModule", "HitRangeModule", "PhysicsCapeModule",
+            "SodiumModule",
         ]
         self.assertEqual(registered(), plus)
         diagnostics = registered("BEDROCKTOOLS_CHEST_DIAGNOSTICS")
@@ -101,7 +102,7 @@ class ModuleScopeTest(unittest.TestCase):
             "visual/blockoutline.cpp", "visual/wings.cpp", "visual/jumpcircle.cpp",
             "visual/damagecircle.cpp", "visual/hitrange.cpp", "visual/trajectory.cpp",
             "visual/itemhighlighter.cpp", "visual/immersiveportals.cpp",
-            "performance/sodium.cpp",
+            "visual/physicscape.cpp", "performance/sodium.cpp",
         })
         registry = (ROOT / "src/modules/ModuleRegistry.cpp").read_text()
         self.assertNotIn("registry.emplace<AutoFishingModule>", registry)
