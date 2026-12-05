@@ -1,0 +1,676 @@
+[2026-12-05 14:39:00.225 Uid(value=10760):6580:6580 I/SurfaceControl]
+ setExtendedRangeBrightness sc=Surface(name=نافذة منبثقة)/@0x6b267be,currentBufferRatio=1.0,desiredRatio=1.0
+
+[2026-12-05 14:39:00.308 Uid(value=10760):6580:6580 D/OplusScrollToTopManager]
+نافذة منبثقة,window dying
+
+[2026-12-05 14:39:00.308 Uid(value=10760):6580:6580 D/OplusScrollToTopManager]
+نافذة منبثقة,unregisterSystemUIBroadcastReceiver 
+
+[2026-12-05 14:39:00.308 Uid(value=10760):6580:6580 D/OplusScrollToTopManager]
+نافذة منبثقة, unregisterSystemUIBroadcastReceiver failed java.lang.IllegalArgumentException: Receiver not registered: android.view.OplusScrollToTopManager$2@ebe3b
+
+[2026-12-05 14:39:00.308 Uid(value=10760):6580:6580 W/WindowOnBackDispatcher]
+sendCancelIfRunning: isInProgress=false callback=android.view.ViewRootImpl$$ExternalSyntheticLambda13@5ab1738
+
+[2026-12-05 14:39:00.318 Uid(value=10760):6580:6580 D/HWUI]
+RenderProxy::destroy: this=0xb400007c4030cd00, mContext=0xb400007c403e8780
+
+[2026-12-05 14:39:00.318 Uid(value=10760):6580:6609 D/HWUI]
+SkiaVulkanPipeline::setSurface: this=0xb400007c403030c0, surface=NULL
+
+[2026-12-05 14:39:00.325 Uid(value=10760):6580:6817 D/BLASTBufferQueue]
+[VRI[نافذة منبثقة]#11](f:0,a:3) destructor()
+
+[2026-12-05 14:39:00.325 Uid(value=10760):6580:6817 D/BufferQueueConsumer]
+[VRI[نافذة منبثقة]#11(BLAST Consumer)11](id:19b40000000b,api:0,p:-1,c:6580) disconnect
+
+[2026-12-05 14:39:00.380 Uid(value=10760):6580:6580 D/VRI[MainActivity]]
+onFocusEvent true
+
+[2026-12-05 14:39:00.389 Uid(value=10760):6580:6580 D/InsetsController]
+hide(ime(), fromIme=false)
+
+[2026-12-05 14:39:00.389 Uid(value=10760):6580:6580 I/ImeTracker]
+com.dp.logcatapp:8298d980: onCancelled at PHASE_CLIENT_ALREADY_HIDDEN
+
+[2026-12-05 14:39:01.381 Uid(value=10760):6580:6599 D/OplusScrollToTopManager]
+com.dp.logcatapp/com.dp.logcatapp.activities.MainActivity,This com.android.internal.policy.DecorView{7b1d19c V.E...... R....... 0,0-720,1040 aid=0 alpha=1.0 viewInfo = }[MainActivity] change focus to true
+
+[2026-12-05 14:39:08.695 Uid(value=10760):6580:6580 E/IJankManager]
+slideSceneEnd unknown scene 1000 mScene:-1
+
+[2026-12-05 14:39:08.695 Uid(value=10760):6580:6580 V/AutofillManager]
+requestHideFillUi(null): anchor = null
+
+[2026-12-05 14:39:08.836 Uid(value=10760):6580:6580 I/ScrollIdentify]
+on fling
+
+[2026-12-05 14:39:08.837 Uid(value=10760):6580:6580 D/ViewRootImplExtImpl]
+the up motion event handled by client, just return
+
+[2026-12-05 14:39:08.844 Uid(value=10760):6580:7012 I/PowerHalMgrImpl]
+hdl:876814, pid:6580 
+
+[2026-12-05 14:39:09.228 Uid(value=10760):6580:6580 V/AutofillManager]
+requestHideFillUi(null): anchor = null
+
+[2026-12-05 14:39:09.309 Uid(value=10760):6580:6580 D/ViewRootImplExtImpl]
+the up motion event handled by client, just return
+
+[2026-12-05 14:39:09.323 Uid(value=10760):6580:6580 D/WindowManager]
+Add to mViews: nf2{d27ac2b V.E...... ......I. 0,0-0,0 #1020002 android:id/content alpha=1.0 viewInfo = },pkg= com.dp.logcatapp
+
+[2026-12-05 14:39:09.323 Uid(value=10760):6580:6609 D/skia]
+setRusSupported enable 0
+
+[2026-12-05 14:39:09.335 Uid(value=10760):6580:6580 D/ViewRootImplExtImpl]
+onDisplayChanged -1 for VRI android.view.ViewRootImpl@77f7646
+
+[2026-12-05 14:39:09.340 Uid(value=10760):6580:6580 E/OplusBracketLog]
+[OplusViewMirrorManager] updateHostViewRootIfNeeded, not support android.view.ViewRootImpl@77f7646
+
+[2026-12-05 14:39:09.344 Uid(value=10760):6580:6580 D/WindowOnBackDispatcher]
+ predictive settings is disabled for com.dp.logcatapp
+
+[2026-12-05 14:39:09.344 Uid(value=10760):6580:6580 W/WindowOnBackDispatcher]
+OnBackInvokedCallback is not enabled for the application.
+Set 'android:enableOnBackInvokedCallback="true"' in the application manifest.
+
+[2026-12-05 14:39:09.353 Uid(value=10760):6580:6580 D/WindowOnBackDispatcher]
+ predictive settings is disabled for com.dp.logcatapp
+
+[2026-12-05 14:39:09.353 Uid(value=10760):6580:6580 D/WindowOnBackDispatcher]
+ predictive settings is disabled for com.dp.logcatapp
+
+[2026-12-05 14:39:09.371 Uid(value=10760):6580:6580 D/VRI[نافذة منبثقة]]
+setLayoutParams: x = 6, y = 153
+
+[2026-12-05 14:39:09.383 Uid(value=10760):6580:6580 D/BufferQueueConsumer]
+[](id:19b40000000c,api:0,p:-1,c:6580) connect: controlledByApp=false
+
+[2026-12-05 14:39:09.383 Uid(value=10760):6580:6580 D/BufferQueueConsumer]
+[VRI[نافذة منبثقة]#12(BLAST Consumer)12](id:19b40000000c,api:0,p:-1,c:6580) setMaxAcquiredBufferCount: 4
+
+[2026-12-05 14:39:09.391 Uid(value=10760):6580:6580 I/SurfaceControl]
+ setExtendedRangeBrightness sc=Surface(name=نافذة منبثقة)/@0x73a77ca,currentBufferRatio=1.0,desiredRatio=1.0
+
+[2026-12-05 14:39:09.403 Uid(value=10760):6580:6609 D/BLASTBufferQueue]
+[VRI[نافذة منبثقة]#12](f:0,a:1) acquireNextBufferLocked size=282x617 mFrameNumber=1 applyTransaction=true mTimestamp=1155860082522432(auto) mPendingTransactions.size=0 graphicBufferId=28260884807762 transform=7
+
+[2026-12-05 14:39:09.403 Uid(value=10760):6580:6609 D/VRI[نافذة منبثقة]]
+Received frameCommittedCallback lastAttemptedDrawFrameNum=1 didProduceBuffer=true syncBuffer=false
+
+[2026-12-05 14:39:09.404 Uid(value=10760):6580:6580 D/VRI[نافذة منبثقة]]
+draw finished. seqId=0
+
+[2026-12-05 14:39:09.416 Uid(value=10760):6580:6580 I/SurfaceControl]
+ setExtendedRangeBrightness sc=Surface(name=نافذة منبثقة)/@0x73a77ca,currentBufferRatio=1.0,desiredRatio=1.0
+
+[2026-12-05 14:39:09.424 Uid(value=10760):6580:6580 I/SurfaceControl]
+ setExtendedRangeBrightness sc=Surface(name=نافذة منبثقة)/@0x73a77ca,currentBufferRatio=1.0,desiredRatio=1.0
+
+[2026-12-05 14:39:09.425 Uid(value=10760):6580:6609 D/VRI[نافذة منبثقة]]
+Received frameCommittedCallback lastAttemptedDrawFrameNum=3 didProduceBuffer=false syncBuffer=false
+
+[2026-12-05 14:39:09.426 Uid(value=10760):6580:6580 D/VRI[نافذة منبثقة]]
+draw finished. seqId=0
+
+[2026-12-05 14:39:09.427 Uid(value=10760):6580:6580 D/VRI[MainActivity]]
+onFocusEvent false
+
+[2026-12-05 14:39:09.488 Uid(value=10760):6580:6580 D/VRI[نافذة منبثقة]]
+onFocusEvent true
+
+[2026-12-05 14:39:09.495 Uid(value=10760):6580:6580 D/InsetsController]
+hide(ime(), fromIme=false)
+
+[2026-12-05 14:39:09.495 Uid(value=10760):6580:6580 I/ImeTracker]
+com.dp.logcatapp:eb5b1156: onCancelled at PHASE_CLIENT_ALREADY_HIDDEN
+
+[2026-12-05 14:39:09.623 Uid(value=10760):6580:6580 D/OplusScrollToTopManager]
+نافذة منبثقة,isFullScreenRoot : window is oplus sub type
+
+[2026-12-05 14:39:10.432 Uid(value=10760):6580:6599 D/OplusScrollToTopManager]
+com.dp.logcatapp/com.dp.logcatapp.activities.MainActivity,This com.android.internal.policy.DecorView{7b1d19c V.E...... R....... 0,0-720,1040 aid=0 alpha=1.0 viewInfo = }[MainActivity] change focus to false
+
+[2026-12-05 14:39:10.491 Uid(value=10760):6580:6599 D/OplusScrollToTopManager]
+نافذة منبثقة,This nf2{d27ac2b V.E...... ........ 0,0-230,565 #1020002 android:id/content aid=1073741838 alpha=1.0 viewInfo = } change focus to true
+
+[2026-12-05 14:39:11.854 Uid(value=10760):6580:7012 I/PowerHalMgrImpl]
+hdl:876816, pid:6580 
+
+[2026-12-05 14:39:21.532 Uid(value=10760):6580:6580 E/IJankManager]
+slideSceneEnd unknown scene 1000 mScene:-1
+
+[2026-12-05 14:39:21.533 Uid(value=10760):6580:6580 V/AutofillManager]
+requestHideFillUi(null): anchor = null
+
+[2026-12-05 14:39:21.559 Uid(value=10760):6580:6580 D/OplusScrollToTopManager]
+نافذة منبثقة,window dying
+
+[2026-12-05 14:39:21.559 Uid(value=10760):6580:6580 D/OplusScrollToTopManager]
+نافذة منبثقة,unregisterSystemUIBroadcastReceiver 
+
+[2026-12-05 14:39:21.560 Uid(value=10760):6580:6580 D/OplusScrollToTopManager]
+نافذة منبثقة, unregisterSystemUIBroadcastReceiver failed java.lang.IllegalArgumentException: Receiver not registered: android.view.OplusScrollToTopManager$2@2aa6dde
+
+[2026-12-05 14:39:21.560 Uid(value=10760):6580:6580 W/WindowOnBackDispatcher]
+sendCancelIfRunning: isInProgress=false callback=android.view.ViewRootImpl$$ExternalSyntheticLambda13@dfcf4e4
+
+[2026-12-05 14:39:21.566 Uid(value=10760):6580:6580 D/HWUI]
+RenderProxy::destroy: this=0xb400007c406bb600, mContext=0xb400007bba832800
+
+[2026-12-05 14:39:21.566 Uid(value=10760):6580:6609 D/HWUI]
+SkiaVulkanPipeline::setSurface: this=0xb400007ba3e7f680, surface=NULL
+
+[2026-12-05 14:39:21.569 Uid(value=10760):6580:6580 D/BLASTBufferQueue]
+[VRI[نافذة منبثقة]#12](f:0,a:2) destructor()
+
+[2026-12-05 14:39:21.570 Uid(value=10760):6580:6580 D/BufferQueueConsumer]
+[VRI[نافذة منبثقة]#12(BLAST Consumer)12](id:19b40000000c,api:0,p:-1,c:6580) disconnect
+
+[2026-12-05 14:39:21.706 Uid(value=10760):6580:6580 D/VRI[MainActivity]]
+onFocusEvent true
+
+[2026-12-05 14:39:21.715 Uid(value=10760):6580:6580 D/InsetsController]
+hide(ime(), fromIme=false)
+
+[2026-12-05 14:39:21.715 Uid(value=10760):6580:6580 I/ImeTracker]
+com.dp.logcatapp:2237b17b: onCancelled at PHASE_CLIENT_ALREADY_HIDDEN
+
+[2026-12-05 14:39:21.985 Uid(value=10760):6580:6580 E/IJankManager]
+slideSceneEnd unknown scene 1000 mScene:-1
+
+[2026-12-05 14:39:21.986 Uid(value=10760):6580:6580 V/AutofillManager]
+requestHideFillUi(null): anchor = null
+
+[2026-12-05 14:39:22.123 Uid(value=10760):6580:6580 D/ViewRootImplExtImpl]
+the up motion event handled by client, just return
+
+[2026-12-05 14:39:22.712 Uid(value=10760):6580:6599 D/OplusScrollToTopManager]
+com.dp.logcatapp/com.dp.logcatapp.activities.MainActivity,This com.android.internal.policy.DecorView{7b1d19c V.E...... R....... 0,0-720,1040 aid=0 alpha=1.0 viewInfo = }[MainActivity] change focus to true
+
+[2026-12-05 14:39:22.983 Uid(value=10760):6580:6609 D/HWUI]
+SkiaVulkanPipeline::setSurface: this=0xb400007ba3e7f680, surface=NULL
+
+[2026-12-05 14:39:22.985 Uid(value=10760):6580:6609 D/HWUI]
+SkiaVulkanPipeline::setSurface: this=0xb400007c403030c0, surface=NULL
+
+[2026-12-05 14:39:25.677 Uid(value=10760):6580:6580 D/VRI[MainActivity]]
+onFocusEvent false
+
+[2026-12-05 14:39:26.681 Uid(value=10760):6580:6599 D/OplusScrollToTopManager]
+com.dp.logcatapp/com.dp.logcatapp.activities.MainActivity,This com.android.internal.policy.DecorView{7b1d19c V.E...... R....... 0,0-720,1040 aid=0 alpha=1.0 viewInfo = }[MainActivity] change focus to false
+
+[2026-12-05 14:39:28.247 Uid(value=10760):6580:6580 E/IJankManager]
+slideSceneEnd unknown scene 1000 mScene:-1
+
+[2026-12-05 14:39:28.247 Uid(value=10760):6580:6580 V/AutofillManager]
+requestHideFillUi(null): anchor = null
+
+[2026-12-05 14:39:28.365 Uid(value=10760):6580:6580 I/ScrollIdentify]
+on fling
+
+[2026-12-05 14:39:28.367 Uid(value=10760):6580:6580 D/ViewRootImplExtImpl]
+the up motion event handled by client, just return
+
+[2026-12-05 14:39:28.373 Uid(value=10760):6580:7012 I/PowerHalMgrImpl]
+hdl:876823, pid:6580 
+
+[2026-12-05 14:39:28.468 Uid(value=10760):6580:6609 I/QualityInfo]
+anim_jank|cost:17567692|action:8|scene:1000
+
+[2026-12-05 14:39:29.343 Uid(value=10760):6580:6580 V/AutofillManager]
+requestHideFillUi(null): anchor = null
+
+[2026-12-05 14:39:29.399 Uid(value=10760):6580:6580 D/ResourcesManagerExtImpl]
+applyConfigurationToAppResourcesLocked app.getDisplayId() return callback.displayId:0
+
+[2026-12-05 14:39:29.422 Uid(value=10760):6580:6580 D/VRI[MainActivity]]
+onFocusEvent true
+
+[2026-12-05 14:39:29.467 Uid(value=10760):6580:6580 I/ScrollIdentify]
+on fling
+
+[2026-12-05 14:39:29.468 Uid(value=10760):6580:6580 D/ViewRootImplExtImpl]
+the up motion event handled by client, just return
+
+[2026-12-05 14:39:29.480 Uid(value=10760):6580:6580 D/InsetsController]
+hide(ime(), fromIme=false)
+
+[2026-12-05 14:39:29.480 Uid(value=10760):6580:6580 I/ImeTracker]
+com.dp.logcatapp:3d5d8c11: onCancelled at PHASE_CLIENT_ALREADY_HIDDEN
+
+[2026-12-05 14:39:30.428 Uid(value=10760):6580:6599 D/OplusScrollToTopManager]
+com.dp.logcatapp/com.dp.logcatapp.activities.MainActivity,This com.android.internal.policy.DecorView{7b1d19c V.E...... R....... 0,0-720,1040 aid=0 alpha=1.0 viewInfo = }[MainActivity] change focus to true
+
+[2026-12-05 14:39:30.607 Uid(value=10760):6580:6580 V/AutofillManager]
+requestHideFillUi(null): anchor = null
+
+[2026-12-05 14:39:31.127 Uid(value=10760):6580:6580 D/ViewRootImplExtImpl]
+the up motion event handled by client, just return
+
+[2026-12-05 14:39:31.384 Uid(value=10760):6580:7012 I/PowerHalMgrImpl]
+hdl:876826, pid:6580 
+
+[2026-12-05 14:39:31.731 Uid(value=10760):6580:6580 E/IJankManager]
+slideSceneEnd unknown scene 1000 mScene:-1
+
+[2026-12-05 14:39:31.731 Uid(value=10760):6580:6580 V/AutofillManager]
+requestHideFillUi(null): anchor = null
+
+[2026-12-05 14:39:31.835 Uid(value=10760):6580:6580 I/ScrollIdentify]
+on fling
+
+[2026-12-05 14:39:31.835 Uid(value=10760):6580:6580 D/ViewRootImplExtImpl]
+the up motion event handled by client, just return
+
+[2026-12-05 14:39:31.839 Uid(value=10760):6580:7012 I/PowerHalMgrImpl]
+hdl:876828, pid:6580 
+
+[2026-12-05 14:39:31.923 Uid(value=10760):6580:6609 I/QualityInfo]
+anim_jank|cost:18902539|action:8|scene:1000
+
+[2026-12-05 14:39:32.249 Uid(value=10760):6580:6587 I/om.dp.logcatapp]
+Background young concurrent mark compact GC freed 6496KB AllocSpace bytes, 0(0B) LOS objects, 34% free, 12MB/18MB, paused 912us,6.625ms total 47.512ms
+
+[2026-12-05 14:39:33.242 Uid(value=10760):6580:6580 V/AutofillManager]
+requestHideFillUi(null): anchor = null
+
+[2026-12-05 14:39:33.341 Uid(value=10760):6580:6580 I/ScrollIdentify]
+on fling
+
+[2026-12-05 14:39:33.341 Uid(value=10760):6580:6580 D/ViewRootImplExtImpl]
+the up motion event handled by client, just return
+
+[2026-12-05 14:39:33.478 Uid(value=10760):6580:6609 I/QualityInfo]
+anim_jank|cost:5602445|action:8|scene:1000
+
+[2026-12-05 14:39:34.167 Uid(value=10760):6580:6580 V/AutofillManager]
+requestHideFillUi(null): anchor = null
+
+[2026-12-05 14:39:34.288 Uid(value=10760):6580:6580 I/ScrollIdentify]
+on fling
+
+[2026-12-05 14:39:34.288 Uid(value=10760):6580:6580 D/ViewRootImplExtImpl]
+the up motion event handled by client, just return
+
+[2026-12-05 14:39:34.367 Uid(value=10760):6580:6609 I/QualityInfo]
+anim_jank|cost:11627000|action:8|scene:1000
+
+[2026-12-05 14:39:34.850 Uid(value=10760):6580:7012 I/PowerHalMgrImpl]
+hdl:876831, pid:6580 
+
+[2026-12-05 14:39:34.984 Uid(value=10760):6580:6580 V/AutofillManager]
+requestHideFillUi(null): anchor = null
+
+[2026-12-05 14:39:35.100 Uid(value=10760):6580:6580 I/ScrollIdentify]
+on fling
+
+[2026-12-05 14:39:35.101 Uid(value=10760):6580:6580 D/ViewRootImplExtImpl]
+the up motion event handled by client, just return
+
+[2026-12-05 14:39:35.112 Uid(value=10760):6580:7012 I/PowerHalMgrImpl]
+hdl:876833, pid:6580 
+
+[2026-12-05 14:39:35.212 Uid(value=10760):6580:6609 I/QualityInfo]
+anim_jank|cost:5096846|action:8|scene:1000
+
+[2026-12-05 14:39:36.643 Uid(value=10760):6580:6580 V/AutofillManager]
+requestHideFillUi(null): anchor = null
+
+[2026-12-05 14:39:37.766 Uid(value=10760):6580:6580 I/ScrollIdentify]
+on fling
+
+[2026-12-05 14:39:37.766 Uid(value=10760):6580:6580 D/ViewRootImplExtImpl]
+the up motion event handled by client, just return
+
+[2026-12-05 14:39:38.012 Uid(value=10760):6580:6580 V/AutofillManager]
+requestHideFillUi(null): anchor = null
+
+[2026-12-05 14:39:38.122 Uid(value=10760):6580:7012 I/PowerHalMgrImpl]
+hdl:876836, pid:6580 
+
+[2026-12-05 14:39:38.158 Uid(value=10760):6580:6580 I/ScrollIdentify]
+on fling
+
+[2026-12-05 14:39:38.158 Uid(value=10760):6580:6580 D/ViewRootImplExtImpl]
+the up motion event handled by client, just return
+
+[2026-12-05 14:39:38.160 Uid(value=10760):6580:7012 I/PowerHalMgrImpl]
+hdl:876837, pid:6580 
+
+[2026-12-05 14:39:38.647 Uid(value=10760):6580:6580 V/AutofillManager]
+requestHideFillUi(null): anchor = null
+
+[2026-12-05 14:39:39.384 Uid(value=10760):6580:6580 I/ScrollIdentify]
+on fling
+
+[2026-12-05 14:39:39.385 Uid(value=10760):6580:6580 D/ViewRootImplExtImpl]
+the up motion event handled by client, just return
+
+[2026-12-05 14:39:39.842 Uid(value=10760):6580:6580 E/IJankManager]
+slideSceneEnd unknown scene 1000 mScene:-1
+
+[2026-12-05 14:39:39.842 Uid(value=10760):6580:6580 V/AutofillManager]
+requestHideFillUi(null): anchor = null
+
+[2026-12-05 14:39:40.142 Uid(value=10760):6580:6587 I/om.dp.logcatapp]
+Background young concurrent mark compact GC freed 6400KB AllocSpace bytes, 0(0B) LOS objects, 32% free, 12MB/18MB, paused 986us,5.396ms total 70.954ms
+
+[2026-12-05 14:39:41.172 Uid(value=10760):6580:7012 I/PowerHalMgrImpl]
+hdl:876840, pid:6580 
+
+[2026-12-05 14:39:42.199 Uid(value=10760):6580:6580 I/ScrollIdentify]
+on fling
+
+[2026-12-05 14:39:42.200 Uid(value=10760):6580:6580 D/ViewRootImplExtImpl]
+the up motion event handled by client, just return
+
+[2026-12-05 14:39:42.209 Uid(value=10760):6580:7012 I/PowerHalMgrImpl]
+hdl:876841, pid:6580 
+
+[2026-12-05 14:39:45.096 Uid(value=10760):6580:6580 E/IJankManager]
+slideSceneEnd unknown scene 1000 mScene:-1
+
+[2026-12-05 14:39:45.096 Uid(value=10760):6580:6580 V/AutofillManager]
+requestHideFillUi(null): anchor = null
+
+[2026-12-05 14:39:45.233 Uid(value=10760):6580:7012 I/PowerHalMgrImpl]
+hdl:876843, pid:6580 
+
+[2026-12-05 14:39:45.251 Uid(value=10760):6580:6580 I/ScrollIdentify]
+on fling
+
+[2026-12-05 14:39:45.252 Uid(value=10760):6580:6580 D/ViewRootImplExtImpl]
+the up motion event handled by client, just return
+
+[2026-12-05 14:39:45.259 Uid(value=10760):6580:7012 I/PowerHalMgrImpl]
+hdl:876844, pid:6580 
+
+[2026-12-05 14:39:45.323 Uid(value=10760):6580:6609 I/QualityInfo]
+anim_jank|cost:10987517|action:8|scene:1000
+
+[2026-12-05 14:39:45.942 Uid(value=10760):6580:6580 V/AutofillManager]
+requestHideFillUi(null): anchor = null
+
+[2026-12-05 14:39:46.040 Uid(value=10760):6580:6580 D/ViewRootImplExtImpl]
+the up motion event handled by client, just return
+
+[2026-12-05 14:39:47.774 Uid(value=10760):6580:6580 D/VRI[MainActivity]]
+onFocusEvent false
+
+[2026-12-05 14:39:47.914 Uid(value=10760):6580:6580 W/VRI[MainActivity]]
+handleResized abandoned!
+
+[2026-12-05 14:39:48.131 Uid(value=10760):6580:6580 D/OplusScrollToTopManager]
+com.dp.logcatapp/com.dp.logcatapp.activities.MainActivity,isFullScreenRoot : window is oplus sub type
+
+[2026-12-05 14:39:48.263 Uid(value=10760):6580:7012 I/PowerHalMgrImpl]
+hdl:876846, pid:6580 
+
+[2026-12-05 14:39:48.776 Uid(value=10760):6580:6599 D/OplusScrollToTopManager]
+com.dp.logcatapp/com.dp.logcatapp.activities.MainActivity,This com.android.internal.policy.DecorView{7b1d19c V.E...... R....... 0,0-720,1040 aid=0 alpha=1.0 viewInfo = }[MainActivity] change focus to false
+
+[2026-12-05 14:39:49.080 Uid(value=10760):6580:6580 W/VRI[MainActivity]]
+handleResized abandoned!
+
+[2026-12-05 14:39:49.122 Uid(value=10760):6580:6580 W/VRI[MainActivity]]
+handleResized abandoned!
+
+[2026-12-05 14:39:49.341 Uid(value=10760):6580:6580 D/OplusScrollToTopManager]
+com.dp.logcatapp/com.dp.logcatapp.activities.MainActivity,isFullScreenRoot : window is oplus sub type
+
+[2026-12-05 14:39:54.897 Uid(value=10760):6580:6580 D/ResourcesManagerExtImpl]
+applyConfigurationToAppResourcesLocked app.getDisplayId() return callback.displayId:0
+
+[2026-12-05 14:39:54.931 Uid(value=10760):6580:6580 D/VRI[MainActivity]]
+onFocusEvent true
+
+[2026-12-05 14:39:54.946 Uid(value=10760):6580:6580 D/InsetsController]
+hide(ime(), fromIme=false)
+
+[2026-12-05 14:39:54.946 Uid(value=10760):6580:6580 I/ImeTracker]
+com.dp.logcatapp:62d3822a: onCancelled at PHASE_CLIENT_ALREADY_HIDDEN
+
+[2026-12-05 14:39:55.936 Uid(value=10760):6580:6599 D/OplusScrollToTopManager]
+com.dp.logcatapp/com.dp.logcatapp.activities.MainActivity,This com.android.internal.policy.DecorView{7b1d19c V.E...... R....... 0,0-720,1040 aid=0 alpha=1.0 viewInfo = }[MainActivity] change focus to true
+
+[2026-12-05 14:39:56.517 Uid(value=10760):6580:6580 D/ResourcesManagerExtImpl]
+applyConfigurationToAppResourcesLocked app.getDisplayId() return callback.displayId:0
+
+[2026-12-05 14:39:56.521 Uid(value=10760):6580:6580 I/om.dp.logcatapp]
+AssetManager2(0xb400007c4030bb28) locale list changing from [] to [ar-EG]
+
+[2026-12-05 14:39:56.529 Uid(value=10760):6580:6580 W/VRI[MainActivity]]
+handleResized, msg:, frameChanged:true, configChanged:true, displayChanged:false, attachedFrameChanged:false, compatScaleChanged:false, pendingDragResizing=false
+
+[2026-12-05 14:39:56.575 Uid(value=10760):6580:6580 D/ViewRootImplExtImpl]
+wrapConfigInfoIntoFlags rotation=1, smallestScreenWidthDp=450, residentWS=false, scenario=1, bounds=Rect(615, 12 - 1335, 1052), relayoutAsync=true, flags=0, newFlags=377632840, title=com.dp.logcatapp/com.dp.logcatapp.activities.MainActivity
+
+[2026-12-05 14:39:56.576 Uid(value=10760):6580:6580 D/VRI[MainActivity]]
+relayoutWindow result, sizeChanged:false, surfaceControlChanged:false, transformHintChanged:false, mSurfaceSize:Point(720, 1040), mLastSurfaceSize:Point(720, 1040), mWidth:720, mHeight:1040, requestedWidth:720, requestedHeight:1040, transformHint:4, installOrientation:0, displayRotation:1, isSurfaceValid:true, attr.flag:-2122252032, tmpFrames:ClientWindowFrames{frame=[615,12][1335,1052] display=[615,12][1335,1052] parentFrame=[615,12][1335,1052]}, relayoutAsync:true, mSyncSeqId:0
+
+[2026-12-05 14:39:56.576 Uid(value=10760):6580:6580 W/VRI[MainActivity]]
+updateBlastSurfaceIfNeeded, surfaceSize:Point(720, 1040), lastSurfaceSize:Point(720, 1040), format:-1, blastBufferQueue:android.graphics.BLASTBufferQueue@e4165ed
+
+[2026-12-05 14:39:56.580 Uid(value=10760):6580:6580 I/SurfaceControl]
+ setExtendedRangeBrightness sc=Surface(name=com.dp.logcatapp/com.dp.logcatapp.activities.MainActivity)/@0x7acffb8,currentBufferRatio=1.0,desiredRatio=1.0
+
+[2026-12-05 14:39:56.594 Uid(value=10760):6580:6609 D/VRI[MainActivity]]
+Received frameCommittedCallback lastAttemptedDrawFrameNum=552 didProduceBuffer=true syncBuffer=false
+
+[2026-12-05 14:39:56.595 Uid(value=10760):6580:6580 D/VRI[MainActivity]]
+draw finished. seqId=0
+
+[2026-12-05 14:39:56.908 Uid(value=10760):6580:6580 D/OplusScrollToTopManager]
+com.dp.logcatapp/com.dp.logcatapp.activities.MainActivity,isFullScreenRoot : window is oplus sub type
+
+[2026-12-05 14:39:57.131 Uid(value=10760):6580:6587 W/om.dp.logcatapp]
+Suspending all threads took: 5.570ms
+
+[2026-12-05 14:39:57.225 Uid(value=10760):6580:6587 I/om.dp.logcatapp]
+Background young concurrent mark compact GC freed 5656KB AllocSpace bytes, 0(0B) LOS objects, 28% free, 13MB/18MB, paused 11.783ms,8.343ms total 190.929ms
+
+[2026-12-05 14:39:59.723 Uid(value=10760):6580:6580 D/VRI[MainActivity]]
+onFocusEvent false
+
+[2026-12-05 14:40:00.729 Uid(value=10760):6580:6599 D/OplusScrollToTopManager]
+com.dp.logcatapp/com.dp.logcatapp.activities.MainActivity,This com.android.internal.policy.DecorView{7b1d19c V.E...... R....... 0,0-720,1040 aid=0 alpha=1.0 viewInfo = }[MainActivity] change focus to false
+
+[2026-12-05 14:40:02.444 Uid(value=10760):6580:6580 D/ResourcesManagerExtImpl]
+applyConfigurationToAppResourcesLocked app.getDisplayId() return callback.displayId:0
+
+[2026-12-05 14:40:02.505 Uid(value=10760):6580:6580 D/VRI[MainActivity]]
+onFocusEvent true
+
+[2026-12-05 14:40:02.523 Uid(value=10760):6580:6580 D/InsetsController]
+hide(ime(), fromIme=false)
+
+[2026-12-05 14:40:02.523 Uid(value=10760):6580:6580 I/ImeTracker]
+com.dp.logcatapp:55af86eb: onCancelled at PHASE_CLIENT_ALREADY_HIDDEN
+
+[2026-12-05 14:40:03.450 Uid(value=10760):6580:6580 D/VRI[MainActivity]]
+onFocusEvent false
+
+[2026-12-05 14:40:03.772 Uid(value=10760):6580:6580 D/ResourcesManagerExtImpl]
+applyConfigurationToAppResourcesLocked app.getDisplayId() return callback.displayId:0
+
+[2026-12-05 14:40:03.774 Uid(value=10760):6580:6580 I/om.dp.logcatapp]
+AssetManager2(0xb400007c403e7a28) locale list changing from [] to [ar-EG]
+
+[2026-12-05 14:40:03.779 Uid(value=10760):6580:6580 W/VRI[MainActivity]]
+handleResized, msg:, frameChanged:true, configChanged:true, displayChanged:false, attachedFrameChanged:false, compatScaleChanged:false, pendingDragResizing=false
+
+[2026-12-05 14:40:03.813 Uid(value=10760):6580:6580 D/ViewRootImplExtImpl]
+wrapConfigInfoIntoFlags rotation=1, smallestScreenWidthDp=450, residentWS=false, scenario=1, bounds=Rect(883, 12 - 1603, 1052), relayoutAsync=true, flags=0, newFlags=377632840, title=com.dp.logcatapp/com.dp.logcatapp.activities.MainActivity
+
+[2026-12-05 14:40:03.814 Uid(value=10760):6580:6580 D/VRI[MainActivity]]
+relayoutWindow result, sizeChanged:false, surfaceControlChanged:false, transformHintChanged:false, mSurfaceSize:Point(720, 1040), mLastSurfaceSize:Point(720, 1040), mWidth:720, mHeight:1040, requestedWidth:720, requestedHeight:1040, transformHint:4, installOrientation:0, displayRotation:1, isSurfaceValid:true, attr.flag:-2122252032, tmpFrames:ClientWindowFrames{frame=[883,12][1603,1052] display=[883,12][1603,1052] parentFrame=[883,12][1603,1052]}, relayoutAsync:true, mSyncSeqId:0
+
+[2026-12-05 14:40:03.814 Uid(value=10760):6580:6580 W/VRI[MainActivity]]
+updateBlastSurfaceIfNeeded, surfaceSize:Point(720, 1040), lastSurfaceSize:Point(720, 1040), format:-1, blastBufferQueue:android.graphics.BLASTBufferQueue@e4165ed
+
+[2026-12-05 14:40:03.816 Uid(value=10760):6580:6580 I/SurfaceControl]
+ setExtendedRangeBrightness sc=Surface(name=com.dp.logcatapp/com.dp.logcatapp.activities.MainActivity)/@0x7acffb8,currentBufferRatio=1.0,desiredRatio=1.0
+
+[2026-12-05 14:40:03.823 Uid(value=10760):6580:6609 D/VRI[MainActivity]]
+Received frameCommittedCallback lastAttemptedDrawFrameNum=561 didProduceBuffer=true syncBuffer=false
+
+[2026-12-05 14:40:03.823 Uid(value=10760):6580:6580 D/VRI[MainActivity]]
+draw finished. seqId=0
+
+[2026-12-05 14:40:04.016 Uid(value=10760):6580:6580 D/OplusScrollToTopManager]
+com.dp.logcatapp/com.dp.logcatapp.activities.MainActivity,isFullScreenRoot : window is oplus sub type
+
+[2026-12-05 14:40:04.113 Uid(value=10760):6580:6587 I/om.dp.logcatapp]
+Background concurrent mark compact GC freed 10MB AllocSpace bytes, 0(0B) LOS objects, 49% free, 8670KB/16MB, paused 1.218ms,5.328ms total 220.359ms
+
+[2026-12-05 14:40:04.456 Uid(value=10760):6580:6599 D/OplusScrollToTopManager]
+com.dp.logcatapp/com.dp.logcatapp.activities.MainActivity,This com.android.internal.policy.DecorView{7b1d19c V.E...... R....... 0,0-720,1040 aid=0 alpha=1.0 viewInfo = }[MainActivity] change focus to false
+
+[2026-12-05 14:40:15.571 Uid(value=10760):6580:6580 E/IJankManager]
+slideSceneEnd unknown scene 1000 mScene:-1
+
+[2026-12-05 14:40:15.572 Uid(value=10760):6580:6580 V/AutofillManager]
+requestHideFillUi(null): anchor = null
+
+[2026-12-05 14:40:15.617 Uid(value=10760):6580:6580 D/ResourcesManagerExtImpl]
+applyConfigurationToAppResourcesLocked app.getDisplayId() return callback.displayId:0
+
+[2026-12-05 14:40:15.651 Uid(value=10760):6580:6580 D/VRI[MainActivity]]
+onFocusEvent true
+
+[2026-12-05 14:40:15.741 Uid(value=10760):6580:6580 I/ScrollIdentify]
+on fling
+
+[2026-12-05 14:40:15.741 Uid(value=10760):6580:6580 D/ViewRootImplExtImpl]
+the up motion event handled by client, just return
+
+[2026-12-05 14:40:15.754 Uid(value=10760):6580:6580 D/InsetsController]
+hide(ime(), fromIme=false)
+
+[2026-12-05 14:40:15.755 Uid(value=10760):6580:6580 I/ImeTracker]
+com.dp.logcatapp:ccb0319b: onCancelled at PHASE_CLIENT_ALREADY_HIDDEN
+
+[2026-12-05 14:40:15.782 Uid(value=10760):6580:7012 I/PowerHalMgrImpl]
+hdl:876857, pid:6580 
+
+[2026-12-05 14:40:15.964 Uid(value=10760):6580:6609 I/QualityInfo]
+anim_jank|cost:7074262|action:8|scene:1000
+
+[2026-12-05 14:40:16.676 Uid(value=10760):6580:6599 D/OplusScrollToTopManager]
+com.dp.logcatapp/com.dp.logcatapp.activities.MainActivity,This com.android.internal.policy.DecorView{7b1d19c V.E...... R....... 0,0-720,1040 aid=0 alpha=1.0 viewInfo = }[MainActivity] change focus to true
+
+[2026-12-05 14:40:16.685 Uid(value=10760):6580:6580 V/AutofillManager]
+requestHideFillUi(null): anchor = null
+
+[2026-12-05 14:40:16.875 Uid(value=10760):6580:6580 I/ScrollIdentify]
+on fling
+
+[2026-12-05 14:40:16.876 Uid(value=10760):6580:6580 D/ViewRootImplExtImpl]
+the up motion event handled by client, just return
+
+[2026-12-05 14:40:16.972 Uid(value=10760):6580:6609 I/QualityInfo]
+anim_jank|cost:9508923|action:8|scene:1000
+
+[2026-12-05 14:40:17.753 Uid(value=10760):6580:6580 V/AutofillManager]
+requestHideFillUi(null): anchor = null
+
+[2026-12-05 14:40:17.851 Uid(value=10760):6580:6580 I/ScrollIdentify]
+on fling
+
+[2026-12-05 14:40:17.852 Uid(value=10760):6580:6580 D/ViewRootImplExtImpl]
+the up motion event handled by client, just return
+
+[2026-12-05 14:40:18.075 Uid(value=10760):6580:6609 I/QualityInfo]
+anim_jank|cost:7883175|action:8|scene:1000
+
+[2026-12-05 14:40:18.087 Uid(value=10760):6580:6587 I/om.dp.logcatapp]
+Background young concurrent mark compact GC freed 8916KB AllocSpace bytes, 0(0B) LOS objects, 45% free, 9394KB/16MB, paused 8.528ms,11.140ms total 551.613ms
+
+[2026-12-05 14:40:18.811 Uid(value=10760):6580:7012 I/PowerHalMgrImpl]
+hdl:876860, pid:6580 
+
+[2026-12-05 14:40:19.175 Uid(value=10760):6580:6580 D/VRI[MainActivity]]
+onFocusEvent false
+
+[2026-12-05 14:40:20.180 Uid(value=10760):6580:6599 D/OplusScrollToTopManager]
+com.dp.logcatapp/com.dp.logcatapp.activities.MainActivity,This com.android.internal.policy.DecorView{7b1d19c V.E...... R....... 0,0-720,1040 aid=0 alpha=1.0 viewInfo = }[MainActivity] change focus to false
+
+[2026-12-05 14:40:23.215 Uid(value=10760):6580:6580 E/IJankManager]
+slideSceneEnd unknown scene 1000 mScene:-1
+
+[2026-12-05 14:40:23.215 Uid(value=10760):6580:6580 V/AutofillManager]
+requestHideFillUi(null): anchor = null
+
+[2026-12-05 14:40:23.260 Uid(value=10760):6580:6580 D/ResourcesManagerExtImpl]
+applyConfigurationToAppResourcesLocked app.getDisplayId() return callback.displayId:0
+
+[2026-12-05 14:40:23.320 Uid(value=10760):6580:6580 D/VRI[MainActivity]]
+onFocusEvent true
+
+[2026-12-05 14:40:23.395 Uid(value=10760):6580:6580 I/ScrollIdentify]
+on fling
+
+[2026-12-05 14:40:23.396 Uid(value=10760):6580:6580 D/ViewRootImplExtImpl]
+the up motion event handled by client, just return
+
+[2026-12-05 14:40:23.397 Uid(value=10760):6580:6580 D/InsetsController]
+hide(ime(), fromIme=false)
+
+[2026-12-05 14:40:23.397 Uid(value=10760):6580:6580 I/ImeTracker]
+com.dp.logcatapp:58ff62b6: onCancelled at PHASE_CLIENT_ALREADY_HIDDEN
+
+[2026-12-05 14:40:23.405 Uid(value=10760):6580:7012 I/PowerHalMgrImpl]
+hdl:876866, pid:6580 
+
+[2026-12-05 14:40:23.600 Uid(value=10760):6580:6609 I/QualityInfo]
+anim_jank|cost:21682770|action:8|scene:1000
+
+[2026-12-05 14:40:24.012 Uid(value=10760):6580:6580 V/AutofillManager]
+requestHideFillUi(null): anchor = null
+
+[2026-12-05 14:40:24.077 Uid(value=10760):6580:6580 D/ViewRootImplExtImpl]
+the up motion event handled by client, just return
+
+[2026-12-05 14:40:24.448 Uid(value=10760):6580:6599 D/OplusScrollToTopManager]
+com.dp.logcatapp/com.dp.logcatapp.activities.MainActivity,This com.android.internal.policy.DecorView{7b1d19c V.E...... R....... 0,0-720,1040 aid=0 alpha=1.0 viewInfo = }[MainActivity] change focus to true
+
+[2026-12-05 14:40:24.563 Uid(value=10760):6580:6587 I/om.dp.logcatapp]
+Background young concurrent mark compact GC freed 8796KB AllocSpace bytes, 0(0B) LOS objects, 48% free, 8854KB/16MB, paused 1.350ms,6.519ms total 628.977ms
+
+[2026-12-05 14:40:26.426 Uid(value=10760):6580:7012 I/PowerHalMgrImpl]
+hdl:876868, pid:6580 
+
+[2026-12-05 14:40:33.459 Uid(value=10760):6580:6580 D/VRI[MainActivity]]
+onFocusEvent false
+
+[2026-12-05 14:40:34.465 Uid(value=10760):6580:6599 D/OplusScrollToTopManager]
+com.dp.logcatapp/com.dp.logcatapp.activities.MainActivity,This com.android.internal.policy.DecorView{7b1d19c V.E...... R....... 0,0-720,1040 aid=0 alpha=1.0 viewInfo = }[MainActivity] change focus to false
+
+[2026-12-05 14:40:55.901 Uid(value=10760):6580:6580 D/ResourcesManagerExtImpl]
+applyConfigurationToAppResourcesLocked app.getDisplayId() return callback.displayId:0
+
+[2026-12-05 14:40:55.928 Uid(value=10760):6580:6580 W/VRI[MainActivity]]
+handleResized abandoned!
+
+[2026-12-05 14:40:55.955 Uid(value=10760):6580:6580 D/VRI[MainActivity]]
+onFocusEvent true
+
+[2026-12-05 14:40:56.018 Uid(value=10760):6580:6580 D/InsetsController]
+hide(ime(), fromIme=false)
+
+[2026-12-05 14:40:56.018 Uid(value=10760):6580:6580 I/ImeTracker]
+com.dp.logcatapp:752b7170: onCancelled at PHASE_CLIENT_ALREADY_HIDDEN
+
+[2026-12-05 14:40:56.964 Uid(value=10760):6580:6599 D/OplusScrollToTopManager]
+com.dp.logcatapp/com.dp.logcatapp.activities.MainActivity,This com.android.internal.policy.DecorView{7b1d19c V.E...... R....... 0,0-720,1040 aid=0 alpha=1.0 viewInfo = }[MainActivity] change focus to true
+
+[2026-12-05 14:41:00.789 Uid(value=10760):6580:6580 D/VRI[MainActivity]]
+onFocusEvent false
+
+[2026-12-05 14:41:01.795 Uid(value=10760):6580:6599 D/OplusScrollToTopManager]
+com.dp.logcatapp/com.dp.logcatapp.activities.MainActivity,This com.android.internal.policy.DecorView{7b1d19c V.E...... R....... 0,0-720,1040 aid=0 alpha=1.0 viewInfo = }[MainActivity] change focus to false
+
