@@ -201,12 +201,19 @@ void CapeModule::advanceCapeAnimation(float dtSeconds, float horizontalSpeed, fl
 }
 
 void CapeModule::onLocalPlayerTick(void* player) {
-    if (!player || !enabled) return;
+    if (!player || !enabled) {
+        static int skipCount = 0;
+        skipCount++;
+        if (skipCount <= 5) {
+            fprintf(stderr, "[Cape DEBUG] onLocalPlayerTick SKIP: player=%p enabled=%d\n", player, enabled ? 1 : 0);
+        }
+        return;
+    }
 
     static int tickCount = 0;
     tickCount++;
     if (tickCount % 100 == 0) {
-        fprintf(stderr, "[Cape DEBUG] onLocalPlayerTick called, tick=%d, enabled=%d\n", tickCount, enabled ? 1 : 0);
+        fprintf(stderr, "[Cape DEBUG] onLocalPlayerTick called, tick=%d, enabled=%d, player=%p\n", tickCount, enabled ? 1 : 0, player);
     }
 
     const auto now = std::chrono::steady_clock::now();
@@ -258,23 +265,46 @@ void CapeModule::onLocalPlayerTick(void* player) {
     // Directly modify the original cape texture pixels (mCapeImage)
     // -----------------------------------------------------------------------
     CapeWaveState wave = currentWaveState();
+    static int intensityLogged = 0;
+    if (intensityLogged < 10) {
+        fprintf(stderr, "[Cape DEBUG] wave.intensity=%.6f wave.wavePhase=%.6f\n", wave.intensity, wave.wavePhase);
+        intensityLogged++;
+    }
     if (wave.intensity < 0.01f) return;  // nothing to do when the cape is still
 
     void* skinRef = getPlayerSkinRef(player);
+    if (!skinRef) {
+        static int skinRefLogged = 0;
+        if (skinRefLogged < 5) {
+            fprintf(stderr, "[Cape DEBUG] skinRef is NULL (player+0xA18)\n");
+            skinRefLogged++;
+        }
+        return;
+    }
+
     void* skinImpl = getSkinImpl(skinRef);
+    if (!skinImpl) {
+        static int skinImplLogged = 0;
+        if (skinImplLogged < 5) {
+            fprintf(stderr, "[Cape DEBUG] skinImpl is NULL (skinRef+0x00)\n");
+            skinImplLogged++;
+        }
+        return;
+    }
+
     CapeImageInfo capeImg = getCapeImageInfo(skinImpl);
 
     static int capeInfoLogged = 0;
     if (!capeImg.pixelPtr || capeImg.width == 0 || capeImg.height == 0) {
-        if (capeInfoLogged < 5) {
-            fprintf(stderr, "[Cape DEBUG] No cape image: pixelPtr=%p width=%u height=%u\n",
-                capeImg.pixelPtr, capeImg.width, capeImg.height);
+        if (capeInfoLogged < 10) {
+            fprintf(stderr, "[Cape DEBUG] No cape image data: pixelPtr=%p width=%u height=%u format=%u\n",
+                capeImg.pixelPtr, capeImg.width, capeImg.height, capeImg.format);
             capeInfoLogged++;
         }
         return;
     }
     if (capeImg.format != 3) {
-        if (capeInfoLogged < 10) {
+        if (capeInfoLogged < 20) {
             fprintf(stderr, "[Cape DEBUG] Cape format=%u (expected 3=RGBA8Unorm), w=%u h=%u\n",
                 capeImg.format, capeImg.width, capeImg.height);
             capeInfoLogged++;
@@ -282,8 +312,8 @@ void CapeModule::onLocalPlayerTick(void* player) {
         return;
     }
     if (capeInfoLogged < 5) {
-        fprintf(stderr, "[Cape DEBUG] Cape image found: w=%u h=%u format=%u pixelPtr=%p\n",
-            capeImg.width, capeImg.height, capeImg.format, capeImg.pixelPtr);
+        fprintf(stderr, "[Cape DEBUG] Cape image found: w=%u h=%u format=%u pixelPtr=%p pixelSize=%zu\n",
+            capeImg.width, capeImg.height, capeImg.format, capeImg.pixelPtr, capeImg.pixelSize);
         capeInfoLogged++;
     }
 
