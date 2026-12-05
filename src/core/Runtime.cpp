@@ -112,11 +112,9 @@ bool Runtime::install() {
     if (installed.load(std::memory_order_acquire)) return true;
     if (!resolved.load(std::memory_order_acquire) && !resolveSignatures()) return false;
     if (!gamehooks::install()) return false;
-    registerAllModules();
     wireEvents();
     ModuleRegistry::get().initialize();
     bedrocktools::config::ConfigManager::get().load();
-    registerModulesWithLauncher();
     installed.store(true, std::memory_order_release);
     return true;
 }
@@ -148,9 +146,16 @@ bool Runtime::load(pl::mod::ModContext& context) {
 bool Runtime::enable(pl::mod::ModContext&) {
     enabled.store(true, std::memory_order_release);
     if (!launcherContext()) return true;
+
+    // Always register modules in ModMenu, even if libminecraftpe.so is not
+    // loaded yet (e.g. mod enabled before the game starts).
+    registerAllModules();
+    ModuleRegistry::get().initialize();
+    registerModulesWithLauncher();
+
     if (!resolved.load(std::memory_order_acquire)) {
         void* minecraft = dlopen("libminecraftpe.so", RTLD_NOW | RTLD_NOLOAD);
-        if (!minecraft) return true;
+        if (!minecraft) return true; // game hooks installed later via minecraftLoaded()
         resolveSignatures();
         dlclose(minecraft);
     }

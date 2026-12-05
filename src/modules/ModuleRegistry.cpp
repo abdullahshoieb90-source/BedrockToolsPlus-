@@ -38,6 +38,7 @@
 #include "hud/inventoryhud.hpp"
 #include "hud/armorhud.hpp"
 #include "hud/paperdoll.hpp"
+#include <bedrocktools/modules/visual/cape.hpp>
 #endif
 
 
@@ -109,6 +110,7 @@ void registerAllModules() {
     registry.emplace<JumpCircleModule>();
     registry.emplace<DamageCircleModule>();
     registry.emplace<HitRangeModule>();
+    registry.emplace<CapeModule>();
 #ifdef BEDROCKTOOLS_CHEST_DIAGNOSTICS
     registry.emplace<ChestDiagnosticsModule>();
 #endif

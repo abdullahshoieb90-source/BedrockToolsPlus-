@@ -49,6 +49,7 @@ enum class SignatureId : std::uint16_t {
     MeshHelpersRenderMeshImmediately,
     MeshHelpersRenderMeshImmediately2,
     RenderMaterialGroupCommon,
+    CapeRenderer,
     SurvivalModeStartDestroyBlock,
     GameModeStartDestroyBlock,
     GameModeStopDestroyBlock,
