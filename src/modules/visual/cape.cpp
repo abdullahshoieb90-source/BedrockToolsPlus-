@@ -19,6 +19,15 @@ namespace {
 
 using namespace bedrocktools::sdk::offsets;
 
+// Safe access to the player's cape image (mce::Image inside SerializedSkinImpl)
+struct CapeImageInfo {
+    void* pixelPtr = nullptr;   // mce::Blob::mBlob  (Image + 0x18)
+    std::uint32_t width = 0;    // Image + 0x04
+    std::uint32_t height = 0;   // Image + 0x08
+    std::uint32_t format = 0;   // Image + 0x00  (3 = RGBA8Unorm)
+    std::size_t pixelSize = 0;  // mce::Blob::mSize  (Image + 0x28)
+};
+
 static void* getPlayerSkinRef(void* player) {
     std::uintptr_t addr = (std::uintptr_t)player;
     if (addr < 0x1000) return nullptr;
@@ -30,8 +39,8 @@ static void* getSkinImpl(void* skinRef) {
     return *(void**)(skinRef);
 }
 
-static CapeModule::CapeImageInfo getCapeImageInfo(void* skinImpl) {
-    CapeModule::CapeImageInfo info{};
+static CapeImageInfo getCapeImageInfo(void* skinImpl) {
+    CapeImageInfo info{};
     if (!skinImpl) return info;
     void* capeImageObj = *(void**)(std::uintptr_t(skinImpl) + SerializedSkinImpl::mCapeImage);
     if (!capeImageObj) return info;
