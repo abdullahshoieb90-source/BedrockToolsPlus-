@@ -329,16 +329,6 @@ bool shouldResolveSignature(SignatureId id) noexcept {
             return false;
     }
 }
-#elif defined(BEDROCKTOOLS_CAPE_ONLY)
-bool shouldResolveSignature(SignatureId id) noexcept {
-    switch (id) {
-        case SignatureId::NormalTick:
-        case SignatureId::CapeRenderer:
-            return true;
-        default:
-            return false;
-    }
-}
 #elif defined(BEDROCKTOOLS_AUTOARMOR_ONLY)
 bool shouldResolveSignature(SignatureId id) noexcept {
     switch (id) {
