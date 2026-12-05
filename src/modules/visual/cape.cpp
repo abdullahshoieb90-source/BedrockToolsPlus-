@@ -203,6 +203,12 @@ void CapeModule::advanceCapeAnimation(float dtSeconds, float horizontalSpeed, fl
 void CapeModule::onLocalPlayerTick(void* player) {
     if (!player || !enabled) return;
 
+    static int tickCount = 0;
+    tickCount++;
+    if (tickCount % 100 == 0) {
+        fprintf(stderr, "[Cape DEBUG] onLocalPlayerTick called, tick=%d, enabled=%d\n", tickCount, enabled ? 1 : 0);
+    }
+
     const auto now = std::chrono::steady_clock::now();
     float dt = 0.0f;
     if (m_waveClockStarted) {
@@ -258,8 +264,28 @@ void CapeModule::onLocalPlayerTick(void* player) {
     void* skinImpl = getSkinImpl(skinRef);
     CapeImageInfo capeImg = getCapeImageInfo(skinImpl);
 
-    if (!capeImg.pixelPtr || capeImg.width == 0 || capeImg.height == 0) return;
-    if (capeImg.format != 3) return;  // only RGBA8Unorm capes
+    static int capeInfoLogged = 0;
+    if (!capeImg.pixelPtr || capeImg.width == 0 || capeImg.height == 0) {
+        if (capeInfoLogged < 5) {
+            fprintf(stderr, "[Cape DEBUG] No cape image: pixelPtr=%p width=%u height=%u\n",
+                capeImg.pixelPtr, capeImg.width, capeImg.height);
+            capeInfoLogged++;
+        }
+        return;
+    }
+    if (capeImg.format != 3) {
+        if (capeInfoLogged < 10) {
+            fprintf(stderr, "[Cape DEBUG] Cape format=%u (expected 3=RGBA8Unorm), w=%u h=%u\n",
+                capeImg.format, capeImg.width, capeImg.height);
+            capeInfoLogged++;
+        }
+        return;
+    }
+    if (capeInfoLogged < 5) {
+        fprintf(stderr, "[Cape DEBUG] Cape image found: w=%u h=%u format=%u pixelPtr=%p\n",
+            capeImg.width, capeImg.height, capeImg.format, capeImg.pixelPtr);
+        capeInfoLogged++;
+    }
 
     const int w = (int)capeImg.width;
     const int h = (int)capeImg.height;
@@ -281,6 +307,7 @@ void CapeModule::onLocalPlayerTick(void* player) {
 
     // Apply a horizontal shift to each row: the shift is a sine wave that
     // travels down the cape height, giving the classic "flowing fabric" look.
+    static int pixelsModified = 0;
     // The whole cape also sways left/right with the wind component.
     for (int row = 0; row < h; ++row) {
         const float t = row / (float)(h - 1);           // 0 at top, 1 at hem
@@ -291,6 +318,12 @@ void CapeModule::onLocalPlayerTick(void* player) {
         const int rowOffset = (int)std::round(totalShift);
 
         if (rowOffset == 0) continue;
+
+        pixelsModified++;
+        if (pixelsModified <= 3) {
+            fprintf(stderr, "[Cape DEBUG] Modifying row %d/%d, offset=%d, intensity=%.3f, wavePhase=%.3f\n",
+                row, h, rowOffset, intensity, wavePhase);
+        }
 
         const uint8_t* rowSrc = src + (size_t)row * rowBytes;
         uint8_t* rowDst = dst + (size_t)row * rowBytes;
