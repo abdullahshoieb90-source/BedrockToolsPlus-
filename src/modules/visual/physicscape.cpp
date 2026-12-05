@@ -32,7 +32,7 @@ using CapeCalcFn = void* (*)(void* renderParams, int arg2);
 
 GetInterpolatedPosFn g_getInterpolatedPos = nullptr;
 CapeCalcFn g_origCapeCalc = nullptr;
-void* g_hookTarget = nullptr;
+bedrocktools::hooks::Handle g_hookHandle = nullptr;
 
 std::mutex g_stateMutex;
 std::unordered_map<void*, ActorCapeState> g_actorStates;
@@ -158,14 +158,17 @@ void PhysicsCapeModule::onEnable() {
     g_getInterpolatedPos = reinterpret_cast<GetInterpolatedPosFn>(mcBase + 0xFDAB7EC);
 
     auto resolved = pl::memory::resolveSignature(
-        "FF 83 01 D1 EB 2B 01 6D E9 23 02 6D FD 7B 03 A9 F6 57 04 A9 F4 4F 05 A9");
-    g_hookTarget = resolved ? reinterpret_cast<void*>(resolved) : reinterpret_cast<void*>(mcBase + 0xFFDEDB0);
+        "FF 83 01 D1 EB 2B 01 6D E9 23 02 6D FD 7B 03 A9 F6 57 04 A9 F4 4F 05 A9",
+        "libminecraftpe.so");
+    void* hookTarget = resolved ? reinterpret_cast<void*>(resolved)
+                                : reinterpret_cast<void*>(mcBase + 0xFFDEDB0);
 
-    if (g_hookTarget) {
-        m_hookInstalled = bedrocktools::hooks::install(
-            g_hookTarget,
+    if (hookTarget) {
+        g_hookHandle = bedrocktools::hooks::install(
+            hookTarget,
             reinterpret_cast<void*>(&hkCapeCalc),
             reinterpret_cast<void**>(&g_origCapeCalc));
+        m_hookInstalled = (g_hookHandle != nullptr);
     }
 }
 
@@ -175,8 +178,9 @@ void PhysicsCapeModule::onDisable() {
         g_actorStates.clear();
     }
 
-    if (m_hookInstalled && g_hookTarget) {
-        bedrocktools::hooks::remove(g_hookTarget);
+    if (m_hookInstalled && g_hookHandle) {
+        bedrocktools::hooks::remove(g_hookHandle);
+        g_hookHandle = nullptr;
         m_hookInstalled = false;
         g_origCapeCalc = nullptr;
     }
