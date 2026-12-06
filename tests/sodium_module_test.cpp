@@ -21,6 +21,7 @@
 #include <cstdio>
 #include <cstring>
 #include <memory>
+#include <vector>
 
 #include "bedrocktools/events/EventBus.hpp"
 #include "bedrocktools/memory/Signatures.hpp"
@@ -302,6 +303,44 @@ int main() {
         bedrocktools::events::LocalPlayerTickEvent event{
             reinterpret_cast<bedrocktools::sdk::Player*>(player.ptr())};
         bedrocktools::events::bus().publish(event);
+    }
+
+    std::printf("actor render event bridge\n");
+    {
+        auto& bus = bedrocktools::events::bus();
+        std::vector<bedrocktools::events::ActorRenderPhase> phases;
+        void* observedActor = nullptr;
+        void* observedContext = nullptr;
+        auto subscription = bus.subscribe<bedrocktools::events::ActorRenderEvent>(
+            [&](auto& event) {
+                phases.push_back(event.phase);
+                observedActor = event.actor;
+                observedContext = event.renderContext;
+            });
+        int contextMarker = 0;
+        // This actor was selected for culling earlier; move it into view so
+        // the bridge test measures an actual draw.
+        behind->setBox(0.0f, 64.0f, 0.0f);
+        g_originalCalls = 0;
+        g_lastActor = nullptr;
+        g_renderOriginal = [](void*, void*, void* actor, const void*, const void*, const void*, bool) {
+            ++g_originalCalls;
+            g_lastActor = actor;
+        };
+        dispatcherRenderDetour(nullptr, &contextMarker, behind->ptr(), nullptr, nullptr, nullptr, false);
+        check(phases.size() == 2 &&
+                  phases[0] == bedrocktools::events::ActorRenderPhase::Before &&
+                  phases[1] == bedrocktools::events::ActorRenderPhase::After,
+              "the dispatcher publishes one balanced Before/After pair per drawn actor");
+        check(g_originalCalls == 1 && g_lastActor == behind->ptr(),
+              "the original renderer still runs exactly once between the events");
+        check(observedActor == behind->ptr() && observedContext == &contextMarker,
+              "the render event carries the dispatcher's actor and context");
+        bus.unsubscribe(subscription);
+        phases.clear();
+        dispatcherRenderDetour(nullptr, &contextMarker, behind->ptr(), nullptr, nullptr, nullptr, false);
+        check(phases.empty(), "unsubscribing removes the render callback");
+        g_renderOriginal = &countingOriginal;
     }
 
     std::printf("toggles\n");
