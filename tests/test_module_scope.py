@@ -29,7 +29,7 @@ class ModuleScopeTest(unittest.TestCase):
         plus = [
             "HitSoundModule", "EffectDisplayModule", "HitboxModule",
             "BlockOutlineModule", "CommentKey", "CommandHotkeyModule",
-            "CrosshairModule", "WingsModule", "InventoryHudModule",
+            "DanceModule", "CrosshairModule", "WingsModule", "InventoryHudModule",
             "ArmorModule", "PaperDollModule", "JumpCircleModule",
             "DamageCircleModule", "HitRangeModule", "PhysicsCapeModule",
             "SodiumModule",
@@ -95,7 +95,7 @@ class ModuleScopeTest(unittest.TestCase):
             "ModuleRegistry.cpp", "misc/hitsound.cpp", "misc/commentkey.cpp",
             "misc/commandhotkey.cpp", "misc/autobow.cpp", "misc/autoarmor.cpp",
             "misc/autofishing.cpp", "misc/chest_diagnostics.cpp",
-            "player/cheststealer.cpp", "hud/effectdisplay.cpp",
+            "player/cheststealer.cpp", "player/dance.cpp", "hud/effectdisplay.cpp",
             "hud/crosshair.cpp", "hud/huditems.cpp",
             "hud/inventoryhud.cpp", "hud/armorhud.cpp", "hud/paperdoll.cpp",
             "hud/betterf3.cpp", "visual/hitbox.cpp",
