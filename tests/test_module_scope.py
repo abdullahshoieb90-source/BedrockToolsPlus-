@@ -347,7 +347,7 @@ class ModuleScopeTest(unittest.TestCase):
         match = re.search(r'target\("Sodium"\).*?os\.vrunv\(python\.program, args\)', xmake, re.S)
         self.assertIsNotNone(match)
         self.assertIn('table.insert(args, "--version")', match.group(0))
-        self.assertIn('table.insert(args, "1.0.0")', match.group(0))
+        self.assertIn('table.insert(args, "1.0.1")', match.group(0))
         self.assertIn('table.insert(args, "libSodium.so")', match.group(0))
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -363,7 +363,7 @@ class ModuleScopeTest(unittest.TestCase):
                     "--icon", str(ROOT / "assets/bedrocktoolsplus.png"),
                     "--version-header", str(ROOT / "include/bedrocktools/Version.hpp"),
                     "--name", "Sodium",
-                    "--version", "1.0.0",
+                    "--version", "1.0.1",
                     "--description", "Performance module: skips drawing entities that are outside the view, too far away, or hidden behind solid blocks, and can remove the V-Sync cap.",
                     "--entry", "libSodium.so",
                     "--output", str(out_pack),
@@ -376,7 +376,7 @@ class ModuleScopeTest(unittest.TestCase):
                 pkg_manifest = json.loads(zf.read("manifest.json"))
                 self.assertEqual(set(zf.namelist()), {"manifest.json", "libSodium.so", "icon.png"})
             self.assertEqual(pkg_manifest["name"], "Sodium")
-            self.assertEqual(pkg_manifest["version"], "1.0.0")
+            self.assertEqual(pkg_manifest["version"], "1.0.1")
             self.assertEqual(pkg_manifest["entry"], "libSodium.so")
 
 
