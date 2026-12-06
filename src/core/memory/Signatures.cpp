@@ -179,6 +179,8 @@ const std::array<SignatureDefinition, SignatureCount> definitions{{
     SignatureDefinition{SignatureId::InventoryItemRendererRenderInternal, "EC 0F 17 FC EB 2B 01 6D E9 23 02 6D FD 7B 03 A9 FC 6F 04 A9 FA 67 05 A9 F8 5F 06 A9 F6 57 07 A9 F4 4F 08 A9 FD C3 00 91 FF 03 06 D1 5A D0 3B D5"},
     SignatureDefinition{SignatureId::CameraPortalDistortionTick, "FF 03 03 D1 EA 23 00 FD E9 23 05 6D FD 7B 06 A9 FC 6F 07 A9 FA 67 08 A9 F8 5F 09 A9 F6 57 0A A9 F4 4F 0B A9 FD 83 01 91 54 D0 3B D5 F3 03 00 AA"},
     SignatureDefinition{SignatureId::DimensionTransitionTickPortal, "FF C3 02 D1 FD 7B 05 A9 FC 6F 06 A9 FA 67 07 A9 F8 5F 08 A9 F6 57 09 A9 F4 4F 0A A9 FD 43 01 91 48 D0 3B D5 F4 03 01 AA F3 03 00 AA E8 03 00 F9"},
+    // RemotePlayer::playEmote(std::string const&, bool) at VA 0xaf6ad90.
+    SignatureDefinition{SignatureId::RemotePlayerPlayEmote, "FF 43 04 D1 FD 7B 0C A9 FA 67 0D A9 F8 5F 0E A9 F6 57 0F A9 F4 4F 10 A9 FD 03 03 91 59 D0 3B D5 28 17 40 F9 A8 83 1F F8"},
 }};
 
 #ifdef BEDROCKTOOLS_TRAJECTORY_ONLY

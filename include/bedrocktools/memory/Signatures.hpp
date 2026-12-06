@@ -164,6 +164,7 @@ enum class SignatureId : std::uint16_t {
     ItemStackBaseSameItem,
     ParticleEngineRender,
     ParticleSystemRender,
+    RemotePlayerPlayEmote,
     Count
 };
 
