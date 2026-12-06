@@ -9,12 +9,17 @@ primary vtables laid out the way the Itanium ABI specifies.
 
 That makes the assertions meaningful rather than cosmetic:
 
-  * the script derives continueDestroyBlock as the slot between the labelled
-    startDestroyBlock and stopDestroyBlock, and reports it as verified
-  * it refuses - exit 1, nothing to paste - when the vtable disagrees with the
-    slot numbers the C++ hardcodes, which is the whole reason it calibrates
+  * the script locates each vtable from the addresses its anchors resolve to,
+    using the slot numbers the C++ commits to, and derives continueDestroyBlock
+    as the slot between the labelled startDestroyBlock and stopDestroyBlock
+  * it refuses - exit 1, nothing to paste - when the vtable disagrees with those
+    slot numbers, which is the whole reason it calibrates
+  * it does NOT need RTTI: a build whose typeinfo names are unreadable still
+    yields the same slot, because the derivation never reads a name
   * it tells an inherited destroy repeat from an overridden one, which is what
     decides whether Click Limiter arms one hook or two
+  * a refusal dumps the neighbourhood of the anchor pointer, so the report says
+    what the real layout is instead of only saying "no"
   * it survives a library whose .data.rel.ro slots are zero and whose addends
     live in .rela.dyn instead of in place
 
@@ -76,6 +81,8 @@ SURVIVAL_SLOTS = [
     "SurvivalModeInteract", "SurvivalModeAttack", "svReleaseUsingItem",
 ]
 
+CONTINUE_SLOT = GAMEMODE_SLOTS.index("continueDestroyBlock")
+
 
 def materialise(tokens):
     """Turn a signature's tokens into bytes; wildcards become zero."""
@@ -133,11 +140,9 @@ class Fixture:
         rodata.extend(b"unrelated string\x00")
         name_vas = {name: RODATA_ADDR + off for name, off in name_offsets.items()}
 
-        # Slot order is (typeinfo, vtable) per type, each vtable terminated by a
-        # zero so read_vtable stops where the real one would.
-        game_order = list(GAMEMODE_SLOTS)
         # Swap rather than overwrite: an overwrite would leave the same anchor at
         # two slots, and the anchor check would then still find it at 12/16.
+        game_order = list(GAMEMODE_SLOTS)
         game_order[12], game_order[use_item_slot] = game_order[use_item_slot], game_order[12]
         game_order[16], game_order[attack_slot] = game_order[attack_slot], game_order[16]
         survival_order = list(SURVIVAL_SLOTS)
@@ -146,14 +151,12 @@ class Fixture:
         slots_by_type = {"8GameMode": game_order, "12SurvivalMode": survival_order}
 
         relro = bytearray()
-        layout = {}
         for type_name in ("8GameMode", "12SurvivalMode"):
-            layout[type_name] = {"typeinfo": RELRO_ADDR + len(relro)}
+            typeinfo_va = RELRO_ADDR + len(relro)
             relro.extend(struct.pack("<Q", TEXT_ADDR))       # __class_type_info vtable
             relro.extend(struct.pack("<Q", name_vas[type_name]))
-            layout[type_name]["address_point"] = RELRO_ADDR + len(relro) + 8
             relro.extend(struct.pack("<Q", 0))               # offset-to-top (primary)
-            relro.extend(struct.pack("<Q", layout[type_name]["typeinfo"]))
+            relro.extend(struct.pack("<Q", typeinfo_va))
             for label in slots_by_type[type_name]:
                 relro.extend(struct.pack("<Q", self.addresses[label]))
             relro.extend(struct.pack("<Q", 0))               # terminator, not code
@@ -217,6 +220,19 @@ class Fixture:
         return bytes(image)
 
 
+def scramble_type_names(image):
+    """Blank the mangled typeinfo names, as a build with unreadable RTTI has."""
+    image = bytearray(image)
+    library = vtable_script.Library(bytes(image))
+    rodata = library.section(".rodata")
+    blob = library.data[rodata.offset:rodata.offset + rodata.size]
+    for name in (b"8GameMode", b"12SurvivalMode"):
+        position = blob.find(name)
+        assert position >= 0, name
+        image[rodata.offset + position:rodata.offset + position + len(name)] = b"X" * len(name)
+    return bytes(image)
+
+
 def run_script(image, *extra):
     with tempfile.TemporaryDirectory() as directory:
         library = Path(directory) / "libminecraftpe.so"
@@ -234,8 +250,8 @@ class FindClickLimiterVtableTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.fixture = Fixture()
-        # Every anchor must resolve exactly once in the fixture, or the labels
-        # below would be meaningless.
+        # Every anchor must resolve to its own address in the fixture, or the
+        # labels below would be meaningless.
         cls.image = cls.fixture.build()
         library = vtable_script.Library(cls.image)
         cls.anchors = vtable_script.resolve_anchors(library, SOURCE)
@@ -251,31 +267,53 @@ class FindClickLimiterVtableTest(unittest.TestCase):
             with self.subTest(anchor=anchor_id):
                 self.assertIn(self.fixture.addresses[anchor_id],
                               self.anchors.get(anchor_id, []))
-        for anchor_id in ("GameModeStartDestroyBlock", "GameModeStopDestroyBlock"):
+        for anchor_id in ("GameModeStartDestroyBlock", "GameModeStopDestroyBlock",
+                          "GameModeUseItem", "GameModeAttack"):
             with self.subTest(anchor=anchor_id):
                 self.assertEqual(len(self.anchors[anchor_id]), 1)
-
-    def test_an_ambiguous_anchor_labels_no_slot(self):
-        # SurvivalModeUseItemOn's literal run also occurs inside the materialised
-        # SurvivalModeUseItemAsAttack pattern, so it resolves twice here. The
-        # script must report that and refuse to label a slot from it, rather than
-        # quietly pick one of the two addresses.
-        _, payload = run_script(self.image)
-        self.assertGreater(len(payload["anchors"]["SurvivalModeUseItemOn"]), 1)
-        labels = payload["types"]["12SurvivalMode"]["labels"]
-        self.assertNotIn(str(SURVIVAL_SLOTS.index("SurvivalModeUseItemOn")), labels)
-        # Unambiguous anchors on the same vtable are still labelled.
-        self.assertEqual(labels[str(SURVIVAL_SLOTS.index("SurvivalModeAttack"))],
-                         "SurvivalModeAttack")
 
     def test_derives_the_slot_between_the_two_known_destroy_functions(self):
         completed, payload = run_script(self.image)
         self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
         self.assertTrue(payload["verified"])
-        self.assertEqual(payload["paste"]["GameModeContinueDestroyBlock"],
-                         GAMEMODE_SLOTS.index("continueDestroyBlock"))
-        self.assertIn("continueDestroyBlock is 8GameMode vtable slot 4", completed.stdout)
+        self.assertEqual(payload["paste"]["GameModeContinueDestroyBlock"], CONTINUE_SLOT)
+        self.assertIn(f"continueDestroyBlock is 8GameMode vtable slot {CONTINUE_SLOT}",
+                      completed.stdout)
         self.assertIn("anchors verified", completed.stdout)
+
+    def test_locates_both_vtables_from_their_anchors(self):
+        _, payload = run_script(self.image)
+        for type_name, order in (("8GameMode", GAMEMODE_SLOTS),
+                                 ("12SurvivalMode", SURVIVAL_SLOTS)):
+            with self.subTest(type=type_name):
+                located = payload["types"][type_name]
+                self.assertEqual(located["slot_count"], len(order))
+                # The two slot numbers the C++ commits to must be the ones the
+                # table was located by, not merely present somewhere in it.
+                self.assertEqual(located["labels"]["12"], order[12])
+                self.assertEqual(located["labels"]["16"], order[16])
+                self.assertTrue(located["found_via"])
+
+    def test_the_rtti_route_agrees_with_the_anchor_derived_table(self):
+        completed, payload = run_script(self.image)
+        self.assertIn("agrees with the anchor-derived vtable", completed.stdout)
+        self.assertTrue(payload["paste"]["rtti_route_usable"])
+        rtti = payload["rtti"]["8GameMode"]
+        self.assertEqual(int(rtti["address_point"], 16),
+                         int(payload["types"]["8GameMode"]["address_point"], 16))
+
+    def test_the_derivation_does_not_need_rtti_at_all(self):
+        # The whole reason the script anchors on addresses instead of typeinfo
+        # names: a build whose names are unreadable must still yield the same
+        # slot, and must say plainly that the RTTI route is unavailable so the
+        # runtime resolver is not trusted blindly.
+        completed, payload = run_script(scramble_type_names(self.image))
+        self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+        self.assertTrue(payload["verified"])
+        self.assertEqual(payload["paste"]["GameModeContinueDestroyBlock"], CONTINUE_SLOT)
+        self.assertFalse(payload["paste"]["rtti_route_usable"])
+        self.assertIn("RTTI route did not resolve", completed.stdout)
+        self.assertIn("0 occurrence(s) of the name string", completed.stdout)
 
     def test_derivation_is_corroborated_by_the_out_parameter_when_capstone_exists(self):
         completed, payload = run_script(self.image)
@@ -295,7 +333,7 @@ class FindClickLimiterVtableTest(unittest.TestCase):
     def test_no_disasm_still_derives_the_slot(self):
         completed, payload = run_script(self.image, "--no-disasm")
         self.assertEqual(completed.returncode, 0, completed.stdout)
-        self.assertEqual(payload["derivation"]["derived_slot"], 4)
+        self.assertEqual(payload["derivation"]["derived_slot"], CONTINUE_SLOT)
         self.assertEqual(payload["derivation"]["confidence"], "medium")
 
     def test_an_inherited_repeat_needs_no_second_hook(self):
@@ -310,7 +348,7 @@ class FindClickLimiterVtableTest(unittest.TestCase):
         completed, payload = run_script(fixture.build(survival_inherits=False))
         self.assertEqual(completed.returncode, 0, completed.stdout)
         self.assertEqual(payload["inheritance"]["12SurvivalMode"]["status"], "override")
-        self.assertEqual(payload["paste"]["SurvivalModeContinueDestroyBlock"], 4)
+        self.assertEqual(payload["paste"]["SurvivalModeContinueDestroyBlock"], CONTINUE_SLOT)
         self.assertIn("SurvivalModeContinueDestroyBlock", completed.stdout)
 
     def test_a_moved_use_item_slot_is_refused(self):
@@ -321,35 +359,46 @@ class FindClickLimiterVtableTest(unittest.TestCase):
         self.assertFalse(payload["verified"])
         self.assertIsNone(payload["paste"])
         self.assertIn("NOT VERIFIED", completed.stdout)
-        self.assertTrue(any("slot 12" in problem for problem in payload["problems"]))
+        self.assertTrue(any("8GameMode" in problem for problem in payload["problems"]),
+                        payload["problems"])
 
     def test_a_moved_attack_slot_is_refused(self):
         completed, payload = run_script(self.fixture.build(attack_slot=17))
         self.assertEqual(completed.returncode, 1)
         self.assertFalse(payload["verified"])
-        self.assertTrue(any("slot 16" in problem for problem in payload["problems"]))
+        self.assertIsNone(payload["paste"])
+        self.assertTrue(any("8GameMode" in problem for problem in payload["problems"]),
+                        payload["problems"])
+
+    def test_a_refusal_dumps_the_pointer_neighbourhood(self):
+        # A bare "no" is not actionable from a Colab session, so a refusal has to
+        # show what the real layout around the anchor actually is.
+        completed, payload = run_script(self.fixture.build(attack_slot=17))
+        self.assertEqual(completed.returncode, 1)
+        self.assertIn("diagnostic: pointer slots holding GameModeUseItem", completed.stdout)
+        self.assertIn("neighbourhood:", completed.stdout)
+        self.assertIn("GameModeStartDestroyBlock", completed.stdout)
+        self.assertFalse(payload["verified"])
 
     def test_rela_addends_are_read_when_the_image_slots_are_zero(self):
         completed, payload = run_script(self.fixture.build(relative_addends=True))
         self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
         self.assertTrue(payload["verified"])
-        self.assertEqual(payload["paste"]["GameModeContinueDestroyBlock"], 4)
-        self.assertIn("rela.dyn addends", completed.stdout)
+        self.assertEqual(payload["paste"]["GameModeContinueDestroyBlock"], CONTINUE_SLOT)
+        self.assertIn("rela.dyn addends present", completed.stdout)
 
-    def test_a_library_without_the_type_names_is_reported_not_crashed(self):
-        image = bytearray(self.image)
-        # Scramble the mangled names so discovery finds nothing.
-        library = vtable_script.Library(self.image)
-        rodata = library.section(".rodata")
-        blob = library.data[rodata.offset:rodata.offset + rodata.size]
-        for name in (b"8GameMode", b"12SurvivalMode"):
-            position = blob.find(name)
-            self.assertGreaterEqual(position, 0)
-            image[rodata.offset + position:rodata.offset + position + len(name)] = b"X" * len(name)
-        completed, _ = run_script(bytes(image))
-        self.assertEqual(completed.returncode, 1)
-        self.assertIn("no GameMode/SurvivalMode typeinfo name found",
-                      completed.stdout + completed.stderr)
+    def test_an_ambiguous_anchor_labels_no_slot(self):
+        # SurvivalModeUseItemOn's literal run also occurs inside the materialised
+        # SurvivalModeUseItemAsAttack pattern, so it resolves twice here. The
+        # script must report that and refuse to label a slot from it, rather than
+        # quietly pick one of the two addresses.
+        completed, payload = run_script(self.image)
+        self.assertGreater(len(payload["anchors"]["SurvivalModeUseItemOn"]), 1)
+        self.assertIn("AMBIGUOUS", completed.stdout)
+        labels = payload["types"]["12SurvivalMode"]["labels"]
+        self.assertNotIn(str(SURVIVAL_SLOTS.index("SurvivalModeUseItemOn")), labels)
+        self.assertEqual(labels[str(SURVIVAL_SLOTS.index("SurvivalModeAttack"))],
+                         "SurvivalModeAttack")
 
     def test_missing_library_is_a_usage_error(self):
         completed = subprocess.run(
@@ -367,23 +416,46 @@ class FindClickLimiterVtableTest(unittest.TestCase):
                            capture_output=True, text=True, check=False)
             self.assertEqual(library.read_bytes(), before)
 
-    def test_the_vtable_reader_matches_the_runtime_resolver(self):
-        # The Python replica and pl::memory::resolveVtableFunction must agree,
-        # otherwise the reported slot is not the slot the mod will use.
+    def test_pointer_slot_search_finds_the_vtable_entries(self):
+        # slots_holding is what replaces the RTTI lookup, so it is the piece that
+        # has to be right: aligned slots only, both pointer conventions.
+        library = vtable_script.Library(self.image)
+        unique = vtable_script.unique_addresses(
+            vtable_script.resolve_anchors(library, SOURCE))
+        for type_name, order in (("8GameMode", GAMEMODE_SLOTS),
+                                 ("12SurvivalMode", SURVIVAL_SLOTS)):
+            with self.subTest(type=type_name):
+                anchor = order[12]
+                slots = library.slots_holding(unique[anchor])
+                self.assertEqual(len(slots), 1)
+                self.assertEqual(slots[0]["section"], ".data.rel.ro")
+                self.assertEqual(slots[0]["va"] % 8, 0)
+
+    def test_a_zero_slot_reads_as_zero_not_as_unreadable(self):
+        # Every primary vtable stores offset-to-top == 0 immediately before its
+        # typeinfo pointer. A reader that reports a zero slot as None (because 0
+        # is falsy and it went looking for a .rela.dyn addend instead) can never
+        # satisfy that test, and silently concludes the vtable does not exist.
         library = vtable_script.Library(self.image)
         table = library.section(".data.rel.ro")
-        for type_name, expected_label in (("8GameMode", "continueDestroyBlock"),
-                                          ("12SurvivalMode", "svContinueDestroyBlock")):
-            with self.subTest(type=type_name):
-                # Default needles on purpose: a single "GameMode" needle would not
-                # find 12SurvivalMode, which is why the script discovers both.
-                names = vtable_script.find_type_names(library)
-                typeinfo = vtable_script.find_typeinfo(library, table, names[type_name])
-                address_point = vtable_script.find_primary_vtable(library, table, typeinfo)
-                slots = vtable_script.read_vtable(library, address_point)
-                self.assertEqual(len(slots), 18)
-                self.assertEqual(slots[4], self.fixture.addresses[expected_label])
-                self.assertTrue(all(library.is_code(value) for value in slots))
+        zero_va = table.addr + 16          # the fixture's offset-to-top slot
+        self.assertEqual(library.pointer_at(zero_va), 0)
+        self.assertIsNotNone(library.pointer_at(zero_va))
+        # An unmapped address is still distinguishable from a zero slot.
+        self.assertIsNone(library.pointer_at(0xDEADBEEF000))
+
+    def test_locate_vtables_rejects_a_table_that_only_half_matches(self):
+        library = vtable_script.Library(self.image)
+        unique = vtable_script.unique_addresses(
+            vtable_script.resolve_anchors(library, SOURCE))
+        # Asking for a slot number the fixture does not satisfy must yield no
+        # verified candidate, rather than a table that happens to contain the
+        # anchor somewhere.
+        candidates = vtable_script.locate_vtables(
+            library, unique, {12: "GameModeUseItem", 16: "GameModeInteract"})
+        self.assertTrue(candidates)
+        self.assertFalse(any(entry["verified"] for entry in candidates))
+        self.assertTrue(all(entry["mismatches"] for entry in candidates))
 
 
 if __name__ == "__main__":

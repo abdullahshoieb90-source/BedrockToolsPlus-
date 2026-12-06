@@ -7,27 +7,30 @@ itself, once per tick, while a break target is held down. Reaching it needs a
 vtable slot, and a wrong slot is not a wrong value - it is a jump into whatever
 sits there, which takes the game down (see include/bedrocktools/sdk/GameBuild.hpp).
 
-So this script does not guess. It CALIBRATES:
+So this script does not guess. It CALIBRATES, and it does not depend on RTTI:
 
   1. It resolves the byte patterns the mod already ships for the neighbouring
      GameMode interaction functions (startDestroyBlock, stopDestroyBlock,
      startBuildBlock, useItem, useItemAsAttack, useItemOn, interact, attack).
-  2. It replicates pl::memory::resolveVtableFunction() exactly - same .rodata
-     name lookup, same .data.rel.ro typeinfo scan, same primary-vtable rule - so
-     what it reports is what the mod will resolve at runtime, not an
-     approximation of it.
-  3. It labels every vtable slot whose pointer equals one of those resolved
-     addresses, then checks the two slots the source already hardcodes:
-     VTable::GameModeUseItem == 12, and attack at 16 (attackKindFor()).
-  4. Only when those anchors line up does it derive continueDestroyBlock from
-     its position between the labelled startDestroyBlock and stopDestroyBlock,
-     and corroborate the choice by disassembling the candidate: unlike
-     destroyBlock, continueDestroyBlock takes a ``bool*`` out-parameter and so
-     touches x2.
-  5. For every other inspected type (normally SurvivalMode, which overrides some
-     of these and inherits others) it reports what sits at the derived slot and
-     whether that is the SAME address as GameMode's - inherited, so one hook
-     covers both - or a distinct override that needs hooking separately.
+     Each of those is an ADDRESS the mod can already reach at runtime.
+  2. A vtable is only a table of pointers, so it searches the pointer sections
+     for a slot holding useItem's address. The C++ commits to useItem being slot
+     12, which fixes where the table starts: address_point = slot - 12 * 8.
+  3. It then verifies that candidate against a SECOND, independent commitment -
+     attack at slot 16 (attackKindFor()) - and labels every other slot whose
+     address matches a resolved pattern. A table that satisfies both numbers is
+     GameMode's vtable; one that does not is discarded and reported.
+  4. Only then does it derive continueDestroyBlock from its position between the
+     labelled startDestroyBlock and stopDestroyBlock, corroborated by
+     disassembly: unlike destroyBlock, continueDestroyBlock takes a ``bool*``
+     out-parameter and so touches x2.
+  5. SurvivalMode's vtable is located the same way from its own anchors, and the
+     script reports whether the derived slot holds the SAME address as GameMode's
+     (inherited, so one hook covers both) or a distinct override needing its own.
+
+Because nothing here reads a typeinfo name, a build with stripped or renamed
+RTTI still yields an answer. The RTTI route pl::memory::resolveVtableFunction()
+takes is reported separately as corroboration, never as a requirement.
 
 If the anchors do not line up the script says so and prints nothing to paste.
 That is the point: an unverified slot must never reach Signatures.cpp.
@@ -71,18 +74,24 @@ from verify_signatures import (  # noqa: E402  (same directory, reused on purpos
 
 DEFAULT_SOURCE = Path(__file__).resolve().parents[1] / "src" / "core" / "memory" / "Signatures.cpp"
 
-# The type the slot is derived from. It is the only one the shipped patterns
-# bracket on both sides: SurvivalMode has no stopDestroyBlock pattern of its own
-# because it does not override that function (GameHooks.cpp hooks one address and
-# tells the two apart with attackKindFor()).
-REFERENCE_TYPE = "8GameMode"
+SHF_ALLOC = 0x2
+SHT_RELA = 4
+R_AARCH64_RELATIVE = 0x403
 
-# The two slot numbers the C++ already commits to. If a library disagrees with
-# these, its vtable layout is not the one this SDK was read from and no slot may
-# be trusted - which is exactly what makes the derivation below safe.
-KNOWN_ANCHORS = {
+# Sections a vtable can live in, most likely first. Anything ALLOC and not
+# executable is searched if none of these exist, so an unusual linker script
+# still gets a look rather than a silent "not found".
+POINTER_SECTION_NAMES = (".data.rel.ro", ".data.rel.ro.local", ".data", ".got")
+
+REFERENCE_TYPE = "8GameMode"
+SUBCLASS_TYPE = "12SurvivalMode"
+
+# The two slot numbers the C++ already commits to. Slot 12 LOCATES the table;
+# slot 16 then confirms it, so a table that only satisfies one of the two is not
+# the layout this SDK was read from and no slot may be trusted.
+KNOWN_SLOTS = {
     REFERENCE_TYPE: {12: "GameModeUseItem", 16: "GameModeAttack"},
-    "12SurvivalMode": {16: "SurvivalModeAttack"},
+    SUBCLASS_TYPE: {12: "SurvivalModeUseItem", 16: "SurvivalModeAttack"},
 }
 
 # Pattern ids worth resolving, per vtable. Anything else is ignored: resolving
@@ -98,7 +107,7 @@ ANCHOR_IDS = {
         "GameModeInteract",
         "GameModeAttack",
     ],
-    "12SurvivalMode": [
+    SUBCLASS_TYPE: [
         "SurvivalModeStartDestroyBlock",
         "SurvivalModeStartBuildBlock",
         "SurvivalModeUseItem",
@@ -111,23 +120,9 @@ ANCHOR_IDS = {
 
 ALL_ANCHOR_IDS = sorted({name for ids in ANCHOR_IDS.values() for name in ids})
 
-SHT_RELA = 4
-R_AARCH64_RELATIVE = 0x403
-
-# Mangled typeinfo names are a decimal length followed by exactly that many
-# identifier characters. pl::memory keeps the length prefix (it strips only the
-# "_ZTS" tag), so "8GameMode" is the name looked up here, not "GameMode".
-# Both NULs are asserted rather than consumed: names sit back to back in .rodata
-# separated by a single NUL, and consuming it would make every second name
-# invisible to the scan.
-MANGLED_NAME_RE = re.compile(
-    rb"(?:(?<=\0)|^)([1-9]\d{0,2})([A-Za-z_][A-Za-z0-9_]*)(?=\0)")
-
-# Names worth looking for by default. SurvivalMode does not contain "GameMode",
-# so discovering one needle would silently skip the subclass whose inheritance
-# decides whether Click Limiter arms one hook or two.
-DISCOVERY_NEEDLES = ("GameMode", "SurvivalMode")
-
+# How many slots to read from a candidate address point. GameMode has well under
+# this many virtuals, and read_vtable stops at the first non-code entry anyway.
+SLOT_LIMIT = 64
 
 
 class Library:
@@ -142,12 +137,30 @@ class Library:
         if not self.executable:
             raise ValueError("no executable sections; is this really a .so?")
         self.pointer_fixups = self._read_relative_addends()
+        self.pointer_sections = self._select_pointer_sections()
 
     # -- sections ---------------------------------------------------------
+
+    def _select_pointer_sections(self) -> list:
+        named = []
+        for name in POINTER_SECTION_NAMES:
+            for section in self.sections:
+                if section.name == name and section.size and section not in named:
+                    named.append(section)
+        if named:
+            return named
+        return [s for s in self.sections
+                if s.size and not s.executable and (s.flags & SHF_ALLOC)]
 
     def section(self, name: str):
         for section in self.sections:
             if section.name == name and section.size:
+                return section
+        return None
+
+    def section_of_offset(self, offset: int):
+        for section in self.sections:
+            if section.size and section.offset <= offset < section.offset + section.size:
                 return section
         return None
 
@@ -189,92 +202,71 @@ class Library:
         return addends
 
     def pointer_at(self, va: int):
-        """The effective 64-bit pointer stored at a virtual address."""
+        """The effective 64-bit pointer stored at a virtual address.
+
+        Returns None only when the address is not mapped at all. A slot holding
+        zero is a REAL zero and comes back as 0: that distinction is what lets
+        the offset-to-top == 0 test identify a primary vtable, since every
+        primary vtable stores exactly zero there.
+        """
         offset = self.va_to_offset(va)
         if offset is None or offset + 8 > len(self.data):
             return None
         in_place = struct.unpack_from("<Q", self.data, offset)[0]
         if in_place:
             return in_place
-        return self.pointer_fixups.get(va)
+        # Zero in the image means either a genuine zero or a build that keeps the
+        # addend in .rela.dyn; prefer the addend, fall back to the zero itself.
+        return self.pointer_fixups.get(va, 0)
 
+    def slots_holding(self, value: int, limit: int = 64) -> list:
+        """Virtual addresses of aligned pointer slots whose value is `value`.
 
-def find_type_names(library: Library, needles=DISCOVERY_NEEDLES) -> dict:
-    """Mangled typeinfo names in .rodata matching any of `needles`.
+        Searches the packed little-endian form with bytes.find (C speed, which
+        matters on a 342 MB image) and then, for builds that keep the addend in
+        .rela.dyn instead of in place, the relocation records as well.
+        """
+        found = []
+        needle = struct.pack("<Q", value)
+        for section in self.pointer_sections:
+            blob = self.data[section.offset:section.offset + section.size]
+            position = blob.find(needle)
+            while position != -1 and len(found) < limit:
+                va = section.addr + position
+                if va % 8 == 0:
+                    found.append({"va": va, "section": section.name, "via": "in-place"})
+                position = blob.find(needle, position + 1)
+        if self.pointer_fixups:
+            for va, addend in self.pointer_fixups.items():
+                if addend == value and va % 8 == 0 and len(found) < limit:
+                    if not any(entry["va"] == va for entry in found):
+                        section = self.section_of_offset(self.va_to_offset(va) or -1)
+                        found.append({"va": va, "section": section.name if section else "?",
+                                      "via": "rela.dyn"})
+        return sorted(found, key=lambda entry: entry["va"])
 
-    Returns {mangled_name: VA of the stored string}, which is what a typeinfo
-    object points at. The name keeps its length prefix ("8GameMode", not
-    "GameMode") because that is the form resolveVtableFunction() is called with,
-    and the form pl::memory searches .rodata for after stripping only "_ZTS".
-    """
-    if isinstance(needles, str):
-        needles = (needles,)
-    rodata = library.section(".rodata")
-    if rodata is None:
-        return {}
-    blob = library.data[rodata.offset:rodata.offset + rodata.size]
-    unique = {}
-    for match in MANGLED_NAME_RE.finditer(blob):
-        length, identifier = match.group(1), match.group(2)
-        if len(identifier) != int(length):
-            continue
-        text = identifier.decode("ascii", "replace")
-        if not any(needle in text for needle in needles):
-            continue
-        # match.start(1) is the VA of the length digit, i.e. of the whole mangled
-        # name; the regex only matched it to validate the declared length.
-        unique.setdefault(length.decode("ascii") + text, rodata.addr + match.start(1))
-    return unique
+    def find_string(self, name: str, limit: int = 8) -> list:
+        """Every NUL-terminated occurrence of `name`, with what precedes it.
 
-
-def stored_pointer(library: Library, va: int) -> int:
-    """The pointer a slot holds, reading a missing RELA addend as zero.
-
-    The runtime resolver memcpys straight out of loaded memory, where every
-    relocation has already been applied. This script reads the FILE, where a
-    .rela.dyn build leaves the slot zero and keeps the addend in the relocation
-    record - so both conventions have to be honoured to see the same values the
-    game will see.
-    """
-    value = library.pointer_at(va)
-    return 0 if value is None else value
-
-
-def find_typeinfo(library: Library, table, name_va: int):
-    """Replicates findTypeInfo(): the __type_info object that names this type."""
-    for offset in range(8, table.size - 7, 8):
-        va = table.addr + offset
-        if stored_pointer(library, va) == name_va:
-            return va - 8
-    return None
-
-
-def find_primary_vtable(library: Library, table, typeinfo_va: int):
-    """Replicates findPrimaryVtableSlot()'s search for the address point.
-
-    A vtable is [offset-to-top, typeinfo, fn0, fn1, ...]; the address point is
-    the first function slot. Only offset-to-top == 0 qualifies, which is what
-    makes it the PRIMARY vtable rather than a secondary base's.
-    """
-    for offset in range(8, table.size - 7, 8):
-        va = table.addr + offset
-        if stored_pointer(library, va) != typeinfo_va:
-            continue
-        if stored_pointer(library, va - 8) != 0:
-            continue
-        return va + 8
-    return None
-
-
-def read_vtable(library: Library, address_point: int, limit: int = 256) -> list:
-    """Slot values from the address point, stopping at the first non-code entry."""
-    slots = []
-    for index in range(limit):
-        value = library.pointer_at(address_point + index * 8)
-        if value is None or not library.is_code(value):
-            break
-        slots.append(value)
-    return slots
+        Diagnostic: it shows whether a typeinfo name is stored bare
+        ("8GameMode\\0") or with its symbol prefix ("_ZTS8GameMode\\0"), which is
+        the difference between an RTTI lookup succeeding and silently missing.
+        """
+        needle = name.encode("ascii") + b"\0"
+        hits = []
+        position = self.data.find(needle)
+        while position != -1 and len(hits) < limit:
+            preceding = self.data[max(0, position - 8):position]
+            section = self.section_of_offset(position)
+            hits.append({
+                "offset": position,
+                "va": self.offset_to_va(position),
+                "section": section.name if section else "?",
+                "preceded_by": preceding.decode("latin-1").replace("\0", "\\0"),
+                "nul_before": preceding.endswith(b"\0"),
+            })
+            position = self.data.find(needle, position + 1)
+        return hits
 
 
 def resolve_anchors(library: Library, source: Path) -> dict:
@@ -290,31 +282,123 @@ def resolve_anchors(library: Library, source: Path) -> dict:
     return resolved
 
 
-def label_slots(slots: list, anchors: dict) -> dict:
+def unique_addresses(anchors: dict) -> dict:
+    """{id: VA} for patterns that matched exactly once.
+
+    Only an unambiguous pattern can anchor or label anything: a pattern that
+    matched twice in this build says nothing reliable about either address.
+    """
+    return {key: values[0] for key, values in anchors.items() if len(values) == 1}
+
+
+def read_vtable(library: Library, address_point: int, limit: int = SLOT_LIMIT) -> list:
+    """Slot values from the address point, stopping at the first non-code entry."""
+    slots = []
+    for index in range(limit):
+        value = library.pointer_at(address_point + index * 8)
+        if value is None or not library.is_code(value):
+            break
+        slots.append(value)
+    return slots
+
+
+def label_slots(slots: list, unique: dict) -> dict:
     """Map slot index -> the signature id whose address sits there."""
-    by_address = {}
-    for signature_id, vas in anchors.items():
-        # Only an unambiguous pattern can label a slot; a pattern that matched
-        # twice in this build says nothing reliable about either address.
-        if len(vas) == 1:
-            by_address[vas[0]] = signature_id
+    by_address = {va: key for key, va in unique.items()}
     return {index: by_address[value] for index, value in enumerate(slots) if value in by_address}
 
 
-def check_anchors(labels: dict, type_name: str) -> list:
-    """Compare the labelled slots against the numbers the C++ hardcodes."""
-    problems = []
-    for slot, expected in KNOWN_ANCHORS.get(type_name, {}).items():
-        actual = labels.get(slot)
-        if actual is None:
-            problems.append(
-                f"{type_name}: slot {slot} should be {expected}, but nothing labelled it "
-                "(its pattern may not match this build).")
-        elif actual != expected:
-            problems.append(
-                f"{type_name}: slot {slot} holds {actual}, but the C++ expects {expected} "
-                "there - the vtable layout is NOT the one this SDK was read from.")
-    return problems
+def locate_vtables(library: Library, unique: dict, known: dict) -> list:
+    """Find candidate vtables by anchoring on the slot numbers the C++ fixes.
+
+    For each known (slot, pattern) pair, every pointer slot holding that
+    pattern's address implies one address point: slot_va - index * 8. Each
+    candidate is then read and checked against ALL the known pairs, so a table
+    that only accidentally contains one anchor is rejected.
+    """
+    candidates = {}
+    for index, anchor_id in known.items():
+        va = unique.get(anchor_id)
+        if va is None:
+            continue
+        for slot in library.slots_holding(va):
+            address_point = slot["va"] - index * 8
+            if address_point % 8 or library.va_to_offset(address_point) is None:
+                continue
+            entry = candidates.get(address_point)
+            if entry is None:
+                slots = read_vtable(library, address_point)
+                entry = candidates[address_point] = {
+                    "address_point": address_point,
+                    "slots": slots,
+                    "labels": label_slots(slots, unique),
+                    "found_via": [],
+                }
+            entry["found_via"].append(
+                f"{anchor_id} at slot {index} (pointer slot {hex(slot['va'])} in {slot['section']}, {slot['via']})")
+
+    results = []
+    for entry in candidates.values():
+        mismatches = []
+        for index, anchor_id in known.items():
+            actual = entry["labels"].get(index)
+            if actual != anchor_id:
+                mismatches.append(
+                    f"slot {index} holds {actual or 'an unlabelled function'}, expected {anchor_id}")
+        entry["mismatches"] = mismatches
+        entry["verified"] = not mismatches and len(entry["slots"]) > max(known)
+        results.append(entry)
+    return sorted(results, key=lambda entry: (not entry["verified"], entry["address_point"]))
+
+
+def check_rtti(library: Library, type_name: str, unique: dict) -> dict:
+    """Corroborate with the RTTI route pl::memory uses. Never a requirement.
+
+    Reports what that route would resolve, so a build whose typeinfo names are
+    stripped or stored under a different symbol is visible rather than fatal.
+    """
+    result = {"type_name": type_name, "name_occurrences": library.find_string(type_name),
+              "typeinfo": None, "address_point": None, "note": None}
+    table = library.section(".data.rel.ro")
+    if table is None:
+        result["note"] = "no .data.rel.ro section"
+        return result
+    if not result["name_occurrences"]:
+        result["note"] = "no NUL-terminated occurrence of that name anywhere in the file"
+        return result
+
+    for occurrence in result["name_occurrences"]:
+        name_va = occurrence["va"]
+        if name_va is None:
+            continue
+        # findTypeInfo(): the __type_info object whose name pointer is name_va.
+        typeinfo = None
+        for offset in range(8, table.size - 7, 8):
+            va = table.addr + offset
+            value = library.pointer_at(va)
+            if value == name_va:
+                typeinfo = va - 8
+                break
+        if typeinfo is None:
+            continue
+        # findPrimaryVtableSlot(): a slot holding that typeinfo, preceded by a
+        # zero offset-to-top; the address point is the next slot.
+        for offset in range(8, table.size - 7, 8):
+            va = table.addr + offset
+            if library.pointer_at(va) != typeinfo:
+                continue
+            if library.pointer_at(va - 8) != 0:
+                continue
+            result["typeinfo"] = hex(typeinfo)
+            result["address_point"] = hex(va + 8)
+            result["labels"] = {str(i): n for i, n in
+                                label_slots(read_vtable(library, va + 8), unique).items()}
+            return result
+        result["typeinfo"] = hex(typeinfo)
+        result["note"] = "typeinfo found, but no primary vtable (offset-to-top == 0) points at it"
+        return result
+    result["note"] = "name string found, but no typeinfo object points at it"
+    return result
 
 
 def uses_x2(library: Library, va: int, instructions: int = 24):
@@ -345,8 +429,7 @@ def uses_x2(library: Library, va: int, instructions: int = 24):
     return verdict, listing
 
 
-def derive_reference_slot(library: Library, slots: list, labels: dict,
-                          disassemble: bool) -> dict:
+def derive_slot(library: Library, slots: list, labels: dict, disassemble: bool) -> dict:
     """Work out which slot is continueDestroyBlock, or explain why it cannot."""
     result = {
         "derived_slot": None,
@@ -366,6 +449,11 @@ def derive_reference_slot(library: Library, slots: list, labels: dict,
         result["reasoning"].append(
             "startDestroyBlock and stopDestroyBlock must both be labelled to bracket the "
             f"unknown slots (found start={start}, stop={stop}).")
+        return result
+    if stop <= start:
+        result["reasoning"].append(
+            f"stopDestroyBlock (slot {stop}) does not come after startDestroyBlock "
+            f"(slot {start}), so they do not bracket anything.")
         return result
 
     between = list(range(start + 1, stop))
@@ -419,45 +507,12 @@ def derive_reference_slot(library: Library, slots: list, labels: dict,
     return result
 
 
-def describe_inheritance(reference_slots: list, derived_slot: int,
-                         others: dict) -> dict:
-    """For each other type, is the derived slot inherited or overridden?"""
-    report = {}
-    reference_address = reference_slots[derived_slot]
-    for type_name, info in others.items():
-        slots = info["slots"]
-        if derived_slot >= len(slots):
-            report[type_name] = {
-                "status": "out-of-range",
-                "address": None,
-                "note": f"its vtable has only {len(slots)} slots",
-            }
-            continue
-        address = slots[derived_slot]
-        if address == reference_address:
-            report[type_name] = {
-                "status": "inherited",
-                "address": hex(address),
-                "note": "same address as GameMode's, so one hook covers both",
-            }
-        else:
-            report[type_name] = {
-                "status": "override",
-                "address": hex(address),
-                "note": "a distinct function; it needs its own hook",
-            }
-    return report
-
-
 def main() -> int:
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("library", type=Path, help="path to libminecraftpe.so")
     parser.add_argument("--source", type=Path, default=DEFAULT_SOURCE,
                         help="Signatures.cpp to read the anchor patterns from (default: %(default)s)")
-    parser.add_argument("--type", action="append", default=None, dest="types",
-                        help="mangled typeinfo name to inspect (repeatable); default: discover "
-                             "every *GameMode name in .rodata")
     parser.add_argument("--no-disasm", action="store_true",
                         help="skip the capstone out-parameter check")
     parser.add_argument("--json", type=Path, default=None, help="also write the report as JSON")
@@ -476,37 +531,19 @@ def main() -> int:
         print(f"error: {error}", file=sys.stderr)
         return 2
 
-    table = library.section(".data.rel.ro")
-    if table is None:
-        print("error: no .data.rel.ro section; cannot locate a vtable", file=sys.stderr)
-        return 2
-
     print(f"library : {arguments.library}")
     print(f"size    : {arguments.library.stat().st_size:,} bytes")
     print(f"sha256  : {sha256_file(arguments.library)}")
     if library.build_id:
         print(f"build-id: {library.build_id}")
-    print("pointer convention in .data.rel.ro: "
-          f"{'in-place addends' if not library.pointer_fixups else 'rela.dyn addends'}")
-
-    discovered = find_type_names(library)
-    # Accept either the mangled form ("8GameMode") or the bare class name
-    # ("GameMode"), since resolveVtableFunction() takes both.
-    type_names = arguments.types or sorted(discovered)
-    type_names = [
-        name if name in discovered
-        else next((mangled for mangled in discovered
-                   if mangled.split("?", 1)[-1].lstrip("0123456789") == name), name)
-        for name in type_names
-    ]
-    print(f"\ndiscovered typeinfo names: {sorted(discovered) or 'none'}")
-    if not type_names:
-        print("error: no GameMode/SurvivalMode typeinfo name found; pass --type explicitly",
-              file=sys.stderr)
-        return 1
+    print("pointer sections searched: "
+          + ", ".join(f"{s.name} ({s.size:,} B)" for s in library.pointer_sections))
+    print("pointer convention: "
+          f"{'in-place addends' if not library.pointer_fixups else 'rela.dyn addends present'}")
 
     print("\nresolving anchor patterns from the shipped Signatures.cpp ...")
     anchors = resolve_anchors(library, arguments.source)
+    unique = unique_addresses(anchors)
     for signature_id in ALL_ANCHOR_IDS:
         vas = anchors.get(signature_id, [])
         if len(vas) == 1:
@@ -518,56 +555,63 @@ def main() -> int:
                   f"{', '.join(hex(v) for v in vas)})")
 
     problems: list = []
-    inspected: dict = {}
+    notes: list = []
 
-    for type_name in type_names:
-        print(f"\n=== {type_name} ===")
-        name_va = discovered.get(type_name)
-        if name_va is None:
-            print("  typeinfo name string not found in .rodata")
-            problems.append(f"{type_name}: no typeinfo name string in .rodata")
+    # ---- locate both vtables from their anchors -------------------------
+    located = {}
+    for type_name, known in KNOWN_SLOTS.items():
+        print(f"\n=== locating {type_name}'s vtable from its anchors ===")
+        missing = [anchor for index, anchor in known.items() if anchor not in unique]
+        if missing:
+            problem = (f"{type_name}: cannot anchor a vtable because "
+                       f"{', '.join(missing)} did not resolve uniquely")
+            problems.append(problem)
+            print(f"  {problem}")
             continue
 
-        typeinfo_va = find_typeinfo(library, table, name_va)
-        if typeinfo_va is None:
-            print("  no typeinfo object references that name")
-            problems.append(f"{type_name}: no typeinfo object found")
+        candidates = locate_vtables(library, unique, known)
+        good = [entry for entry in candidates if entry["verified"]]
+        for entry in candidates:
+            status = "VERIFIED" if entry["verified"] else "rejected"
+            print(f"  candidate address point {hex(entry['address_point'])}: {status}")
+            for via in entry["found_via"]:
+                print(f"    found via {via}")
+            for mismatch in entry["mismatches"]:
+                print(f"    mismatch: {mismatch}")
+            if entry["verified"]:
+                for index, value in enumerate(entry["slots"]):
+                    if index in entry["labels"]:
+                        print(f"      [{index:>3}] {hex(value)}  <- {entry['labels'][index]}")
+        if not candidates:
+            problem = (f"{type_name}: no pointer slot in "
+                       f"{', '.join(s.name for s in library.pointer_sections)} holds "
+                       f"{known[12]}'s address, so no vtable contains it")
+            problems.append(problem)
+            print(f"  {problem}")
             continue
-
-        vtable = find_primary_vtable(library, table, typeinfo_va)
-        if vtable is None:
-            print("  no primary vtable (offset-to-top == 0) references that typeinfo")
-            problems.append(f"{type_name}: no primary vtable found")
+        if not good:
+            problem = (f"{type_name}: {len(candidates)} candidate table(s) found but none "
+                       "satisfied every known slot number")
+            problems.append(problem)
+            print(f"  {problem}")
             continue
+        if len(good) > 1:
+            notes.append(f"{type_name}: {len(good)} tables satisfied the anchors; using "
+                         f"{hex(good[0]['address_point'])}")
+            print(f"  note: {len(good)} tables verified; using the first")
+        located[type_name] = good[0]
+        print(f"  -> vtable at {hex(good[0]['address_point'])}, "
+              f"{len(good[0]['slots'])} code slots, anchors verified")
 
-        slots = read_vtable(library, vtable)
-        labels = label_slots(slots, anchors)
-        print(f"  typeinfo : {hex(typeinfo_va)}")
-        print(f"  vtable   : {hex(vtable)} ({len(slots)} code slots)")
-        for index, value in enumerate(slots):
-            if index in labels:
-                print(f"    [{index:>3}] {hex(value)}  <- {labels[index]}")
-
-        anchor_problems = check_anchors(labels, type_name)
-        problems.extend(anchor_problems)
-        for problem in anchor_problems:
-            print(f"  ANCHOR MISMATCH: {problem}")
-        if not anchor_problems and type_name in KNOWN_ANCHORS:
-            print("  anchors verified against the slots the C++ hardcodes")
-
-        inspected[type_name] = {"typeinfo": typeinfo_va, "vtable": vtable,
-                                "slots": slots, "labels": labels}
-
-    # The slot is derived from the reference type only; the others are then
-    # compared against it, which is what answers "does SurvivalMode override it".
+    # ---- derive the slot from the reference vtable ----------------------
     derivation = {"derived_slot": None, "confidence": "none", "reasoning": [], "candidates": []}
-    reference = inspected.get(REFERENCE_TYPE)
+    reference = located.get(REFERENCE_TYPE)
     if reference is None:
-        problems.append(f"{REFERENCE_TYPE}: could not be inspected, so no slot can be derived")
+        problems.append(f"{REFERENCE_TYPE}: no verified vtable, so no slot can be derived")
     else:
         print(f"\n=== deriving continueDestroyBlock from {REFERENCE_TYPE} ===")
-        derivation = derive_reference_slot(library, reference["slots"], reference["labels"],
-                                           not arguments.no_disasm)
+        derivation = derive_slot(library, reference["slots"], reference["labels"],
+                                 not arguments.no_disasm)
         for line in derivation["reasoning"]:
             print(f"  {line}")
         for candidate in derivation["candidates"]:
@@ -575,17 +619,69 @@ def main() -> int:
             verdict_text = "unknown (no capstone)" if verdict is None else (
                 "writes through x2" if verdict else "never touches x2")
             print(f"    candidate slot {candidate['slot']} @ {candidate['address']}: {verdict_text}")
-            for line in candidate.get("disassembly", [])[:12]:
+            for line in candidate.get("disassembly", [])[:16]:
                 print(f"      {line}")
 
-    others = {name: info for name, info in inspected.items() if name != REFERENCE_TYPE}
-    inheritance = {}
     derived_slot = derivation.get("derived_slot")
-    if reference is not None and derived_slot is not None and others:
+
+    # ---- is the subclass inheriting that address or overriding it? ------
+    inheritance = {}
+    subclass = located.get(SUBCLASS_TYPE)
+    if reference is not None and derived_slot is not None:
         print("\n=== inheritance at the derived slot ===")
-        inheritance = describe_inheritance(reference["slots"], derived_slot, others)
+        reference_address = reference["slots"][derived_slot]
+        if subclass is None:
+            inheritance[SUBCLASS_TYPE] = {
+                "status": "unknown",
+                "address": None,
+                "note": "its vtable could not be located, so inheritance cannot be decided",
+            }
+            notes.append(f"{SUBCLASS_TYPE}: vtable not located; treat the subclass as unknown "
+                         "and do not hook a second address on the strength of this report")
+        elif derived_slot >= len(subclass["slots"]):
+            inheritance[SUBCLASS_TYPE] = {
+                "status": "out-of-range",
+                "address": None,
+                "note": f"its vtable has only {len(subclass['slots'])} slots",
+            }
+        else:
+            address = subclass["slots"][derived_slot]
+            inheritance[SUBCLASS_TYPE] = {
+                "status": "inherited" if address == reference_address else "override",
+                "address": hex(address),
+                "note": ("same address as GameMode's, so one hook covers both"
+                         if address == reference_address
+                         else "a distinct function; it needs its own hook"),
+            }
         for type_name, info in inheritance.items():
-            print(f"  {type_name}: {info['status']} ({info['note']})")
+            print(f"  {type_name}: {info['status']} - {info['note']}"
+                  + (f" ({info['address']})" if info["address"] else ""))
+
+    # ---- RTTI route, reported as corroboration only ---------------------
+    rtti = {}
+    print("\n=== RTTI route (corroboration only; the derivation above does not need it) ===")
+    for type_name in KNOWN_SLOTS:
+        info = check_rtti(library, type_name, unique)
+        rtti[type_name] = info
+        occurrences = info["name_occurrences"]
+        print(f"  {type_name}: {len(occurrences)} occurrence(s) of the name string")
+        for occurrence in occurrences[:4]:
+            va = hex(occurrence["va"]) if occurrence["va"] is not None else "no VA"
+            print(f"    {va} in {occurrence['section']}, preceded by "
+                  f"{occurrence['preceded_by']!r} ({'bare' if occurrence['nul_before'] else 'prefixed'})")
+        if info["address_point"]:
+            print(f"    typeinfo {info['typeinfo']} -> vtable {info['address_point']}")
+            located_va = located.get(type_name, {}).get("address_point")
+            if located_va is not None:
+                agrees = int(info["address_point"], 16) == located_va
+                print(f"    {'agrees' if agrees else 'DISAGREES'} with the anchor-derived "
+                      f"vtable ({hex(located_va)})")
+                if not agrees:
+                    notes.append(f"{type_name}: the RTTI route points at a different table "
+                                 f"({info['address_point']}) than the anchors "
+                                 f"({hex(located_va)})")
+        elif info["note"]:
+            print(f"    not usable: {info['note']}")
 
     verified = not problems and derived_slot is not None
 
@@ -593,15 +689,16 @@ def main() -> int:
         "library": str(arguments.library),
         "sha256": sha256_file(arguments.library),
         "build_id": library.build_id,
+        "pointer_sections": [s.name for s in library.pointer_sections],
         "anchors": {k: [hex(v) for v in vs] for k, vs in anchors.items()},
         "types": {
             name: {
-                "typeinfo": hex(info["typeinfo"]),
-                "vtable": hex(info["vtable"]),
+                "address_point": hex(info["address_point"]),
                 "slot_count": len(info["slots"]),
                 "labels": {str(k): v for k, v in info["labels"].items()},
+                "found_via": info["found_via"],
             }
-            for name, info in inspected.items()
+            for name, info in located.items()
         },
         "derivation": {k: v for k, v in derivation.items() if k != "candidates"},
         "candidates": [
@@ -609,7 +706,13 @@ def main() -> int:
             for candidate in derivation["candidates"]
         ],
         "inheritance": inheritance,
+        "rtti": {
+            name: {k: v for k, v in info.items() if k != "name_occurrences"}
+            | {"name_occurrences": info["name_occurrences"][:4]}
+            for name, info in rtti.items()
+        },
         "problems": problems,
+        "notes": notes,
         "verified": verified,
         "paste": None,
     }
@@ -617,32 +720,43 @@ def main() -> int:
     print("\n" + "=" * 72)
     if not verified:
         print("NOT VERIFIED - nothing below may be pasted into Signatures.cpp.")
-        if problems:
-            print("A wrong vtable slot does not return a wrong value, it jumps into")
-            print("whatever sits there and takes the game down, so an unverified slot")
-            print("is worse than no slot at all.")
-            for problem in problems:
-                print(f"  - {problem}")
+        print("A wrong vtable slot does not return a wrong value, it jumps into")
+        print("whatever sits there and takes the game down, so an unverified slot")
+        print("is worse than no slot at all.")
+        for problem in problems:
+            print(f"  - {problem}")
         if not problems and derived_slot is None:
             print("The anchors verified, but continueDestroyBlock could not be derived.")
             print("Read the candidate list above and settle it by hand.")
+        # Dump the neighbourhood so the next report is actionable rather than a
+        # bare refusal: whatever the real layout is, it is in these lines.
+        for type_name, known in KNOWN_SLOTS.items():
+            anchor_id = known[12]
+            va = unique.get(anchor_id)
+            if va is None:
+                continue
+            print(f"\n  diagnostic: pointer slots holding {anchor_id} ({hex(va)})")
+            for slot in library.slots_holding(va)[:8]:
+                print(f"    {hex(slot['va'])} in {slot['section']} ({slot['via']}), "
+                      "neighbourhood:")
+                for delta in range(-4, 5):
+                    neighbour = library.pointer_at(slot["va"] + delta * 8)
+                    if neighbour is None:
+                        continue
+                    kind = "code" if library.is_code(neighbour) else "data"
+                    owner = next((key for key, value in unique.items() if value == neighbour), "")
+                    print(f"      [{delta:+d}] {hex(neighbour)} {kind}"
+                          + (f"  <- {owner}" if owner else ""))
     else:
         print(f"continueDestroyBlock is {REFERENCE_TYPE} vtable slot {derived_slot} "
               f"({derivation['confidence']} confidence).")
-        survival = inheritance.get("12SurvivalMode", {})
-        overridden = survival.get("status") == "override"
+        overridden = inheritance.get(SUBCLASS_TYPE, {}).get("status") == "override"
 
         print("\nPaste into include/bedrocktools/sdk/offsets/Core.hpp, namespace VTable:")
         print()
         print(f"inline constexpr std::size_t GameModeContinueDestroyBlock = {derived_slot};")
         if overridden:
-            survival_slot = None
-            survival_info = inspected.get("12SurvivalMode")
-            if survival_info and derived_slot < len(survival_info["slots"]):
-                # The slot INDEX is the same; only the address differs, because
-                # the two vtables share a declaration order.
-                survival_slot = derived_slot
-            print(f"inline constexpr std::size_t SurvivalModeContinueDestroyBlock = {survival_slot};")
+            print(f"inline constexpr std::size_t SurvivalModeContinueDestroyBlock = {derived_slot};")
         print()
         print("Paste into src/core/memory/Signatures.cpp, replacing the two inert entries:")
         print()
@@ -657,13 +771,24 @@ def main() -> int:
             print("    // the shared address twice would chain two detours over the same")
             print("    // instructions. Click Limiter covers both through the GameMode hook.")
         print()
+        if not rtti.get(REFERENCE_TYPE, {}).get("address_point"):
+            print("WARNING: the RTTI route did not resolve for this build, so the runtime")
+            print("resolveVtableFunction() call the paste above relies on may return 0.")
+            print("The slot number is still correct; report this back before wiring it up,")
+            print("because the module may need to reach the address by scanning for the")
+            print("startDestroyBlock pointer instead of through the typeinfo name.")
+            print()
         print("Then re-run scripts/verify_signatures.py on the same library, and ship the")
         print("result only for a build listed in include/bedrocktools/sdk/GameBuild.hpp.")
 
         report["paste"] = {
             "GameModeContinueDestroyBlock": derived_slot,
             "SurvivalModeContinueDestroyBlock": derived_slot if overridden else None,
+            "rtti_route_usable": bool(rtti.get(REFERENCE_TYPE, {}).get("address_point")),
         }
+
+    for note in notes:
+        print(f"\nnote: {note}")
 
     if arguments.json:
         arguments.json.write_text(json.dumps(report, indent=2), encoding="utf-8")
