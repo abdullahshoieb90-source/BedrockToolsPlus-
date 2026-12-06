@@ -91,6 +91,27 @@ void testLookDirection() {
     const Vec3 back = perspectiveForward(south, 1);
     check(near(back.z, 1.0f), "third person back keeps the view");
     check(near(perspectiveForward(south, 0).z, 1.0f), "first person keeps the view");
+
+    std::printf("viewDirection\n");
+    Vec3 view{};
+    check(viewDirection(Vec3{0.0f, 64.0f, 0.0f}, Vec3{0.0f, 64.0f, 10.0f}, view) && near(view.x, 0.0f) &&
+              near(view.y, 0.0f) && near(view.z, 1.0f),
+          "a target straight ahead gives the +Z view vector");
+    check(viewDirection(Vec3{0.0f, 64.0f, 0.0f}, Vec3{-4.0f, 68.0f, 0.0f}, view) && near(view.x, -0.7071f) &&
+              near(view.y, 0.7071f) && near(view.z, 0.0f),
+          "a target up and to the west gives a unit vector towards it");
+    check(near(length(view), 1.0f), "the view vector is a unit vector");
+    check(viewDirection(Vec3{0.0f, 64.0f, 0.0f}, Vec3{0.0f, 64.0f, -3.0f}, view) && near(view.z, -1.0f),
+          "a target behind the camera reverses the view");
+    Vec3 untouched{9.0f, 9.0f, 9.0f};
+    check(!viewDirection(Vec3{0.0f, 64.0f, 0.0f}, Vec3{0.0f, 64.0f, 0.0f}, untouched) && near(untouched.x, 9.0f),
+          "a target on the camera itself has no direction and is left untouched");
+    check(!viewDirection(Vec3{0.0f, 64.0f, 0.0f}, Vec3{0.0f, 64.0f, 1e-4f}, untouched),
+          "a target closer than a millimetre has no direction");
+    check(!viewDirection(Vec3{0.0f, 64.0f, 0.0f}, Vec3{NAN, 64.0f, 1.0f}, untouched),
+          "a target that is not a number has no direction");
+    check(!viewDirection(Vec3{0.0f, 64.0f, 0.0f}, Vec3{0.0f, INFINITY, 1.0f}, untouched),
+          "an infinite target has no direction");
 }
 
 void testFrustumAngles() {

@@ -142,13 +142,20 @@ struct FakeScene {
     void setCamera(float x, float y, float z) {
         const bedrocktools::sdk::Vec3 position{x, y, z};
         playerRenderer.set(off::LevelRendererPlayer::mCamPos, position);
+        // Unless a test says otherwise the camera looks along +Z.
+        setLookTarget(x, y, z + 1.0f);
+    }
+
+    void setLookTarget(float x, float y, float z) {
+        const bedrocktools::sdk::Vec3 target{x, y, z};
+        playerRenderer.set(off::LevelRendererPlayer::mCamTarget, target);
     }
 };
 
 int g_originalCalls = 0;
 void* g_lastActor = nullptr;
 
-void countingOriginal(void*, void*, void* actor, void*, void*, bool) {
+void countingOriginal(void*, void*, void* actor, const void*, const void*, const void*, bool) {
     ++g_originalCalls;
     g_lastActor = actor;
 }
@@ -210,7 +217,7 @@ bool fakeIsSolid(void*, const bedrocktools::sdk::BlockPos& pos) {
 bool renders(void* actor) {
     g_originalCalls = 0;
     g_lastActor = nullptr;
-    dispatcherRenderDetour(nullptr, nullptr, actor, nullptr, nullptr, false);
+    dispatcherRenderDetour(nullptr, nullptr, actor, nullptr, nullptr, nullptr, false);
     return g_originalCalls == 1 && g_lastActor == actor;
 }
 
@@ -267,7 +274,7 @@ int main() {
     std::printf("frustum and distance\n");
     module.setMasterEnabled(true);
     check(module.enabled, "the module enables");
-    check(renders(behind->ptr()), "the frustum test waits until the camera perspective is known");
+    check(!renders(behind->ptr()), "the camera's look target makes the frustum reliable from the first frame");
     check(getPerspectiveDetour(nullptr) == 0, "the perspective detour reports first person by default");
     check(renders(ahead->ptr()), "an actor straight ahead is drawn");
     check(!renders(behind->ptr()), "an actor behind the camera is skipped");
@@ -276,8 +283,8 @@ int main() {
     check(renders(otherPlayer->ptr()), "another player beyond the limit is drawn by default");
 
     renderLevelDetour(scene.renderer.data(), nullptr, nullptr);
-    check(module.culledLastFrame() == 2, "the per-frame culled counter rolls over on the next frame");
-    check(module.drawnLastFrame() == 5, "the per-frame drawn counter rolls over on the next frame");
+    check(module.culledLastFrame() == 3, "the per-frame culled counter rolls over on the next frame");
+    check(module.drawnLastFrame() == 4, "the per-frame drawn counter rolls over on the next frame");
 
     std::printf("fail-open rules\n");
     auto broken = makeActor(0.0f, 64.0f, -30.0f);
@@ -308,17 +315,37 @@ int main() {
     check(renders(behind->ptr()), "the entity-culling master switch turns everything off");
     module.loadConfig(configWith(true, true, 128, false, false));
 
-    std::printf("perspective and field of view\n");
+    std::printf("camera look target, perspective and field of view\n");
+    // With a look target the camera's own direction wins, whatever the
+    // player's rotation and the perspective say.
+    scene.setLookTarget(0.0f, 64.0f, -1.0f); // the camera looks back along -Z
+    check(!renders(ahead->ptr()), "the camera's look target decides the view direction");
+    check(renders(behind->ptr()), "what the camera looks at is drawn");
+    // A look target on the camera itself has no direction: the module falls
+    // back to the player's rotation, and waits for the perspective.
+    scene.setLookTarget(0.0f, 64.0f, 0.0f);
+    g_perspectiveKnown.store(false, std::memory_order_relaxed);
+    check(renders(behind->ptr()), "without a look direction the frustum waits for the perspective");
     g_getPerspectiveOriginal = [](void*) { return 2; }; // third person front
     check(getPerspectiveDetour(nullptr) == 2, "the perspective detour reports the game's value");
     check(!renders(ahead->ptr()), "the third-person-front view looks the other way");
     check(renders(behind->ptr()), "the actor behind the player is in view from the front");
     g_getPerspectiveOriginal = [](void*) { return 0; };
     check(getPerspectiveDetour(nullptr) == 0, "the perspective detour returns the game's value");
+    scene.setLookTarget(0.0f, 64.0f, 1.0f);
     check(getFovDetour(nullptr, 0.0f, true) == 70.0f, "the FOV detour falls back to 70 without an original");
     g_getFovOriginal = [](void*, float, bool) { return 110.0f; };
     check(getFovDetour(nullptr, 0.0f, true) == 110.0f, "the FOV detour returns the game's value");
     check(renders(ahead->ptr()), "an actor ahead is still drawn with the widest FOV");
+    g_getFovOriginal = [](void*, float, bool applyEffects) { return applyEffects ? 90.0f : 60.0f; };
+    check(getFovDetour(nullptr, 0.0f, false) == 60.0f && g_fovDegrees.load(std::memory_order_relaxed) == 60.0f &&
+              g_fovKnown.load(std::memory_order_relaxed),
+          "the per-frame call without effects also teaches the module the field of view");
+    g_getFovOriginal = [](void*, float, bool) { return NAN; };
+    check(getFovDetour(nullptr, 0.0f, false) != getFovDetour(nullptr, 0.0f, false) &&
+              g_fovDegrees.load(std::memory_order_relaxed) == 60.0f,
+          "a field of view that is not a number is ignored");
+    g_getFovOriginal = [](void*, float, bool) { return 110.0f; };
 
     std::printf("occlusion\n");
     g_wallEnabled = true;
@@ -348,6 +375,18 @@ int main() {
     budgetConfig["entityCullingBudget"] = 0;
     module.loadConfig(budgetConfig);
     check(renders(mid->ptr()), "a budget of 0 means no limit");
+
+    std::printf("frame bookkeeping\n");
+    budgetConfig["entityCullingBudget"] = 1;
+    module.loadConfig(budgetConfig);
+    renderLevelDetour(scene.renderer.data(), nullptr, nullptr);
+    check(renders(mid->ptr()), "a new frame lets the first actor through");
+    check(!renders(distant->ptr()), "the budget culls the next distant actor of the frame");
+    g_lastRollMillis.store(0, std::memory_order_relaxed); // as if the render hook never ran
+    module.onFrame();
+    check(renders(distant->ptr()), "the frame event starts a new frame when the render hook did not");
+    budgetConfig["entityCullingBudget"] = 0;
+    module.loadConfig(budgetConfig);
 
     std::printf("adaptive quality\n");
     module.loadConfig(configWith(true, true, 512, false, false));
