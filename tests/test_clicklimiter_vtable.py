@@ -122,12 +122,14 @@ class Fixture:
         return self.addresses[label]
 
     def build(self, survival_inherits=True, use_item_slot=12, attack_slot=16,
-              relative_addends=False):
+              relative_addends=False, padding_slots=0):
         """Assemble the image.
 
         `survival_inherits` points SurvivalMode's continueDestroyBlock at
         GameMode's address (one hook covers both) or at its own (two needed).
         `use_item_slot` / `attack_slot` let a test break the anchors on purpose.
+        `padding_slots` grows .data.rel.ro with filler pointers, standing in for
+        the tens of megabytes a real 342 MB library carries there.
         """
         if survival_inherits:
             self.addresses["svContinueDestroyBlock"] = self.addresses["continueDestroyBlock"]
@@ -151,6 +153,10 @@ class Fixture:
         slots_by_type = {"8GameMode": game_order, "12SurvivalMode": survival_order}
 
         relro = bytearray()
+        if padding_slots:
+            # Filler that points at code but matches no anchor, so it neither
+            # labels a slot nor stops a vtable read early.
+            relro.extend(struct.pack("<Q", TEXT_ADDR + 4) * padding_slots)
         for type_name in ("8GameMode", "12SurvivalMode"):
             typeinfo_va = RELRO_ADDR + len(relro)
             relro.extend(struct.pack("<Q", TEXT_ADDR))       # __class_type_info vtable
@@ -443,6 +449,42 @@ class FindClickLimiterVtableTest(unittest.TestCase):
         self.assertIsNotNone(library.pointer_at(zero_va))
         # An unmapped address is still distinguishable from a zero slot.
         self.assertIsNone(library.pointer_at(0xDEADBEEF000))
+
+    def test_the_scan_does_not_scale_with_the_pointer_section_size(self):
+        # A real 342 MB library carries tens of megabytes in .data.rel.ro. The
+        # first version of this script walked that section in Python, calling
+        # pointer_at (itself a linear scan of the section table) per slot, which
+        # is the difference between a Colab run finishing in seconds and never
+        # finishing at all. Counting the calls proves the work is bounded by the
+        # number of vtable CANDIDATES, not by the size of the section.
+        counts = []
+        for padding in (50_000, 200_000):
+            fixture = Fixture()
+            library = vtable_script.Library(fixture.build(padding_slots=padding))
+            unique = vtable_script.unique_addresses(
+                vtable_script.resolve_anchors(library, SOURCE))
+            calls = [0]
+            original = vtable_script.Library.pointer_at
+
+            def counting(self, va, _original=original, _calls=calls):
+                _calls[0] += 1
+                return _original(self, va)
+
+            vtable_script.Library.pointer_at = counting
+            try:
+                for known in vtable_script.KNOWN_SLOTS.values():
+                    vtable_script.locate_vtables(library, unique, known)
+                for type_name in vtable_script.KNOWN_SLOTS:
+                    vtable_script.check_rtti(library, type_name, unique)
+            finally:
+                vtable_script.Library.pointer_at = original
+            counts.append(calls[0])
+
+        small, large = counts
+        # Four times the padding must not meaningfully change the work done.
+        self.assertLess(small, 20_000, f"pointer_at called {small} times on the small section")
+        self.assertLess(large - small, 20_000,
+                        f"work scaled with the section: {small} -> {large} calls")
 
     def test_locate_vtables_rejects_a_table_that_only_half_matches(self):
         library = vtable_script.Library(self.image)

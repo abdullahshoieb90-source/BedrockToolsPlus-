@@ -56,6 +56,7 @@ did not (nothing may be pasted), and 2 for usage or input errors.
 from __future__ import annotations
 
 import argparse
+import bisect
 import json
 import re
 import struct
@@ -137,9 +138,39 @@ class Library:
         if not self.executable:
             raise ValueError("no executable sections; is this really a .so?")
         self.pointer_fixups = self._read_relative_addends()
+        # Reverse index, so a .rela.dyn build with millions of addends does not
+        # turn every value lookup into a full pass over them.
+        self.fixups_by_value: dict = {}
+        for va, addend in self.pointer_fixups.items():
+            if va % 8 == 0:
+                self.fixups_by_value.setdefault(addend, []).append(va)
         self.pointer_sections = self._select_pointer_sections()
+        self._blobs: dict = {}
+        self._index_sections()
 
     # -- sections ---------------------------------------------------------
+
+    def _index_sections(self) -> None:
+        """Sort the sections by address and by file offset for bisect lookups.
+
+        A 342 MB library resolves tens of thousands of addresses; a linear scan
+        of the section table for each one turns a seconds-long scan into an
+        hours-long one.
+        """
+        sized = [s for s in self.sections if s.size]
+        self._by_va = sorted(((s.addr, s.addr + s.size, s) for s in sized))
+        self._va_keys = [entry[0] for entry in self._by_va]
+        self._by_offset = sorted(((s.offset, s.offset + s.size, s) for s in sized))
+        self._offset_keys = [entry[0] for entry in self._by_offset]
+
+    def blob(self, section):
+        """The section's bytes, copied once and reused."""
+        cached = self._blobs.get(section.name)
+        if cached is None:
+            cached = self._blobs[section.name] = self.data[
+                section.offset:section.offset + section.size]
+        return cached
+
 
     def _select_pointer_sections(self) -> list:
         named = []
@@ -159,22 +190,22 @@ class Library:
         return None
 
     def section_of_offset(self, offset: int):
-        for section in self.sections:
-            if section.size and section.offset <= offset < section.offset + section.size:
-                return section
-        return None
+        index = bisect.bisect_right(self._offset_keys, offset) - 1
+        if index < 0:
+            return None
+        start, end, section = self._by_offset[index]
+        return section if start <= offset < end else None
 
     def va_to_offset(self, va: int):
-        for section in self.sections:
-            if section.size and section.addr <= va < section.addr + section.size:
-                return section.offset + (va - section.addr)
-        return None
+        index = bisect.bisect_right(self._va_keys, va) - 1
+        if index < 0:
+            return None
+        start, end, section = self._by_va[index]
+        return section.offset + (va - start) if start <= va < end else None
 
     def offset_to_va(self, offset: int):
-        for section in self.sections:
-            if section.size and section.offset <= offset < section.offset + section.size:
-                return section.addr + (offset - section.offset)
-        return None
+        section = self.section_of_offset(offset)
+        return section.addr + (offset - section.offset) if section else None
 
     def is_code(self, va: int) -> bool:
         return any(s.addr <= va < s.addr + s.size for s in self.executable)
@@ -229,20 +260,22 @@ class Library:
         found = []
         needle = struct.pack("<Q", value)
         for section in self.pointer_sections:
-            blob = self.data[section.offset:section.offset + section.size]
+            blob = self.blob(section)
             position = blob.find(needle)
             while position != -1 and len(found) < limit:
                 va = section.addr + position
                 if va % 8 == 0:
                     found.append({"va": va, "section": section.name, "via": "in-place"})
                 position = blob.find(needle, position + 1)
-        if self.pointer_fixups:
-            for va, addend in self.pointer_fixups.items():
-                if addend == value and va % 8 == 0 and len(found) < limit:
-                    if not any(entry["va"] == va for entry in found):
-                        section = self.section_of_offset(self.va_to_offset(va) or -1)
-                        found.append({"va": va, "section": section.name if section else "?",
-                                      "via": "rela.dyn"})
+        for va in self.fixups_by_value.get(value, ()):
+            if len(found) >= limit:
+                break
+            if any(entry["va"] == va for entry in found):
+                continue
+            offset = self.va_to_offset(va)
+            section = self.section_of_offset(offset) if offset is not None else None
+            found.append({"va": va, "section": section.name if section else "?",
+                          "via": "rela.dyn"})
         return sorted(found, key=lambda entry: entry["va"])
 
     def find_string(self, name: str, limit: int = 8) -> list:
@@ -371,28 +404,27 @@ def check_rtti(library: Library, type_name: str, unique: dict) -> dict:
         name_va = occurrence["va"]
         if name_va is None:
             continue
-        # findTypeInfo(): the __type_info object whose name pointer is name_va.
+        # findTypeInfo(): the __type_info object whose name pointer is name_va,
+        # i.e. the slot holding it minus one. slots_holding searches the packed
+        # bytes at C speed; walking the section in Python would take hours on a
+        # table this size.
         typeinfo = None
-        for offset in range(8, table.size - 7, 8):
-            va = table.addr + offset
-            value = library.pointer_at(va)
-            if value == name_va:
-                typeinfo = va - 8
+        for slot in library.slots_holding(name_va):
+            if table.addr <= slot["va"] < table.addr + table.size:
+                typeinfo = slot["va"] - 8
                 break
         if typeinfo is None:
             continue
         # findPrimaryVtableSlot(): a slot holding that typeinfo, preceded by a
         # zero offset-to-top; the address point is the next slot.
-        for offset in range(8, table.size - 7, 8):
-            va = table.addr + offset
-            if library.pointer_at(va) != typeinfo:
+        for slot in library.slots_holding(typeinfo):
+            if library.pointer_at(slot["va"] - 8) != 0:
                 continue
-            if library.pointer_at(va - 8) != 0:
-                continue
+            address_point = slot["va"] + 8
             result["typeinfo"] = hex(typeinfo)
-            result["address_point"] = hex(va + 8)
+            result["address_point"] = hex(address_point)
             result["labels"] = {str(i): n for i, n in
-                                label_slots(read_vtable(library, va + 8), unique).items()}
+                                label_slots(read_vtable(library, address_point), unique).items()}
             return result
         result["typeinfo"] = hex(typeinfo)
         result["note"] = "typeinfo found, but no primary vtable (offset-to-top == 0) points at it"
