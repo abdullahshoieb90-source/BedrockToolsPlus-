@@ -194,6 +194,15 @@ That slot is deliberately still inert in `src/core/memory/Signatures.cpp`. A wro
 
 Until then the **Hold Break Cps** slider is saved and shown but has no effect, and the Break budget still limits every *new* break you start.
 
+### Relationship to upstream's CPS Limiter
+
+The upstream project this fork synchronizes offsets from, [QYCottage/BedrockTools](https://github.com/QYCottage/BedrockTools), ships its own `CpsLimiterModule` ("CPS Limiter", *limits left and right mouse clicks before they reach Minecraft*). Like the rest of the upstream modules it is **not** included in this fork, and Click Limiter is not a port of it — the two work at different levels:
+
+- Upstream limits **mouse buttons**, by returning `true` from `Module::onMouseEvent`. `Runtime::wireEvents()` turns that into a cancelled `MouseInputEvent`, which the preloader's mouse callback returns as *consumed* — and a consumed mouse event is suppressed for the whole game, **menus and UI included**. It also cannot tell attacking a mob from breaking a block, because both are the left button.
+- Click Limiter limits **game actions**, one level down at the `GameMode` detours, so only presses that would actually do something in the world are paced. UI input never reaches those detours and is therefore never affected, and attack / use / break get separate budgets because they are different actions rather than two mouse buttons.
+
+If upstream modules are ever synced into this fork, do not enable both: they would pace the same click twice, and the button-level one would still swallow UI clicks.
+
 ### Game builds
 
 The three click budgets need no field offsets and no vtable slots — they sit on the same byte-pattern-resolved functions the rest of the mod already hooks — so they work on every build the pack supports. Only the hold-to-break path above is build-specific, which is why it is the part that stays off until it has been read from a concrete library.
