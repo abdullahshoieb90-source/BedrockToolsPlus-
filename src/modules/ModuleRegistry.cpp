@@ -39,6 +39,7 @@
 #include "hud/inventoryhud.hpp"
 #include "hud/armorhud.hpp"
 #include "hud/paperdoll.hpp"
+#include "player/emote.hpp"
 #endif
 #if !defined(BEDROCKTOOLS_TRAJECTORY_ONLY) && !defined(BEDROCKTOOLS_ITEMHIGHLIGHTER_ONLY) && !defined(BEDROCKTOOLS_AUTOBOW_ONLY) && !defined(BEDROCKTOOLS_BETTERF3_ONLY) && !defined(BEDROCKTOOLS_IMMERSIVEPORTALS_ONLY) && !defined(BEDROCKTOOLS_AUTOARMOR_ONLY) && !defined(BEDROCKTOOLS_CHESTSTEALER_ONLY)
 #include "performance/sodium.hpp"
@@ -114,6 +115,7 @@ void registerAllModules() {
     registry.emplace<DamageCircleModule>();
     registry.emplace<HitRangeModule>();
     registry.emplace<PhysicsCapeModule>();
+    registry.emplace<EmoteModule>();
     registry.emplace<SodiumModule>();
 #ifdef BEDROCKTOOLS_CHEST_DIAGNOSTICS
     registry.emplace<ChestDiagnosticsModule>();
