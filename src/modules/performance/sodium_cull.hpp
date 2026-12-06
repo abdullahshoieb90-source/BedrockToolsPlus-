@@ -156,6 +156,20 @@ inline Vec3 perspectiveForward(const Vec3& look, int perspective) {
     return look;
 }
 
+// The direction a camera at `position` looks in when it aims at `target`.
+// This is the vector LevelRenderer::renderLevel itself derives from the
+// camera position and the point the camera looks at, so it is right in every
+// perspective (first person, third person back and third person front) and
+// does not depend on the player's rotation. Returns false when the two
+// points are too close together to define a direction.
+inline bool viewDirection(const Vec3& position, const Vec3& target, Vec3& out) {
+    const Vec3 d = sub(target, position);
+    const float len = length(d);
+    if (!std::isfinite(len) || len < 1e-3f) return false;
+    out = Vec3{d.x / len, d.y / len, d.z / len};
+    return true;
+}
+
 // Vertical and horizontal half-angles (radians) for a reported field of view.
 // An unknown or nonsensical value falls back to the widest setting so the
 // frustum can only ever be too wide, never too narrow.

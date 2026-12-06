@@ -19,6 +19,17 @@
 #include <thread>
 #include <vector>
 
+// Diagnostics for logcat. They are compiled out on the host, where the
+// module's tests run.
+#if defined(__ANDROID__)
+#include <android/log.h>
+#define SODIUM_LOG(...) __android_log_print(ANDROID_LOG_INFO, "Sodium", __VA_ARGS__)
+#else
+// Host builds (the module's unit tests) only need the arguments to count as
+// used, so they are named in an unevaluated expression.
+#define SODIUM_LOG(...) ((void)sizeof((__VA_ARGS__, 0)))
+#endif
+
 // The culling itself lives in sodium_cull.hpp, the frame pacing and adaptive
 // quality in sodium_adaptive.hpp and the particle thinning in
 // sodium_particles.hpp (all pure, host-tested). This file only reads the game
@@ -34,10 +45,13 @@ using bedrocktools::sdk::Vec2;
 using bedrocktools::sdk::Vec3;
 namespace mem = bedrocktools::memory;
 
-// ActorRenderDispatcher::render(dispatcher, renderContext, actor, a3, a4,
-// flag). The resolved address is the argument-shuffling thunk every caller
-// goes through; it returns void, so skipping an actor is an early return.
-using DispatcherRenderFn = void (*)(void*, void*, void*, void*, void*, bool);
+// ActorRenderDispatcher::render(dispatcher, renderContext, actor, origin,
+// renderOffset, extra, flag). The resolved address is the function body every
+// overload of render() ends up in: the world's entity pass calls the
+// four-argument overload, which calls this function directly, while the
+// player, skull and book renderers go through a five-argument thunk that
+// branches into it. It returns void, so skipping an actor is an early return.
+using DispatcherRenderFn = void (*)(void*, void*, void*, const void*, const void*, const void*, bool);
 using RenderLevelFn = void (*)(void*, void*, void*);
 using GetFovFn = float (*)(void*, float, bool);
 using GetPerspectiveFn = int (*)(void*);
@@ -58,7 +72,6 @@ ActorIsPlayerFn g_actorIsPlayer = nullptr;
 IsSolidBlockingBlockFn g_isSolidBlockingBlock = nullptr;
 ParticleEngineRenderFn g_particleEngineRenderOriginal = nullptr;
 ParticleSystemRenderFn g_particleSystemRenderOriginal = nullptr;
-bool g_renderLevelHooked = false;
 
 // Voxel lookups the occlusion test may spend per rendered frame.
 constexpr int kRayBudgetPerFrame = 4096;
@@ -96,6 +109,10 @@ std::atomic<std::uint32_t> g_culledThisFrame{0};
 std::atomic<std::uint32_t> g_drawnThisFrame{0};
 std::atomic<std::uint32_t> g_culledLastFrame{0};
 std::atomic<std::uint32_t> g_drawnLastFrame{0};
+// When the counters last rolled over, and when logcat was last told how the
+// module is doing (steady clock milliseconds).
+std::atomic<std::uint64_t> g_lastRollMillis{0};
+std::atomic<std::uint64_t> g_lastLogMillis{0};
 
 bool isValidPtr(const void* pointer) {
     return reinterpret_cast<std::uintptr_t>(pointer) >= 0x1000;
@@ -175,24 +192,27 @@ bool isPlayerActor(const void* actor) {
 struct CameraState {
     sodium::Camera camera;
     bool valid = false;
-    // False while the camera perspective has never been observed. The view
-    // vector is then only a guess (a third-person-front camera looks the
-    // opposite way), so the frustum test is skipped rather than trusted.
+    // False while the view direction is only a guess: the camera's look
+    // target could not be read and the camera perspective has never been
+    // observed (a third-person-front camera looks the opposite way), so the
+    // frustum test is skipped rather than trusted.
     bool frustumReliable = false;
 };
 
-// Camera position: LevelRenderer::mLevelRendererPlayer -> mCamPos, the same
-// field LevelRenderer::renderLevel itself reads. View direction: the local
-// player's rotation (reversed in the third-person-front view). Field of
-// view: whatever Options/GetFov last reported, widened by safety margins in
+// Camera position and view direction: LevelRenderer::mLevelRendererPlayer ->
+// mCamPos and mCamTarget, the two fields LevelRenderer::renderLevel itself
+// turns into the view vector. That direction is right in every perspective.
+// Without a usable look target the local player's rotation is used instead
+// (reversed in the third-person-front view). Field of view: whatever
+// Options/GetFov last reported, widened by safety margins in
 // sodium::frustumHalfAngles.
 bool resolveCamera(CameraState& out, void* localPlayer) {
     if (!isValidPtr(localPlayer)) return false;
 
     void* renderer = g_levelRenderer.load(std::memory_order_relaxed);
-    if (!isValidPtr(renderer) && !g_renderLevelHooked) {
-        // The render hook could not be installed: ask the runtime for the
-        // ClientInstance once and keep it.
+    if (!isValidPtr(renderer)) {
+        // The render hook has not run (or could not be installed): ask the
+        // runtime for the ClientInstance once and keep it.
         static std::atomic<bedrocktools::sdk::ClientInstance*> cachedClient{nullptr};
         auto* client = cachedClient.load(std::memory_order_relaxed);
         if (!isValidPtr(client)) {
@@ -213,18 +233,31 @@ bool resolveCamera(CameraState& out, void* localPlayer) {
     const sodium::Vec3 eye{cameraPosition.x, cameraPosition.y, cameraPosition.z};
     if (!sodium::isFinite(eye)) return false;
 
-    void* rotation = nullptr;
-    if (!readField(localPlayer, off::Actor::mActorRotationComponent, rotation) || !isValidPtr(rotation)) return false;
-    Vec2 rotationValue{};
-    if (!readField(rotation, 0, rotationValue)) return false;
-    if (!std::isfinite(rotationValue.x) || !std::isfinite(rotationValue.y)) return false;
+    sodium::Vec3 forward{};
+    bool haveForward = false;
+    Vec3 cameraTarget{};
+    if (readField(playerRenderer, off::LevelRendererPlayer::mCamTarget, cameraTarget)) {
+        const sodium::Vec3 target{cameraTarget.x, cameraTarget.y, cameraTarget.z};
+        haveForward = sodium::viewDirection(eye, target, forward);
+    }
+    if (haveForward) {
+        out.frustumReliable = true;
+    } else {
+        void* rotation = nullptr;
+        if (!readField(localPlayer, off::Actor::mActorRotationComponent, rotation) || !isValidPtr(rotation)) return false;
+        Vec2 rotationValue{};
+        if (!readField(rotation, 0, rotationValue)) return false;
+        if (!std::isfinite(rotationValue.x) || !std::isfinite(rotationValue.y)) return false;
 
-    const bool perspectiveKnown = g_perspectiveKnown.load(std::memory_order_relaxed);
-    const int perspective = perspectiveKnown ? g_perspective.load(std::memory_order_relaxed) : 0;
-    const sodium::Vec3 look = sodium::lookDirection(rotationValue.y, rotationValue.x);
+        const bool perspectiveKnown = g_perspectiveKnown.load(std::memory_order_relaxed);
+        const int perspective = perspectiveKnown ? g_perspective.load(std::memory_order_relaxed) : 0;
+        const sodium::Vec3 look = sodium::lookDirection(rotationValue.y, rotationValue.x);
+        forward = sodium::perspectiveForward(look, perspective);
+        out.frustumReliable = perspectiveKnown;
+    }
+
     out.camera.position = eye;
-    out.camera.forward = sodium::perspectiveForward(look, perspective);
-    out.frustumReliable = perspectiveKnown;
+    out.camera.forward = forward;
     const float fov = g_fovKnown.load(std::memory_order_relaxed) ? g_fovDegrees.load(std::memory_order_relaxed)
                                                                  : sodium::kUnknownFovDegrees;
     sodium::frustumHalfAngles(fov, out.camera.verticalHalfFov, out.camera.horizontalHalfFov);
@@ -405,22 +438,37 @@ void particleSystemRenderDetour(void* list, void* levelRenderer, void* context, 
 }
 
 // --- Hooks -----------------------------------------------------------------
-void dispatcherRenderDetour(void* dispatcher, void* renderContext, void* actor, void* a3, void* a4, bool flag) {
+void dispatcherRenderDetour(void* dispatcher, void* renderContext, void* actor, const void* origin,
+                            const void* renderOffset, const void* extra, bool flag) {
     if (g_cullingActive.load(std::memory_order_relaxed) && shouldSkipActor(actor)) {
         g_culledThisFrame.fetch_add(1, std::memory_order_relaxed);
         return;
     }
     g_drawnThisFrame.fetch_add(1, std::memory_order_relaxed);
-    if (g_renderOriginal) g_renderOriginal(dispatcher, renderContext, actor, a3, a4, flag);
+    if (g_renderOriginal) g_renderOriginal(dispatcher, renderContext, actor, origin, renderOffset, extra, flag);
+}
+
+// Milliseconds on the steady clock, for the frame bookkeeping only.
+std::uint64_t steadyMillis() {
+    return static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+}
+
+// Starts a new frame for the counters: what the last frame culled and drew
+// becomes visible to the menu and the budget starts over.
+void rollFrameCounters() {
+    g_frameId.fetch_add(1, std::memory_order_relaxed);
+    g_culledLastFrame.store(g_culledThisFrame.exchange(0, std::memory_order_relaxed), std::memory_order_relaxed);
+    g_drawnLastFrame.store(g_drawnThisFrame.exchange(0, std::memory_order_relaxed), std::memory_order_relaxed);
+    g_lastRollMillis.store(steadyMillis(), std::memory_order_relaxed);
 }
 
 // LevelRenderer::renderLevel: remembers the renderer for the frame and rolls
 // the per-frame counters over before the entity pass starts.
 void renderLevelDetour(void* levelRenderer, void* screenContext, void* a3) {
     g_levelRenderer.store(levelRenderer, std::memory_order_relaxed);
-    g_frameId.fetch_add(1, std::memory_order_relaxed);
-    g_culledLastFrame.store(g_culledThisFrame.exchange(0, std::memory_order_relaxed), std::memory_order_relaxed);
-    g_drawnLastFrame.store(g_drawnThisFrame.exchange(0, std::memory_order_relaxed), std::memory_order_relaxed);
+    rollFrameCounters();
     if (g_renderLevelOriginal) g_renderLevelOriginal(levelRenderer, screenContext, a3);
 }
 
@@ -428,7 +476,10 @@ void renderLevelDetour(void* levelRenderer, void* screenContext, void* a3) {
 // returned unchanged.
 float getFovDetour(void* self, float partialTicks, bool applyEffects) {
     const float fov = g_getFovOriginal ? g_getFovOriginal(self, partialTicks, applyEffects) : 70.0f;
-    if (applyEffects && std::isfinite(fov) && fov >= 10.0f && fov <= 175.0f) {
+    // The callers that run every frame ask for the field of view without the
+    // speed and sprint effects. Those only ever widen it, and the frustum is
+    // built wider than the reported value anyway, so every call counts.
+    if (std::isfinite(fov) && fov >= 10.0f && fov <= 175.0f) {
         g_fovDegrees.store(fov, std::memory_order_relaxed);
         g_fovKnown.store(true, std::memory_order_relaxed);
     }
@@ -553,15 +604,18 @@ void SodiumModule::onInit() {
                                           reinterpret_cast<void*>(&dispatcherRenderDetour), g_renderOriginal);
     const bool levelHooked = installHook(mem::SignatureId::RenderLevel,
                                          reinterpret_cast<void*>(&renderLevelDetour), g_renderLevelOriginal);
-    g_renderLevelHooked = levelHooked;
     // Optional: without them the module simply draws every particle.
-    installHook(mem::SignatureId::ParticleEngineRender, reinterpret_cast<void*>(&particleEngineRenderDetour),
-                g_particleEngineRenderOriginal);
-    installHook(mem::SignatureId::ParticleSystemRender, reinterpret_cast<void*>(&particleSystemRenderDetour),
-                g_particleSystemRenderOriginal);
-    installHook(mem::SignatureId::GetFov, reinterpret_cast<void*>(&getFovDetour), g_getFovOriginal);
-    installHook(mem::SignatureId::GetPerspective, reinterpret_cast<void*>(&getPerspectiveDetour),
-                g_getPerspectiveOriginal);
+    const bool engineHooked = installHook(mem::SignatureId::ParticleEngineRender,
+                                           reinterpret_cast<void*>(&particleEngineRenderDetour),
+                                           g_particleEngineRenderOriginal);
+    const bool systemHooked = installHook(mem::SignatureId::ParticleSystemRender,
+                                           reinterpret_cast<void*>(&particleSystemRenderDetour),
+                                           g_particleSystemRenderOriginal);
+    const bool fovHooked = installHook(mem::SignatureId::GetFov, reinterpret_cast<void*>(&getFovDetour),
+                                       g_getFovOriginal);
+    const bool perspectiveHooked = installHook(mem::SignatureId::GetPerspective,
+                                               reinterpret_cast<void*>(&getPerspectiveDetour),
+                                               g_getPerspectiveOriginal);
 
     if (const auto address = mem::resolve(mem::SignatureId::ActorIsPlayer)) {
         g_actorIsPlayer = reinterpret_cast<ActorIsPlayerFn>(address);
@@ -569,6 +623,10 @@ void SodiumModule::onInit() {
     if (const auto address = mem::resolve(mem::SignatureId::BlockSourceIsSolidBlockingBlock)) {
         g_isSolidBlockingBlock = reinterpret_cast<IsSolidBlockingBlockFn>(address);
     }
+
+    SODIUM_LOG("hooks: render=%d level=%d fov=%d perspective=%d particles=%d/%d isPlayer=%d solid=%d",
+               renderHooked ? 1 : 0, levelHooked ? 1 : 0, fovHooked ? 1 : 0, perspectiveHooked ? 1 : 0,
+               engineHooked ? 1 : 0, systemHooked ? 1 : 0, g_actorIsPlayer ? 1 : 0, g_isSolidBlockingBlock ? 1 : 0);
 
     bedrocktools::events::bus().subscribe<bedrocktools::events::LocalPlayerTickEvent>(
         [](auto& event) { g_localPlayer.store(event.player, std::memory_order_relaxed); });
@@ -649,6 +707,26 @@ void SodiumModule::onFrame() {
     const auto now = std::chrono::steady_clock::now();
     paceFrame(now);
     updateFrameRate(now);
+
+    // Normally LevelRenderer::renderLevel starts each frame. If that hook is
+    // missing the entity budget would never start over, so the frame event
+    // does it - but only when the render hook clearly has not.
+    const std::uint64_t nowMillis = steadyMillis();
+    if (nowMillis - g_lastRollMillis.load(std::memory_order_relaxed) > 250) rollFrameCounters();
+
+    // A line in logcat every few seconds while culling is on: the only way
+    // to tell "the hook never fires" from "nothing needed culling".
+    if (g_cullingActive.load(std::memory_order_relaxed) &&
+        nowMillis - g_lastLogMillis.load(std::memory_order_relaxed) > 2000) {
+        g_lastLogMillis.store(nowMillis, std::memory_order_relaxed);
+        SODIUM_LOG("culling: culled=%u drawn=%u budget=%d fov=%d/%d perspective=%d/%d renderer=%d",
+                   g_culledLastFrame.load(std::memory_order_relaxed), g_drawnLastFrame.load(std::memory_order_relaxed),
+                   g_entityBudget.load(std::memory_order_relaxed),
+                   static_cast<int>(g_fovDegrees.load(std::memory_order_relaxed)),
+                   g_fovKnown.load(std::memory_order_relaxed) ? 1 : 0, g_perspective.load(std::memory_order_relaxed),
+                   g_perspectiveKnown.load(std::memory_order_relaxed) ? 1 : 0,
+                   isValidPtr(g_levelRenderer.load(std::memory_order_relaxed)) ? 1 : 0);
+    }
 }
 
 void SodiumModule::loadConfig(const nlohmann::json& j) {

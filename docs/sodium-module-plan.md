@@ -105,13 +105,57 @@ Read-only analysis of the Drive copy (`Minecraft_1.26.66_libminecraftpe`), reass
   * The module copies the particles it keeps and calls the original with a copy of the list header,
     so no game memory is written.
 
+## Why entity culling did nothing on 1.26.66 (fixed)
+
+The first release hooked the wrong overload of `ActorRenderDispatcher::render`, and no test on
+a device had caught it. The signature resolved to `0xab4ec88`, a five-argument thunk
+(`render(dispatcher, context, actor, Vec3 const&, double const*, bool)`) that shuffles its
+arguments and branches into the real function body at `0xab4eca0`. On 1.26.66 the world's
+entity pass never calls that thunk:
+
+* `LevelRendererPlayer::renderEntities` (vtable index 6 of `LevelRendererPlayer`,
+  `LevelRendererCamera`, `LevelRendererShadowCamera` and `LevelRendererCameraListeners`, body
+  at `0xb7a83b0`) calls `0xb7ef014` → the entity loop at `0xb7f047c`, which calls the
+  four-argument overload `render(dispatcher, context, actor, bool)` at `0xab508d0` for every
+  actor in the render list (`0xb7f2ac4`), and that overload calls the body `0xab4eca0`
+  directly (`0xab509b8`).
+* The thunk's callers are `HudPlayerRenderer`, `LivePlayerRenderer`, `EnchantingBookRenderer`,
+  `ActorPortraitRenderer`, `SkullBlockRenderer` and a few helpers — none of them the world's
+  entity pass.
+
+So the detour only ever saw players (which are exempt by default) and a few block-entity
+models: nothing was culled, and the entity budget never counted the mobs around the player.
+The body at `0xab4eca0` is the single choke point both overloads reach
+(`render(dispatcher, context, actor, origin, renderOffset, extra, flag)`), so the signature now
+describes it and the detour forwards all seven arguments.
+
+The second fragility was the view direction. It came from the local player's rotation and was
+only trusted once `VanillaCameraAPI::getPerspective` (vtable index 9, `0x8a3eadc`) had been
+observed; until then the frustum test was switched off. `LevelRenderer::renderLevel` itself
+reads `[LevelRenderer + 0x430] + 0x614` (camera position) and `+0x620` (the point the camera
+looks at) and normalises the difference into its view vector, so the module now uses that
+direction (`sodium::viewDirection`) and only falls back to the rotation when the two points
+are too close to define one.
+
+Two more fail-safes came out of the same investigation: the camera now falls back to
+`ClientInstance::current()->levelRenderer()` whenever the render hook has not published a
+renderer (not only when the hook is missing), and the per-frame counters also roll over from
+the frame event when `renderLevel` has not run for 250 ms, so a missing render hook can no
+longer turn the entity budget into a permanent one. `onInit` logs which hooks were installed
+and, while culling is on, `onFrame` logs the culled/drawn counters every two seconds under the
+`Sodium` logcat tag.
+
 ## Known limits
 
 * Occlusion culling samples 15 points on the actor's box. An actor visible only through a gap
   narrower than the sample spacing can be hidden; leaves may count as solid. It is therefore off by
   default and never applies to other players unless explicitly enabled.
-* The view direction comes from the local player's rotation (reversed in the third-person-front
-  view). A camera that is not the local player's is detected by distance and disables culling.
+* The view direction comes from the camera position and the point the camera looks at, as
+  `LevelRenderer::renderLevel` reads them; the local player's rotation (reversed in the
+  third-person-front view) is only the fallback. A camera that is not the local player's is
+  detected by distance and disables culling. The entity pass of the shadow camera goes through
+  the same dispatcher, so an actor outside the player's view is not drawn into the shadow map
+  either.
 * `disableVSync` raises the frame rate at the cost of heat and battery life.
 
 ## Workflow used

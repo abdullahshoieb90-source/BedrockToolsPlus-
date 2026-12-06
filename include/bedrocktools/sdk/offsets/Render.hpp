@@ -13,6 +13,10 @@ inline constexpr std::size_t mBaseFogStart = 0x42C;
 inline constexpr std::size_t mBaseFogEnd = 0x430;
 inline constexpr std::size_t mCurrentFogDensityMax = 0x45C;
 inline constexpr std::size_t mCamPos = 0x614;
+// The point the camera looks at. LevelRenderer::renderLevel normalises
+// (mCamTarget - mCamPos) into its view vector, so the pair gives the real
+// view direction in every perspective.
+inline constexpr std::size_t mCamTarget = 0x620;
 inline constexpr std::size_t mSelectionOverlayMaterial = 0x10A0;
 }
 
