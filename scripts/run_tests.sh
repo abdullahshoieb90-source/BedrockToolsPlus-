@@ -59,6 +59,11 @@ for source in "${root}"/tests/*_test.cpp; do
             extra_srcs+=("${root}/src/core/events/Events.cpp"
                          "${root}/src/launcher/ExternalButtonRefresh.cpp")
             ;;
+        dance_module_test)
+            extra+=(-I "${root}/tests/fakepl" -I "${root}/tests/fakejson" -pthread)
+            extra_srcs+=("${root}/src/core/events/Events.cpp"
+                         "${root}/src/launcher/ExternalButtonRefresh.cpp")
+            ;;
         autoarmor_test)
             # Also links the shared armor ledger (Clean Up Armor asks it which
             # pieces arrived during this container visit) and the launcher

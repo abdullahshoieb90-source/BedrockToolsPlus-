@@ -3,6 +3,7 @@
 #include <bedrocktools/events/Events.hpp>
 #include <bedrocktools/Export.hpp>
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <mutex>
@@ -61,6 +62,20 @@ public:
     template <class Event>
     void publish(Event& event) {
         publishRaw(Event::type, &event);
+    }
+
+    // Render callbacks run in the middle of the dispatcher pass. Avoid taking
+    // a std::function copy for every listener and every actor in that path;
+    // publishRaw() retains its snapshot semantics for normal events.
+    template <class Event>
+    void publishLive(Event& event, EventPriority minimumPriority = EventPriority::Normal) {
+        constexpr auto type = Event::type;
+        std::shared_lock lock(mMutex);
+        const auto it = mListeners.find(type);
+        if (it == mListeners.end() || it->second.empty()) return;
+        for (const auto& entry : it->second) {
+            if (entry.priority >= minimumPriority) entry.callback(&event);
+        }
     }
 
     void clear() {

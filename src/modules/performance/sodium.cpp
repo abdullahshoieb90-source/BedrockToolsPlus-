@@ -3,6 +3,7 @@
 #include "sodium_particles.hpp"
 
 #include "core/memory/Hooks.hpp"
+#include <bedrocktools/events/ActorRenderEvent.hpp>
 #include <bedrocktools/events/EventBus.hpp>
 #include <bedrocktools/memory/Signatures.hpp>
 #include <bedrocktools/sdk/Offsets.hpp>
@@ -445,7 +446,17 @@ void dispatcherRenderDetour(void* dispatcher, void* renderContext, void* actor, 
         return;
     }
     g_drawnThisFrame.fetch_add(1, std::memory_order_relaxed);
+
+    // The local player is never culled, so this pair is balanced for the only
+    // actor the Dance module transforms. Keeping the bridge here avoids a
+    // second inline hook on ActorRenderDispatcher::render.
+    bedrocktools::events::ActorRenderEvent before{
+        bedrocktools::events::ActorRenderPhase::Before, renderContext, actor};
+    bedrocktools::events::bus().publishLive(before);
     if (g_renderOriginal) g_renderOriginal(dispatcher, renderContext, actor, origin, renderOffset, extra, flag);
+    bedrocktools::events::ActorRenderEvent after{
+        bedrocktools::events::ActorRenderPhase::After, renderContext, actor};
+    bedrocktools::events::bus().publishLive(after);
 }
 
 // Milliseconds on the steady clock, for the frame bookkeeping only.

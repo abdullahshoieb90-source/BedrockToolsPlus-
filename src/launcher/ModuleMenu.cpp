@@ -326,6 +326,10 @@ void registerModulesWithLauncher() {
                     // BetterF3 slide-in/slide-out speed multiplier.
                     minVal = 0.2f;
                     maxVal = 3.0f;
+                } else if (kLower == "dancespeed") {
+                    // Procedural dance tempo multiplier.
+                    minVal = 0.25f;
+                    maxVal = 3.0f;
                 } else if (kLower == "portalshimmer") {
                     // Immersive Portals glass shimmer intensity (0 = crystal clear).
                     minVal = 0.0f;

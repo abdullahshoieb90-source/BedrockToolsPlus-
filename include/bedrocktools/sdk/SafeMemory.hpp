@@ -59,6 +59,23 @@ inline bool readBytes(const void* source, void* destination, std::size_t size) n
 #endif
 }
 
+// Copies into this process without faulting the caller on a bad destination.
+// Visual-only modules use this for short render-scoped changes: a wrong
+// version-specific offset fails the write instead of crashing the game.
+inline bool writeBytes(void* destination, const void* source, std::size_t size) noexcept {
+    if (size == 0) return true;
+    if (!plausibleAddress(destination) || !source) return false;
+#if defined(__linux__) || defined(__ANDROID__)
+    iovec local{const_cast<void*>(source), size};
+    iovec remote{destination, size};
+    const long result = ::syscall(__NR_process_vm_writev, ::getpid(), &local, 1, &remote, 1, 0L);
+    return result == static_cast<long>(size);
+#else
+    std::memcpy(destination, source, size);
+    return true;
+#endif
+}
+
 template <class T>
 bool read(const void* base, std::size_t offset, T& out) noexcept {
     if (!plausibleAddress(base, alignof(T))) return false;
@@ -68,6 +85,19 @@ bool read(const void* base, std::size_t offset, T& out) noexcept {
 #else
     if (!plausibleAddress(address, alignof(T))) return false;
     std::memcpy(&out, address, sizeof(T));
+    return true;
+#endif
+}
+
+template <class T>
+bool write(void* base, std::size_t offset, const T& value) noexcept {
+    if (!plausibleAddress(base, alignof(T))) return false;
+    auto* address = reinterpret_cast<std::byte*>(base) + offset;
+#if defined(__linux__) || defined(__ANDROID__)
+    return writeBytes(address, &value, sizeof(T));
+#else
+    if (!plausibleAddress(address, alignof(T))) return false;
+    std::memcpy(address, &value, sizeof(T));
     return true;
 #endif
 }
