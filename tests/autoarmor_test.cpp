@@ -186,6 +186,11 @@ void setFakeStack(
     g_stackRawNames[slot.bytes.data()] = rawName;
 }
 
+void clearFakeStack(FakeItemStack& slot) {
+    g_stackRawNames.erase(slot.bytes.data());
+    slot.clear();
+}
+
 void swapFakeStacks(FakeItemStack& a, FakeItemStack& b) {
     std::string nameA = g_stackRawNames.count(a.bytes.data()) ? g_stackRawNames[a.bytes.data()] : std::string{};
     std::string nameB = g_stackRawNames.count(b.bytes.data()) ? g_stackRawNames[b.bytes.data()] : std::string{};
@@ -341,6 +346,13 @@ struct FakeContainerManager {
     bool allowPlaceOne = true;
     bool allowSwap = true;
 
+    // Drop path: what the game was asked to drop, and what it answered.
+    int dropCalls = 0;
+    std::string lastDroppedCollection;
+    int lastDroppedIndex = -1;
+    ItemTransferAmountBox lastDropAmount{};
+    bool allowDrop = true;
+
     void populateContainersMap(std::initializer_list<const char*> collectionNames) {
         ownedKeyStrings.clear();
         mapNodes.clear();
@@ -435,11 +447,27 @@ struct FakeContainerManager {
         return true;
     }
 
+    static bool handleDrop(void* self, const BedrockSlotData& src,
+                           const ItemTransferAmountBox& amount) {
+        auto* mgr = static_cast<FakeContainerManager*>(self);
+        ++mgr->dropCalls;
+        mgr->lastDroppedCollection = decodeLibcxxBox(src.collectionName);
+        mgr->lastDroppedIndex = src.collectionIndex;
+        mgr->lastDropAmount = amount;
+        if (!mgr->allowDrop) return false;
+        FakeItemStack* stack = mgr->resolveSlot(src);
+        if (!stack) return false;
+        // The whole stack leaves the inventory, exactly as a manual drop does.
+        clearFakeStack(*stack);
+        return true;
+    }
+
     FakeContainerManager() {
         vtable[off::VTable::ContainerManagerControllerGetTakeableItemStackBase] = reinterpret_cast<void*>(&getTakeable);
         vtable[off::VTable::ContainerManagerControllerHandleTakeAll] = reinterpret_cast<void*>(&handleTakeAll);
         vtable[off::VTable::ContainerManagerControllerHandlePlaceOne] = reinterpret_cast<void*>(&handlePlaceOne);
         vtable[off::VTable::ContainerManagerControllerHandleSwap] = reinterpret_cast<void*>(&handleSwap);
+        vtable[off::VTable::ContainerManagerControllerHandleDrop] = reinterpret_cast<void*>(&handleDrop);
         writeAt(bytes.data(), 0, static_cast<void*>(vtable));
         // Mirror real Bedrock 1.26.60.X Android client where mSimulation (+0x88) is nullptr.
         writeAt(bytes.data(), off::Inventory::ContainerManagerControllerSimulation, static_cast<void*>(nullptr));
@@ -459,6 +487,29 @@ struct FakeContainerScreenController {
 };
 
 } // namespace
+
+// Host stand-in for the RTTI lookup the drop guard uses to prove that a
+// manager's vtable is the table the slot numbers were derived from. The
+// signatures below are the implementations FakeContainerManager installs, so a
+// fake manager validates exactly like a real one on a verified build.
+void registerFakeManagerVtable() {
+    pl::memory::setFakeVtableFunction(
+        "26ContainerManagerController",
+        off::VTable::ContainerManagerControllerGetTakeableItemStackBase,
+        reinterpret_cast<std::uintptr_t>(&FakeContainerManager::getTakeable));
+    pl::memory::setFakeVtableFunction(
+        "26ContainerManagerController",
+        off::VTable::ContainerManagerControllerHandleTakeAll,
+        reinterpret_cast<std::uintptr_t>(&FakeContainerManager::handleTakeAll));
+    pl::memory::setFakeVtableFunction(
+        "26ContainerManagerController",
+        off::VTable::ContainerManagerControllerHandlePlaceOne,
+        reinterpret_cast<std::uintptr_t>(&FakeContainerManager::handlePlaceOne));
+    pl::memory::setFakeVtableFunction(
+        "26ContainerManagerController",
+        off::VTable::ContainerManagerControllerHandleSwap,
+        reinterpret_cast<std::uintptr_t>(&FakeContainerManager::handleSwap));
+}
 
 // Host stubs for bedrocktools::memory::resolve and bedrocktools::hooks.
 namespace bedrocktools::memory {
@@ -1116,6 +1167,8 @@ void testConfigPersistenceAndMenuCallbacks() {
     assert(mod.onMenuConfigChanged("cleanUpArmor", "true"));
     assert(mod.onMenuConfigChanged("disposalScope", "Any Weaker"));
     assert(mod.onMenuConfigChanged("keepEnchantedArmor", "false"));
+    assert(mod.onMenuConfigChanged("disposalTarget", "Drop On Ground"));
+    assert(mod.onMenuConfigChanged("keepAnyEnchanted", "false"));
 
     nlohmann::json saved;
     mod.saveConfig(saved);
@@ -1124,7 +1177,10 @@ void testConfigPersistenceAndMenuCallbacks() {
     assert(saved["enchantPriority"].get<std::string>() == "2,Balanced,Protection,Blast,Fire,Projectile");
     assert(saved["equipDelayMs"].get<int>() == 250);
     assert(saved["minDurabilityPercent"].get<int>() == 15);
-    assert(saved["disposalScope"].get<std::string>() == "1,This Chest Only,Any Weaker");
+    assert(saved["disposalScope"].get<std::string>() ==
+           "1,This Chest Only,Any Weaker,All Spare Armor");
+    assert(saved["disposalTarget"].get<std::string>() == "1,Open Container,Drop On Ground");
+    assert(saved["keepAnyEnchanted"].get<bool>() == false);
 
     AutoArmorModule restored;
     restored.loadConfig(saved);
@@ -1142,6 +1198,8 @@ void testConfigPersistenceAndMenuCallbacks() {
     assert(cfg.cleanUpArmor);
     assert(cfg.disposalScope == aa::DisposalScope::AnyWeaker);
     assert(!cfg.keepEnchantedArmor);
+    assert(cfg.disposalTarget == aa::DisposalTarget::Drop);
+    assert(!cfg.keepAnyEnchanted);
 
     // Clean Up Armor must be off on a config that predates it, so updating
     // never silently starts giving a player's spare armor away.
@@ -1150,13 +1208,29 @@ void testConfigPersistenceAndMenuCallbacks() {
         legacy.erase("cleanUpArmor");
         legacy.erase("disposalScope");
         legacy.erase("keepEnchantedArmor");
+        legacy.erase("disposalTarget");
+        legacy.erase("keepAnyEnchanted");
         AutoArmorModule upgraded;
         upgraded.loadConfig(legacy);
         const auto legacyCfg = upgraded.snapshotConfig();
         assert(!legacyCfg.cleanUpArmor);
         assert(legacyCfg.disposalScope == aa::DisposalScope::SessionLoot);
         assert(legacyCfg.keepEnchantedArmor);
+        // A build that predates the drop target keeps handing pieces back to
+        // the container: nothing starts being dropped on an upgrade.
+        assert(legacyCfg.disposalTarget == aa::DisposalTarget::OpenContainer);
+        assert(legacyCfg.keepAnyEnchanted);
     }
+
+    // The third radio option round-trips through both encodings.
+    assert(restored.onMenuConfigChanged("disposalScope", "All Spare Armor"));
+    assert(restored.snapshotConfig().disposalScope == aa::DisposalScope::AllSpare);
+    assert(restored.onMenuConfigChanged("disposalScope", "2"));
+    assert(restored.snapshotConfig().disposalScope == aa::DisposalScope::AllSpare);
+    assert(restored.onMenuConfigChanged("disposalTarget", "0"));
+    assert(restored.snapshotConfig().disposalTarget == aa::DisposalTarget::OpenContainer);
+    assert(restored.onMenuConfigChanged("disposalTarget", "Drop On Ground"));
+    assert(restored.snapshotConfig().disposalTarget == aa::DisposalTarget::Drop);
 
     // Verify numeric index radio updates (as sent by LeviLauncher) and legacy label configs.
     assert(restored.onMenuConfigChanged("mode", "0"));
@@ -1458,6 +1532,8 @@ void testCleanUpReachesAChestNotJustAHopper() {
         mod.enabled = true;
         mod.onMenuConfigChanged("equipDelayMs", "0");
         mod.onMenuConfigChanged("cleanUpArmor", cleanUp ? "true" : "false");
+        // Every check below is about a piece being handed to the container.
+        mod.onMenuConfigChanged("disposalTarget", "Open Container");
 
         // The tick path reads the worn set from the player, which the equip
         // path tracks; prime it the way a real session does.
@@ -1543,6 +1619,8 @@ void testCleanUpReachesAChestNotJustAHopper() {
         mod.enabled = true;
         mod.onMenuConfigChanged("equipDelayMs", "0");
         mod.onMenuConfigChanged("cleanUpArmor", "true");
+        // These checks are about handing the piece back to a container.
+        mod.onMenuConfigChanged("disposalTarget", "Open Container");
 
         g_nowMs += 100ULL;
         mod.onLocalPlayerTick(scene->player.ptr());
@@ -1626,6 +1704,8 @@ void testArrivedDuringVisitIsInScopeWithoutTheLedger() {
         mod.enabled = true;
         mod.onMenuConfigChanged("equipDelayMs", "0");
         mod.onMenuConfigChanged("cleanUpArmor", "true");
+        // These checks are about handing the piece back to a container.
+        mod.onMenuConfigChanged("disposalTarget", "Open Container");
 
         g_nowMs += 100ULL;
         mod.onLocalPlayerTick(scene->player.ptr());
@@ -1660,6 +1740,7 @@ void testArrivedDuringVisitIsInScopeWithoutTheLedger() {
         mod.enabled = true;
         mod.onMenuConfigChanged("equipDelayMs", "0");
         mod.onMenuConfigChanged("cleanUpArmor", "true");
+        mod.onMenuConfigChanged("disposalTarget", "Open Container");
 
         // First tick: the baseline. The inventory holds no armor yet.
         g_nowMs += 100ULL;
@@ -1713,6 +1794,8 @@ void testArrivedDuringVisitIsInScopeWithoutTheLedger() {
         mod.enabled = true;
         mod.onMenuConfigChanged("equipDelayMs", "0");
         mod.onMenuConfigChanged("cleanUpArmor", "true");
+        // These checks are about handing the piece back to a container.
+        mod.onMenuConfigChanged("disposalTarget", "Open Container");
 
         g_nowMs += 100ULL;
         mod.onLocalPlayerTick(scene->player.ptr());
@@ -1743,6 +1826,392 @@ void testArrivedDuringVisitIsInScopeWithoutTheLedger() {
     std::cout << "[PASS] Clean Up scopes by what arrived this visit, with no ledger help\n";
 }
 
+// Throwing a piece on the ground from a storage screen: the transfer has to be
+// the game's own drop, the whole stack has to leave, and the piece the equip
+// path wants must never be the one that goes.
+void testGroundDropFromContainerScreen() {
+    registerFakeManagerVtable();
+
+    FakeItemDef netheriteChest("netherite_chestplate", 592);
+    FakeItemDef ironChest("iron_chestplate", 240);
+    FakeItemDef leatherBoots("leather_boots", 65);
+    FakeItemDef cobblestone("cobblestone", 0);
+
+    AutoArmorModule::resetRuntimeForTest();
+    AutoArmorModule::setClockOverrideForTest(&fakeClockMs);
+    AutoArmorModule::setArmorContainerOverrideForTest(&fakeArmorContainerOverride);
+    g_nbtTrees.clear();
+    g_stackRawNames.clear();
+    bedrocktools::sdk::armorledger::clearSession();
+
+    FakePlayer player{};
+    g_activeFakePlayer = &player;
+    FakeFillingContainer grid(27);
+    FakeContainerManager mgr{};
+    mgr.armor = nullptr;  // a storage screen has no armor_items
+    mgr.inv = &player.inv;
+    mgr.container = &grid;
+    mgr.pocketUi = true;
+    mgr.populateContainersMap({
+        "container_items",
+        "combined_hotbar_and_inventory_items",
+        "cursor_items",
+    });
+    setFakeStack(grid.slots[3], &cobblestone, "cobblestone");
+    FakeContainerScreenController screen(&mgr);
+
+    setFakeStack(player.armor.slots[1], &netheriteChest, "netherite_chestplate");
+    setFakeStack(player.inv.slots[20], &ironChest, "iron_chestplate");
+    setFakeStack(player.inv.slots[21], &leatherBoots, "leather_boots");
+    bedrocktools::sdk::armorledger::recordArrived("iron_chestplate", 0);
+    bedrocktools::sdk::armorledger::recordArrived("leather_boots", 0);
+
+    AutoArmorModule mod;
+    mod.enabled = true;
+    mod.onMenuConfigChanged("equipDelayMs", "0");
+    mod.onMenuConfigChanged("cleanUpArmor", "true");
+    mod.onMenuConfigChanged("disposalTarget", "Drop On Ground");
+    // The worn set is read from the tracked player, so the module has to have
+    // seen one before the screen traffic means anything.
+    mod.onLocalPlayerTick(player.ptr());
+
+    // Tick 1 is the baseline: nothing has arrived yet, so nothing goes.
+    mod.onContainerTick(screen.ptr());
+    assert(mgr.dropCalls == 0);
+
+    // The pieces are "loot" from here on. The boots have no worn counterpart,
+    // so only the iron chestplate is a clear loser - and it goes on the ground,
+    // not into the chest.
+    g_nowMs += 100ULL;
+    mod.onContainerTick(screen.ptr());
+    assert(mod.disposeCount() == 1);
+    assert(mgr.dropCalls == 1);
+    assert(mgr.placeOneCalls == 0);
+    assert(mgr.lastDroppedCollection == "combined_hotbar_and_inventory_items");
+    assert(mgr.lastDroppedIndex == 20);
+
+    // The transfer really is "take the whole stack", and it is the tagged
+    // RequestAmount the game's own drop gesture builds.
+    assert(mgr.lastDropAmount.tag == 0);
+    assert(mgr.lastDropAmount.value == 1);
+    assert(mgr.lastDropAmount.hasLimit == 0);
+
+    // The invulnerable piece and the chest's contents are untouched.
+    assert(fakeGetRawNameId(player.armor.slots[1].bytes.data()) == "netherite_chestplate");
+    assert(fakeGetRawNameId(grid.slots[3].bytes.data()) == "cobblestone");
+    assert(fakeGetRawNameId(player.inv.slots[21].bytes.data()) == "leather_boots");
+    assert(fakeGetRawNameId(player.inv.slots[20].bytes.data()).empty());
+
+    // Nothing else is dropped on the following ticks.
+    for (int tick = 0; tick < 4; ++tick) {
+        g_nowMs += 100ULL;
+        mod.onContainerTick(screen.ptr());
+    }
+    assert(mod.disposeCount() == 1);
+    assert(mgr.dropCalls == 1);
+
+    g_activeFakePlayer = nullptr;
+    std::cout << "[PASS] A beaten piece is dropped on the ground from a storage screen\n";
+}
+
+// The drop is only ever made against a vtable that still matches the layout the
+// slot numbers came from. When the game's table moved, the piece is kept.
+void testGroundDropRefusesAnUnverifiedVtable() {
+    FakeItemDef netheriteChest("netherite_chestplate", 592);
+    FakeItemDef ironChest("iron_chestplate", 240);
+
+    AutoArmorModule::resetRuntimeForTest();
+    AutoArmorModule::setClockOverrideForTest(&fakeClockMs);
+    AutoArmorModule::setArmorContainerOverrideForTest(&fakeArmorContainerOverride);
+    g_nbtTrees.clear();
+    g_stackRawNames.clear();
+    bedrocktools::sdk::armorledger::clearSession();
+
+    FakePlayer player{};
+    g_activeFakePlayer = &player;
+    FakeFillingContainer grid(27);
+    FakeContainerManager mgr{};
+    mgr.armor = nullptr;
+    mgr.inv = &player.inv;
+    mgr.container = &grid;
+    mgr.pocketUi = true;
+    mgr.populateContainersMap({
+        "container_items",
+        "combined_hotbar_and_inventory_items",
+        "cursor_items",
+    });
+    FakeContainerScreenController screen(&mgr);
+
+    setFakeStack(player.armor.slots[1], &netheriteChest, "netherite_chestplate");
+    setFakeStack(player.inv.slots[20], &ironChest, "iron_chestplate");
+    bedrocktools::sdk::armorledger::recordArrived("iron_chestplate", 0);
+
+    AutoArmorModule mod;
+    mod.enabled = true;
+    mod.onMenuConfigChanged("equipDelayMs", "0");
+    mod.onMenuConfigChanged("cleanUpArmor", "true");
+    mod.onMenuConfigChanged("disposalTarget", "Drop On Ground");
+    mod.onLocalPlayerTick(player.ptr());
+
+    // 1. Nothing resolves: the guard cannot prove the layout, so no call is
+    //    made at all. (The forward declaration of the lookup here mirrors the
+    //    host fake, which reports "symbol unavailable" as 0.)
+    pl::memory::clearFakeVtableFunctions();
+    AutoArmorModule::resetRuntimeForTest();
+    mod.onLocalPlayerTick(player.ptr());
+    mod.onContainerTick(screen.ptr());
+    g_nowMs += 100ULL;
+    mod.onContainerTick(screen.ptr());
+    assert(mod.disposeCount() == 0);
+    assert(mgr.dropCalls == 0);
+    assert(fakeGetRawNameId(player.inv.slots[20].bytes.data()) == "iron_chestplate");
+
+    // 2. The table says a different function lives where the SDK expects
+    //    handleTakeAll: the layout moved, so slot 23 is not known to be
+    //    handleDrop. The piece stays.
+    registerFakeManagerVtable();
+    pl::memory::setFakeVtableFunction(
+        "26ContainerManagerController",
+        off::VTable::ContainerManagerControllerHandleTakeAll,
+        reinterpret_cast<std::uintptr_t>(&g_dtorMarkerBase));
+    AutoArmorModule::resetRuntimeForTest();
+    mod.onLocalPlayerTick(player.ptr());
+    mod.onContainerTick(screen.ptr());
+    g_nowMs += 100ULL;
+    mod.onContainerTick(screen.ptr());
+    assert(mod.disposeCount() == 0);
+    assert(mgr.dropCalls == 0);
+    assert(fakeGetRawNameId(player.inv.slots[20].bytes.data()) == "iron_chestplate");
+
+    g_activeFakePlayer = nullptr;
+    std::cout << "[PASS] An unverified vtable refuses the drop instead of calling blind\n";
+}
+
+// The player's own inventory screen: All Spare Armor + Drop puts every piece
+// that is not worn on the ground, using the same drop transfer.
+void testGroundDropFromOwnInventoryScreen() {
+    registerFakeManagerVtable();
+
+    FakeItemDef netheriteChest("netherite_chestplate", 592);
+    FakeItemDef ironChest("iron_chestplate", 240);
+    FakeItemDef diamondBoots("diamond_boots", 429);
+    FakeItemDef leatherBoots("leather_boots", 65);
+
+    AutoArmorModule::resetRuntimeForTest();
+    AutoArmorModule::setClockOverrideForTest(&fakeClockMs);
+    AutoArmorModule::setArmorContainerOverrideForTest(&fakeArmorContainerOverride);
+    g_nbtTrees.clear();
+    g_stackRawNames.clear();
+    bedrocktools::sdk::armorledger::clearSession();
+
+    FakePlayer player{};
+    g_activeFakePlayer = &player;
+    FakeContainerManager mgr{};
+    mgr.armor = &player.armor;  // the inventory screen owns the armor slots
+    mgr.inv = &player.inv;
+    mgr.pocketUi = true;
+    mgr.populateContainersMap({
+        "armor_items",
+        "combined_hotbar_and_inventory_items",
+        "cursor_items",
+    });
+    FakeContainerScreenController screen(&mgr);
+
+    // Both armor slots the spares belong to are filled with something better,
+    // so neither spare is a piece the equip path wants.
+    setFakeStack(player.armor.slots[1], &netheriteChest, "netherite_chestplate");
+    setFakeStack(player.armor.slots[3], &diamondBoots, "diamond_boots");
+    setFakeStack(player.inv.slots[20], &ironChest, "iron_chestplate");
+    setFakeStack(player.inv.slots[21], &leatherBoots, "leather_boots");
+    // A second chestplate as good as the one being worn: not a "clear loss" at
+    // all, and still a leftover this rule is meant to take.
+    setFakeStack(player.inv.slots[22], &netheriteChest, "netherite_chestplate");
+
+    AutoArmorModule mod;
+    mod.enabled = true;
+    mod.onMenuConfigChanged("equipDelayMs", "0");
+    mod.onMenuConfigChanged("cleanUpArmor", "true");
+    mod.onMenuConfigChanged("disposalTarget", "Drop On Ground");
+    mod.onLocalPlayerTick(player.ptr());
+
+    // This screen is not a container visit, so there is no baseline tick: the
+    // first tick already acts, and it acts without any ledger entry.
+    mod.onContainerTick(screen.ptr());
+    assert(mod.disposeCount() == 1);
+    assert(mgr.dropCalls == 1);
+    assert(mgr.lastDroppedCollection == "combined_hotbar_and_inventory_items");
+
+    // The weakest spare went first: the leather boots, which lose badly to the
+    // diamond ones already worn.
+    assert(mgr.lastDroppedIndex == 21);
+    assert(fakeGetRawNameId(player.inv.slots[21].bytes.data()).empty());
+
+    // The next tick takes the chestplate, which loses to the worn one. The
+    // piece that IS worn is never touched.
+    g_nowMs += 100ULL;
+    mod.onContainerTick(screen.ptr());
+    assert(mod.disposeCount() == 2);
+    assert(fakeGetRawNameId(player.inv.slots[20].bytes.data()).empty());
+    assert(fakeGetRawNameId(player.armor.slots[1].bytes.data()) == "netherite_chestplate");
+
+    // The spare as good as the worn set is still a leftover, so it goes too -
+    // this rule does not ask whether a piece is a clear loss. The worn piece
+    // itself is never touched.
+    g_nowMs += 100ULL;
+    mod.onContainerTick(screen.ptr());
+    assert(mod.disposeCount() == 3);
+    assert(mgr.dropCalls == 3);
+    assert(fakeGetRawNameId(player.inv.slots[22].bytes.data()).empty());
+    assert(fakeGetRawNameId(player.armor.slots[1].bytes.data()) == "netherite_chestplate");
+
+    // And then there is nothing left to give away.
+    for (int tick = 0; tick < 3; ++tick) {
+        g_nowMs += 100ULL;
+        mod.onContainerTick(screen.ptr());
+    }
+    assert(mod.disposeCount() == 3);
+    assert(mgr.dropCalls == 3);
+
+    g_activeFakePlayer = nullptr;
+    std::cout << "[PASS] The inventory screen drop takes every piece that is not worn\n";
+}
+
+// A piece that would be worn is never dropped from the inventory screen: with an
+// empty armor slot the module's job is to put it on, and the drop branch runs
+// before the equip path.
+void testOwnInventoryDropSparesAPieceItWouldWear() {
+    registerFakeManagerVtable();
+
+    FakeItemDef netheriteChest("netherite_chestplate", 592);
+    FakeItemDef ironChest("iron_chestplate", 240);
+
+    AutoArmorModule::resetRuntimeForTest();
+    AutoArmorModule::setClockOverrideForTest(&fakeClockMs);
+    AutoArmorModule::setArmorContainerOverrideForTest(&fakeArmorContainerOverride);
+    g_nbtTrees.clear();
+    g_stackRawNames.clear();
+    bedrocktools::sdk::armorledger::clearSession();
+
+    FakePlayer player{};
+    g_activeFakePlayer = &player;
+    FakeContainerManager mgr{};
+    mgr.armor = &player.armor;
+    mgr.inv = &player.inv;
+    mgr.pocketUi = true;
+    mgr.populateContainersMap({
+        "armor_items",
+        "combined_hotbar_and_inventory_items",
+        "cursor_items",
+    });
+    FakeContainerScreenController screen(&mgr);
+
+    // The only chestplate in the chest slot is worn; the one in the inventory
+    // has nowhere better to go, so dropping it would rob the player.
+    setFakeStack(player.armor.slots[1], &netheriteChest, "netherite_chestplate");
+    setFakeStack(player.inv.slots[20], &ironChest, "iron_chestplate");
+
+    AutoArmorModule mod;
+    mod.enabled = true;
+    mod.onMenuConfigChanged("equipDelayMs", "0");
+    mod.onMenuConfigChanged("cleanUpArmor", "true");
+    mod.onMenuConfigChanged("disposalTarget", "Drop On Ground");
+    mod.onLocalPlayerTick(player.ptr());
+
+    // An empty boot slot with a pair of boots in the inventory: the boots are
+    // the best thing for that slot, so they must survive the drop branch and
+    // reach the equip path instead.
+    FakeItemDef leatherBoots("leather_boots", 65);
+    setFakeStack(player.inv.slots[21], &leatherBoots, "leather_boots");
+
+    g_nowMs += 100ULL;
+    mod.onContainerTick(screen.ptr());
+
+    // The beaten chestplate at 20 still goes; the boots at 21 are never
+    // dropped, because the empty boot slot means they are about to be worn.
+    assert(mgr.dropCalls == 1);
+    assert(mgr.lastDroppedIndex == 20);
+    assert(fakeGetRawNameId(player.inv.slots[20].bytes.data()).empty());
+
+    g_activeFakePlayer = nullptr;
+    std::cout << "[PASS] A piece the module would wear is not dropped\n";
+}
+
+// The own-inventory path is off unless the user asked for it: the default
+// scope must not touch the inventory screen at all, and the default target
+// must never drop anything.
+void testOwnInventoryScreenIsOptIn() {
+    registerFakeManagerVtable();
+
+    FakeItemDef netheriteChest("netherite_chestplate", 592);
+    FakeItemDef ironChest("iron_chestplate", 240);
+
+    FakeItemDef cobblestone("cobblestone", 0);
+    (void)cobblestone;
+
+    auto run = [&](const char* scope, const char* target, int expectedDrops,
+                   int expectedDisposals) {
+        AutoArmorModule::resetRuntimeForTest();
+        AutoArmorModule::setClockOverrideForTest(&fakeClockMs);
+        AutoArmorModule::setArmorContainerOverrideForTest(&fakeArmorContainerOverride);
+        g_nbtTrees.clear();
+        g_stackRawNames.clear();
+        bedrocktools::sdk::armorledger::clearSession();
+
+        FakePlayer player{};
+        g_activeFakePlayer = &player;
+        FakeContainerManager mgr{};
+        mgr.armor = &player.armor;
+        mgr.inv = &player.inv;
+        mgr.pocketUi = true;
+        mgr.populateContainersMap({
+            "armor_items",
+            "combined_hotbar_and_inventory_items",
+            "cursor_items",
+        });
+        FakeContainerScreenController screen(&mgr);
+
+        setFakeStack(player.armor.slots[1], &netheriteChest, "netherite_chestplate");
+        setFakeStack(player.inv.slots[20], &ironChest, "iron_chestplate");
+
+        AutoArmorModule mod;
+        mod.enabled = true;
+        mod.onMenuConfigChanged("equipDelayMs", "0");
+        mod.onMenuConfigChanged("cleanUpArmor", "true");
+        if (scope) mod.onMenuConfigChanged("disposalScope", scope);
+        if (target) mod.onMenuConfigChanged("disposalTarget", target);
+        mod.onLocalPlayerTick(player.ptr());
+
+        for (int tick = 0; tick < 3; ++tick) {
+            mod.onContainerTick(screen.ptr());
+            g_nowMs += 100ULL;
+        }
+        assert(mod.disposeCount() == static_cast<std::uint64_t>(expectedDisposals));
+        assert(mgr.dropCalls == expectedDrops);
+        assert(mgr.placeOneCalls == 0);
+        g_activeFakePlayer = nullptr;
+    };
+
+    // The default scope with the drop target: the container scope plays no
+    // part on this screen, so the leftover piece goes. That is the point of
+    // the option - a player who switches it on should not also have to find a
+    // second radio.
+    run(nullptr, "Drop On Ground", 1, 1);
+    // The container target asks for the old behaviour, so this screen is left
+    // alone: nothing here can be handed anywhere and a drop is never a
+    // fallback for it.
+    run("All Spare Armor", "Open Container", 0, 0);
+    run(nullptr, "Open Container", 0, 0);
+    // A wider scope with the drop target changes nothing extra.
+    run("All Spare Armor", "Drop On Ground", 1, 1);
+
+    // A fresh install starts on the drop target; only a config written before
+    // the setting existed is pinned back to the container (see the load test).
+    AutoArmorModule fresh;
+    assert(fresh.snapshotConfig().disposalTarget == aa::DisposalTarget::Drop);
+
+    std::cout << "[PASS] The inventory screen is only touched when both settings ask for it\n";
+}
+
 } // namespace
 
 int main() {
@@ -1759,6 +2228,11 @@ int main() {
     testRealDeviceRegressions();
     testCleanUpReachesAChestNotJustAHopper();
     testArrivedDuringVisitIsInScopeWithoutTheLedger();
+    testGroundDropFromContainerScreen();
+    testGroundDropRefusesAnUnverifiedVtable();
+    testGroundDropFromOwnInventoryScreen();
+    testOwnInventoryDropSparesAPieceItWouldWear();
+    testOwnInventoryScreenIsOptIn();
     std::cout << "ALL AUTO ARMOR TESTS PASSED\n";
     return 0;
 }

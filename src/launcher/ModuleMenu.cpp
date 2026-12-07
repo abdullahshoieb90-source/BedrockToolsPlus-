@@ -47,6 +47,8 @@ static const ExplicitDependency kExplicitDependencies[] = {
     // the owning toggle, so the prefix heuristic cannot find it.
     {"disposalScope", "cleanUpArmor"},
     {"keepEnchantedArmor", "cleanUpArmor"},
+    {"disposalTarget", "cleanUpArmor"},
+    {"keepAnyEnchanted", "cleanUpArmor"},
 
     // Sodium: the frame rate Auto Performance aims for only matters while
     // Auto Performance itself is on.

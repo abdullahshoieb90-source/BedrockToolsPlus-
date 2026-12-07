@@ -107,6 +107,10 @@ struct ArmorEnchants {
     int curseOfVanishing = 0;
     int soulSpeed = 0;
     int swiftSneak = 0;
+    // Enchantments with no field of their own are still counted here, so
+    // "keep anything enchanted" sees Soul Speed only-on-boots, Respiration,
+    // Lure-style exotics and anything a future build adds.
+    int otherCount = 0;
 
     void applyEnchant(int id, int level) noexcept {
         if (level <= 0) return;
@@ -128,7 +132,7 @@ struct ArmorEnchants {
             case kEnchantCurseOfVanishing:     curseOfVanishing = std::max(curseOfVanishing, clamped); break;
             case kEnchantSoulSpeed:            soulSpeed = std::max(soulSpeed, clamped); break;
             case kEnchantSwiftSneak:           swiftSneak = std::max(swiftSneak, clamped); break;
-            default: break;
+            default:                           ++otherCount; break;
         }
     }
 };
@@ -188,6 +192,21 @@ enum class DisposalScope : int {
     SessionLoot = 0,
     // Any piece in the inventory that loses to what is worn.
     AnyWeaker = 1,
+    // Every armor piece that is not the one being worn: spares, downgrades and
+    // pieces kept for another slot all go. This is the only scope that also
+    // runs on the player's own inventory screen, because - unlike the two above
+    // - it does not need to know what arrived from a container.
+    AllSpare = 2,
+};
+
+// Where a piece the Clean Up rule gives away ends up.
+enum class DisposalTarget : int {
+    // Back into the open container's grid (the original behaviour: a chest raid
+    // ends with nothing left filling the inventory).
+    OpenContainer = 0,
+    // Onto the ground, through the game's own drop transfer - the same
+    // ItemStackRequest the player's drop gesture produces.
+    Drop = 1,
 };
 
 struct Config {
@@ -207,6 +226,14 @@ struct Config {
     bool cleanUpArmor = false;
     DisposalScope disposalScope = DisposalScope::SessionLoot;
     bool keepEnchantedArmor = true;
+    // Where a piece goes when the rule fires. Open Container is the original
+    // behaviour; Drop puts it on the ground exactly as the player's own drop
+    // gesture would.
+    DisposalTarget disposalTarget = DisposalTarget::OpenContainer;
+    // Keep anything enchanted at all, not only Mending / Thorns / Protection
+    // III+. AllSpare reaches armor the player deliberately owns, so a broader
+    // guard is offered.
+    bool keepAnyEnchanted = true;
 };
 
 struct EquipAction {
@@ -311,6 +338,7 @@ inline EnchantPriority parseEnchantPriorityRadio(
 inline std::string_view disposalScopeLabel(DisposalScope scope) noexcept {
     switch (scope) {
         case DisposalScope::AnyWeaker: return "Any Weaker";
+        case DisposalScope::AllSpare:  return "All Spare Armor";
         case DisposalScope::SessionLoot:
         default:                       return "This Chest Only";
     }
@@ -318,12 +346,13 @@ inline std::string_view disposalScopeLabel(DisposalScope scope) noexcept {
 
 inline int safeDisposalScopeIndex(DisposalScope scope) noexcept {
     const int idx = static_cast<int>(scope);
-    return (idx >= 0 && idx <= 1) ? idx : 0;
+    return (idx >= 0 && idx <= 2) ? idx : 0;
 }
 
 inline std::string disposalScopeRadioValue(DisposalScope scope) {
     // LeviLauncher ConfigType::Radio encodes "<selectedIndex>,<opt0>,<opt1>,...".
-    return std::to_string(safeDisposalScopeIndex(scope)) + ",This Chest Only,Any Weaker";
+    return std::to_string(safeDisposalScopeIndex(scope)) +
+           ",This Chest Only,Any Weaker,All Spare Armor";
 }
 
 inline DisposalScope parseDisposalScopeRadio(
@@ -335,6 +364,41 @@ inline DisposalScope parseDisposalScopeRadio(
     }
     if (token == "1" || token == "Any Weaker" || token == "any_weaker") {
         return DisposalScope::AnyWeaker;
+    }
+    if (token == "2" || token == "All Spare Armor" || token == "all_spare" ||
+        token == "All Spare") {
+        return DisposalScope::AllSpare;
+    }
+    return fallback;
+}
+
+inline std::string_view disposalTargetLabel(DisposalTarget target) noexcept {
+    switch (target) {
+        case DisposalTarget::Drop: return "Drop On Ground";
+        case DisposalTarget::OpenContainer:
+        default:                   return "Open Container";
+    }
+}
+
+inline int safeDisposalTargetIndex(DisposalTarget target) noexcept {
+    const int idx = static_cast<int>(target);
+    return (idx >= 0 && idx <= 1) ? idx : 0;
+}
+
+inline std::string disposalTargetRadioValue(DisposalTarget target) {
+    // LeviLauncher ConfigType::Radio encodes "<selectedIndex>,<opt0>,<opt1>,...".
+    return std::to_string(safeDisposalTargetIndex(target)) + ",Open Container,Drop On Ground";
+}
+
+inline DisposalTarget parseDisposalTargetRadio(
+    std::string_view raw,
+    DisposalTarget fallback = DisposalTarget::OpenContainer) noexcept {
+    const std::string_view token = trimRadioToken(raw);
+    if (token == "0" || token == "Open Container" || token == "open_container") {
+        return DisposalTarget::OpenContainer;
+    }
+    if (token == "1" || token == "Drop On Ground" || token == "drop" || token == "Drop") {
+        return DisposalTarget::Drop;
     }
     return fallback;
 }
@@ -734,6 +798,20 @@ inline bool isDisposable(const ArmorPiece& piece, const Config& cfg) noexcept {
     return true;
 }
 
+// Does this piece carry any enchantment at all? Used by the wider "keep
+// anything enchanted" guard that All Spare Armor offers, where the rule
+// reaches pieces the player deliberately owns rather than loot.
+inline bool hasAnyEnchant(const ArmorPiece& piece) noexcept {
+    if (!piece.valid) return false;
+    const ArmorEnchants& e = piece.enchants;
+    return e.protection > 0 || e.fireProtection > 0 || e.featherFalling > 0 ||
+           e.blastProtection > 0 || e.projectileProtection > 0 || e.thorns > 0 ||
+           e.respiration > 0 || e.depthStrider > 0 || e.aquaAffinity > 0 ||
+           e.unbreaking > 0 || e.frostWalker > 0 || e.mending > 0 ||
+           e.curseOfBinding > 0 || e.curseOfVanishing > 0 || e.soulSpeed > 0 ||
+           e.swiftSneak > 0 || e.otherCount > 0;
+}
+
 // Why one inventory slot was or was not handed back, so the decision can be
 // read in a log and asserted in a test instead of inferred.
 enum class DisposalVerdict : std::uint8_t {
@@ -761,6 +839,12 @@ inline std::string_view describeDisposalVerdict(DisposalVerdict verdict) noexcep
 
 // The verdict for one candidate piece. `inScope` is supplied by the caller: it
 // knows whether this piece arrived from the container this session.
+//
+// Nothing here asks which piece the equip path would wear: the comparison with
+// the worn piece already answers it. A candidate that beats what is worn (or
+// ties with it) is kept, which is exactly the piece the equip path would pick
+// for that slot, so the disposal rule can never take away the set the module is
+// in the middle of building.
 inline DisposalVerdict judgeDisposal(
     const ArmorPiece& candidate,
     const std::array<ArmorPiece, kArmorSlotCount>& equipped,
@@ -769,6 +853,10 @@ inline DisposalVerdict judgeDisposal(
     if (!cfg.cleanUpArmor) return DisposalVerdict::RuleOff;
     if (!candidate.isWearableArmor()) return DisposalVerdict::NotArmor;
     if (cfg.keepEnchantedArmor && hasKeepWorthyEnchant(candidate)) {
+        return DisposalVerdict::Protected;
+    }
+    if (cfg.keepAnyEnchanted && cfg.disposalScope == DisposalScope::AllSpare &&
+        hasAnyEnchant(candidate)) {
         return DisposalVerdict::Protected;
     }
     if (cfg.disposalScope == DisposalScope::SessionLoot && !inScope) {
@@ -783,9 +871,12 @@ inline DisposalVerdict judgeDisposal(
     // it is about to be equipped, not thrown away.
     if (!worn.isWearableArmor()) return DisposalVerdict::SlotEmpty;
 
+    const double threshold =
+        cfg.disposalScope == DisposalScope::AllSpare ? 0.0 : kDisposalMarginScore;
+
     const double wornScore = scoreArmorPiece(worn, cfg);
     const double candScore = scoreArmorPiece(candidate, cfg);
-    if (wornScore - candScore <= kDisposalMarginScore) {
+    if (wornScore - candScore <= threshold) {
         return DisposalVerdict::NotClearlyBeaten;
     }
     return DisposalVerdict::Dispose;
@@ -798,9 +889,11 @@ struct DisposalAction {
     double wornScore = 0.0;
     double candidateScore = 0.0;
     std::string expectedRawNameId{};
+    int expectedCount = 0;
+    int expectedDamage = 0;
 };
 
-// Picks one piece to hand back per call - the weakest loser first, so the
+// Picks one piece to dispose of per call - the weakest loser first, so the
 // worst junk goes first and a single failed transfer cannot stall the rest.
 // `inScope[i]` tells whether inventory[i] is in scope for the SessionLoot rule.
 //
@@ -839,6 +932,7 @@ inline DisposalAction selectDisposalAction(
             best.wornScore =
                 scoreArmorPiece(equipped[static_cast<std::size_t>(candidate.slot)], cfg);
             best.expectedRawNameId = candidate.rawNameId;
+            best.expectedDamage = candidate.damage;
         }
     }
     return best;

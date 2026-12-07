@@ -1,9 +1,10 @@
 # Auto Armor 1.0.1 — release notes
 
 `AutoArmor.levipack`, entry `libAutoArmor.so`, Minecraft Bedrock 1.26.60.x.
-Everything below is new since 1.0.0. Settings carry over; the two new ones are
-off by default, so an existing install behaves exactly as before until they are
-switched on.
+Everything below is new since 1.0.0. Settings carry over: an existing config is
+read exactly as it was, and a config written before **Disposal Target** existed
+stays on `Open Container`, so nothing a player already owns starts being dropped
+on an upgrade.
 
 ---
 
@@ -15,20 +16,51 @@ The chest-raid companion. With a storage screen open, every armor piece that is
 clearly beaten by what you already wear is put **back into that open
 container** — a chest run now ends with the best set worn and nothing left
 filling the inventory. The piece an upgrade just took off goes the same way.
+**Disposal Target** can send those pieces to the ground instead; see
+[Drop On Ground](#drop-on-ground) below.
 
-Off by default. Three settings come with it:
+Off by default. Four settings come with it:
 
 | Setting | Default | What it does |
 |---|---|---|
 | **Clean Up Armor** | off | The rule itself |
 | **Disposal Scope** | `This Chest Only` | `This Chest Only` touches only armor that arrived during this visit; `Any Weaker` considers the whole inventory |
 | **Keep Enchanted Armor** | on | Mending, Thorns and Protection III and above are kept whatever they score |
+| **Disposal Target** | `Drop On Ground` | `Open Container` hands the piece to the open container; `Drop On Ground` throws it on the ground where you are standing |
+
+### Drop On Ground
+
+The second disposal target. Instead of handing a leftover piece to a chest, it
+goes on the ground as a real world item — the same `ItemStackRequest` the game
+builds when you drag a piece out of the inventory window, so the server
+validates it exactly as it validates your own drop. Nothing is written into slot
+memory and no item is deleted.
+
+It works from your **own inventory screen** as well as from a storage screen,
+because that is where a hand-drop happens; `Open Container` still only acts on a
+storage screen. On the inventory screen the rule takes **every piece that is not
+worn**, weakest first — including a spare as good as or better than what you
+wear. The container rule's "clear loss" margin, its session scope and its
+enchantment guards exist to protect armor you chose to keep, and that is not what
+an explicit drop means, so they do not apply here. Two things are still held
+back: a piece that would be *worn* (the best item for an empty armor slot) is
+left for the equip path, and nothing is dropped while something sits on the
+cursor.
+
+Only the stock container target keeps its old rules; a fresh install starts on
+`Drop On Ground`, while a config saved before this setting existed is pinned to
+`Open Container` so an upgrade never starts dropping a player's armor.
 
 It hands items away, so every doubt resolves towards keeping them: nothing runs
-without a storage screen in front of you, the worn piece has to win by a real
-margin rather than a hair's breadth, an unreadable worn set stops the rule
-outright, a container with no free slot keeps the piece, and nothing is ever
-dropped on the ground.
+without a screen open in front of you, the worn piece has to win by a real margin
+rather than a hair's breadth, an unreadable worn set stops the rule outright, and
+a container with no free slot keeps the piece.
+
+The drop is the one call in this module that no signature covers, so it is
+guarded by a layout check: `ContainerManagerController::handleDrop` is vtable
+slot 23, and it is only called when the manager's table still matches the four
+implementations those slot numbers were derived from. If the game's table moved,
+the piece stays in the inventory.
 
 ### On-screen button
 
@@ -79,11 +111,17 @@ Button** setting (on by default).
 Auto Armor 1.0.1
 
 • NEW — Clean Up Armor
-  With a chest open, armor that clearly loses to what you wear goes back
-  into that chest, so a raid ends with the best set worn and a clean
-  inventory. Off by default. Disposal Scope (This Chest Only / Any Weaker)
-  and Keep Enchanted Armor come with it. Nothing is ever dropped on the
-  ground, and a near-tie is kept as a spare.
+  Leftover armor is disposed of so a raid ends with the best set worn and a
+  clean inventory. Off by default. Disposal Scope (This Chest Only / Any
+  Weaker), Keep Enchanted Armor and Disposal Target come with it.
+
+• NEW — Drop On Ground
+  The new Disposal Target. Instead of handing a piece to the open chest it
+  goes on the ground as a real item, exactly like dragging it out of the
+  inventory yourself — and the inventory screen is enough, no chest needed.
+  It takes every piece that is not worn, spares as good as yours included,
+  while a piece you would wear and anything on your cursor are held back.
+  Open Container is still there and keeps its old, narrow rules.
 
 • NEW — On-screen button
   A floating keycap toggles the module from the HUD: grey off, green on.

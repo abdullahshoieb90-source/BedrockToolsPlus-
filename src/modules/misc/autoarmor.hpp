@@ -24,6 +24,14 @@ public:
     bool cleanUpArmor = false;
     int disposalScope = static_cast<int>(bedrocktools::autoarmor::DisposalScope::SessionLoot);
     bool keepEnchantedArmor = true;
+    // Where a disposed piece goes. Drop is the ground, through the game's own
+    // drop transfer, so it looks exactly like the player dropping it by hand.
+    // A fresh install drops: that is what the option is for. A config written
+    // before this setting existed has no "disposalTarget" key, and loadConfig
+    // pins those to OpenContainer so an upgrade never starts dropping pieces a
+    // player was only ever having handed back.
+    int disposalTarget = static_cast<int>(bedrocktools::autoarmor::DisposalTarget::Drop);
+    bool keepAnyEnchanted = true;
     bool showScreenButton = true;
 
     AutoArmorModule();
