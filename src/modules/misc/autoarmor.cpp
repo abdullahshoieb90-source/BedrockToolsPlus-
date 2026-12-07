@@ -134,18 +134,17 @@ struct alignas(4) ItemTransferAmountBox {
 static_assert(sizeof(ItemTransferAmountBox) == 12, "ItemTransferAmount ABI");
 static_assert(offsetof(ItemTransferAmountBox, tag) == 4, "ItemTransferAmount ABI");
 
-// ItemTransferAmount is passed BY VALUE. LeviLamina's header for 1.26.x, which is
-// generated from this very library, declares it
+// The header declares this parameter BY VALUE
 //     handleDrop(SlotData const& srcSlot, ItemTransferAmount const transferAmount)
-// with no `&`, and the mangled name on a stripped table says the same thing
-// (`...ERK8SlotData18ItemTransferAmount`, not `...RK18ItemTransferAmount`).
-// scripts/verify_handle_drop.py checks both on a real library.
+// but ItemTransferAmount has a destructor and a copy constructor, which makes it
+// non-trivial for the purpose of calls -- and both AAPCS64 and the x86-64 C++
+// ABI pass such a type as a pointer to a caller-owned temporary. So the
+// reference below is what the game actually receives; declaring the parameter
+// by value here would agree with the source text and disagree with the wire.
 //
-// How the words actually arrive is decided by the platform ABI, not by the
-// pointer type written here: a non-trivial 12-byte aggregate is passed by
-// invisible reference on x86-64 and in registers on AArch64. The signature below
-// is what the host tests can call; on the device the words are the same either
-// way. scripts/verify_handle_drop.py reports which form a given build uses.
+// Checked by compiling the by-value declaration for aarch64: the parameter
+// arrives as `[DW_OP_deref] $x1`, a pointer, not as two registers.
+// scripts/verify_handle_drop.py reports the same shape from a real library.
 using ContainerManagerHandleDropFn = bool (*)(void* manager,
                                               const BedrockSlotData& srcSlot,
                                               const ItemTransferAmountBox& transferAmount);

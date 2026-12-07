@@ -19,12 +19,24 @@ struct SlotData {
 };
 
 // The game's ItemTransferAmount: two 4-byte words and a bool, 12 bytes, with
-// the tag at offset 4. Deliberately NOT a plain struct with the tag first.
+// the tag at offset 4. It also declares a destructor and a copy constructor,
+// exactly as LeviLamina's header does, because that is what makes the type
+// non-trivial for the purpose of calls -- and therefore passed by invisible
+// reference rather than in registers. Leaving those out would make the fixture
+// describe a different ABI than the game's.
 struct ItemTransferAmount {
-    std::int32_t value;
-    std::int32_t tag;
-    std::uint8_t hasLimit;
+    std::int32_t value = 0;
+    std::int32_t tag = 0;
+    std::uint8_t hasLimit = 0;
+
+    ItemTransferAmount();
+    ItemTransferAmount(ItemTransferAmount const&);
+    ~ItemTransferAmount();
 };
+
+ItemTransferAmount::ItemTransferAmount() = default;
+ItemTransferAmount::ItemTransferAmount(ItemTransferAmount const&) = default;
+ItemTransferAmount::~ItemTransferAmount() = default;
 
 extern "C" std::uint8_t g_sink;  // keeps the reads from being optimised away
 

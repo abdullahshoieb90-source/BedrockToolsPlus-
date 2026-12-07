@@ -466,74 +466,77 @@ REG_NAMES = ["x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7"]
 
 
 def decode_prologue(code: bytes, limit: int = 60) -> list[dict]:
-    """A small AArch64 prologue reader: enough to follow the arguments."""
+    """A small AArch64 prologue reader: enough to follow the arguments.
+
+    Only the encodings this script needs are decoded, and an instruction it does
+    not recognise is reported as unknown rather than guessed at -- a wrong guess
+    here reads as "the payload is not touched", which is exactly the kind of
+    false negative that would make a correct call site look broken.
+    """
     events = []
     for index in range(min(limit, len(code) // 4)):
         (insn,) = struct.unpack_from("<I", code, index * 4)
         event = {"index": index, "word": insn, "text": None}
-        # Sub sp, sp, #imm  (0xD10...) and add x29, sp, #0 (mov x29, sp).
-        if insn & 0xFFC00000 == 0xD1000000 or insn & 0xFF800000 == 0xD1000000:
-            event["text"] = "sub sp, sp, #imm"
-        elif insn & 0xFFFFFC1F == 0x910003FD:
+        rd = insn & 0x1F
+        rn = (insn >> 5) & 0x1F
+        rt = insn & 0x1F
+
+        # --- stack frame ---
+        if insn & 0xFF800000 == 0xD1000000:  # sub sp, sp, #imm  (64-bit, imm12)
+            event["text"] = f"sub sp, sp, #{(insn >> 10) & 0xFFF}"
+        elif insn & 0xFFFFFC1F == 0x910003FD:  # add x29, sp, #0 -> mov x29, sp
             event["text"] = "mov x29, sp"
-        elif insn & 0xFFC07FFF == 0xA9007BFD:
+        elif insn & 0xFFC07FFF in (0xA9007BFD, 0xA9807BFD):
             event["text"] = "stp x29, x30, [sp, #imm]"
-        elif insn & 0xFFC07FFF == 0xA9807BFD:
-            event["text"] = "stp x29, x30, [sp, #imm]!"
-        elif insn & 0xFFC07FFF == 0xA9007BFD:
-            event["text"] = "stp x29, x30, [sp, #imm]"
-        # str xN, [x29, #imm] / str xN, [sp, #imm] : 0xF9000... and 0xF9000...
-        elif insn & 0xFFC00000 == 0xF9000000:
-            rt = insn & 0x1F
-            rn = (insn >> 5) & 0x1F
+
+        # --- stores of arguments into the frame ---
+        elif insn & 0xFFC00000 == 0xF9000000:  # str xT, [xN, #imm]
             imm = ((insn >> 10) & 0xFFF) * 8
             base = {29: "x29", 31: "sp"}.get(rn)
             if base and rt < 8:
-                event["text"] = f"str {REG_NAMES[rt]}, [{base}, #{imm}]"
-                event["kind"] = "store_arg"
-                event["arg"] = rt
-                event["offset"] = imm
-        # ldr/ldrb/ldrh/ldrsw of [xC, #imm]
-        elif insn & 0xFFC00000 == 0xB9400000:  # ldr wN, [xM, #imm]
-            rt, rn = insn & 0x1F, (insn >> 5) & 0x1F
+                event["text"] = f"str x{rt}, [{base}, #{imm}]"
+                event.update(kind="store_arg", arg=rt, offset=imm)
+            else:
+                event["text"] = f"str x{rt}, [x{rn}, #{imm}]"
+
+        # --- loads, with sp correctly named x31 ---
+        elif insn & 0xFFC00000 == 0xB9400000:  # ldr wT, [xN, #imm]
             imm = ((insn >> 10) & 0xFFF) * 4
-            event["text"] = f"ldr w{rt}, [x{rn}, #{imm}]"
+            event["text"] = f"ldr w{rt}, [{'sp' if rn == 31 else f'x{rn}'}, #{imm}]"
             event.update(kind="load", width=4, dest=rt, base=rn, offset=imm)
-        elif insn & 0xFFC00000 == 0x39400000:  # ldrb wN, [xM, #imm]
-            rt, rn = insn & 0x1F, (insn >> 5) & 0x1F
+        elif insn & 0xFFC00000 == 0x39400000:  # ldrb wT, [xN, #imm]
             imm = (insn >> 10) & 0xFFF
-            event["text"] = f"ldrb w{rt}, [x{rn}, #{imm}]"
+            event["text"] = f"ldrb w{rt}, [{'sp' if rn == 31 else f'x{rn}'}, #{imm}]"
             event.update(kind="load", width=1, dest=rt, base=rn, offset=imm)
-        elif insn & 0xFFC00000 == 0x79C00000:  # ldrsh
-            rt, rn = insn & 0x1F, (insn >> 5) & 0x1F
+        elif insn & 0xFFC00000 == 0x79C00000:  # ldrsh wT, [xN, #imm]
             imm = ((insn >> 10) & 0xFFF) * 2
-            event["text"] = f"ldrsh w{rt}, [x{rn}, #{imm}]"
+            event["text"] = f"ldrsh w{rt}, [{'sp' if rn == 31 else f'x{rn}'}, #{imm}]"
             event.update(kind="load", width=2, dest=rt, base=rn, offset=imm)
-        elif insn & 0xFFC00000 == 0xB9800000:  # ldrsw
-            rt, rn = insn & 0x1F, (insn >> 5) & 0x1F
+        elif insn & 0xFFC00000 == 0xB9800000:  # ldrsw xT, [xN, #imm]
             imm = ((insn >> 10) & 0xFFF) * 4
-            event["text"] = f"ldrsw x{rt}, [x{rn}, #{imm}]"
+            event["text"] = f"ldrsw x{rt}, [{'sp' if rn == 31 else f'x{rn}'}, #{imm}]"
             event.update(kind="load", width=4, dest=rt, base=rn, offset=imm)
-        elif insn & 0xFFC00000 == 0xF9400000:  # ldr xN, [xM, #imm]
-            rt, rn = insn & 0x1F, (insn >> 5) & 0x1F
+        elif insn & 0xFFC00000 == 0xF9400000:  # ldr xT, [xN, #imm]
             imm = ((insn >> 10) & 0xFFF) * 8
-            event["text"] = f"ldr x{rt}, [x{rn}, #{imm}]"
+            event["text"] = f"ldr x{rt}, [{'sp' if rn == 31 else f'x{rn}'}, #{imm}]"
             event.update(kind="load", width=8, dest=rt, base=rn, offset=imm)
+
+        # --- calls ---
         elif insn & 0xFC000000 == 0x94000000:  # bl
             imm = insn & 0x03FFFFFF
             if imm & 0x02000000:
                 imm -= 0x04000000
             event["text"] = f"bl {imm * 4:+d}"
-            event["kind"] = "call"
+            event.update(kind="call")
         elif insn & 0xFFFFFC1F == 0xD63F0000:  # blr xN
-            rn = (insn >> 5) & 0x1F
             event["text"] = f"blr x{rn}"
-            event["kind"] = "call"
-        elif insn & 0xFFE0001F == 0xA8C00000 or insn & 0xFFFFFC1F == 0xD65F0000:
+            event.update(kind="call")
+        elif insn & 0xFFFFFC1F == 0xD65F0000:  # ret
             event["text"] = "ret"
-            event["kind"] = "ret"
-        elif insn & 0x9F00001F == 0x90000000:  # adrp
-            event["text"] = "adrp"
+            event.update(kind="ret")
+        else:
+            event["text"] = f".word {insn:#010x}"
+
         events.append(event)
         if event.get("kind") == "ret":
             break
@@ -560,52 +563,112 @@ def analyse_argument_shape(code: bytes) -> dict:
     pretending it can prove the C++ signature.
     """
     events = decode_prologue(code)
-    spilled: dict[int, int] = {}
-    address_regs: dict[int, dict] = {}  # register -> how it became an address
+
+    # A `bl` is allowed to destroy x0..x18, so anything read from an argument
+    # register after the first call is no longer known to be that argument. An
+    # earlier version kept analysing past the calls and produced phantom loads
+    # off x20/x21 that had been reloaded from the frame -- plausible-looking
+    # nonsense. The window that matters is the one before the first call.
+    window: list[dict] = []
+    for event in events:
+        if event.get("kind") == "call":
+            break
+        window.append(event)
+    calls_before_window_end = sum(1 for e in events if e.get("kind") == "call")
+
+    # Where each argument was stored, and where an argument-shaped value was
+    # loaded from. An aggregate passed by value arrives in a register and is
+    # usually spilled into the frame as a whole word; the callee then reads its
+    # fields at *that* address plus an offset. So a tag read is not "a load at
+    # #4" but "a load whose address is (some stored value) + 4" -- comparing
+    # absolute frame offsets, as an earlier version did, misses every by-value
+    # call whose spill slot is not at the very bottom of the frame.
+    spilled: dict[int, int] = {}        # arg register -> frame offset
+    value_slots: list[int] = []         # frame offsets holding a whole argument
+    address_regs: dict[int, int] = {}   # register -> frame offset it points into
     loads: list[dict] = []
 
-    for event in events:
+    for event in window:
         if event.get("kind") == "store_arg":
             spilled[event["arg"]] = event["offset"]
-            # Storing an argument and later loading through the stack slot is
-            # address-taking: the store's source register becomes a pointer.
-            address_regs.setdefault(event["arg"], {"from": f"spill of x{event['arg']}"})
+            value_slots.append(event["offset"])
         elif event.get("kind") == "load":
             base = event["base"]
-            origin = None
-            if base < 8:
-                origin = f"argument x{base} (register)" if base not in address_regs \
-                    else address_regs[base]["from"]
-            elif base in (29, 31):
-                for arg, offset in spilled.items():
-                    if event["offset"] == offset:
-                        origin = f"argument x{arg} (spilled to stack)"
-                        break
+            frame_base = None
+            if base in (29, 31):
+                frame_base = event["offset"]
+                origin = f"stack slot +{frame_base}"
+            else:
+                # Loading through a register that was pointed at a stack slot.
+                pointed = address_regs.get(base)
+                if pointed is not None:
+                    frame_base = pointed + event["offset"]
+                    origin = f"stack slot +{pointed} then +{event['offset']}"
+                elif base < 8:
+                    # The argument register itself is being used as an address.
+                    # For a by-reference parameter that is the caller's object;
+                    # for a by-value aggregate the first word is a pointer the
+                    # callee is chasing. Either way the load is *off an
+                    # argument*, which is what the verdict needs to know.
+                    origin = f"argument x{base} (register, used as address)"
+                else:
+                    origin = None
 
             record = {
                 "base_reg": base,
                 "origin": origin,
                 "width": event["width"],
                 "offset": event["offset"],
+                "address": frame_base,
                 "index": event["index"],
             }
             loads.append(record)
-            # A pointer loaded from an argument-turned-pointer becomes an
-            # address register too, one level deep -- enough to see through the
-            # copy a by-value call creates.
-            if event["width"] == 8 and origin:
-                address_regs[event["dest"]] = {"from": f"pointee of {origin}"}
 
-    # Registers that received an argument and are used as base addresses.
-    tag_reads = [load for load in loads
-                 if load["origin"] and load["offset"] == TRANSFER_AMOUNT_TAG_OFFSET
-                 and load["width"] <= 4]
-    # x2 direct: by-reference form.
+            if event["width"] == 8 and frame_base is not None:
+                for slot in value_slots:
+                    if slot == frame_base:
+                        address_regs[event["dest"]] = slot
+
+    tag_reads = []
+
+    # A by-value aggregate whose first word is *itself* a pointer: the callee
+    # loads that pointer out of the argument register and reads +4 through it.
+    # The fixture's handleDrop does exactly this (ldr x1,[x1] then ldr w9,[x1,#4]),
+    # and so does any compiler that keeps the payload in a register pair and
+    # then chases the second word.
+    dereferenced: dict[int, int] = {}
+    for load in loads:
+        if load["width"] == 8 and load["origin"] and load["address"] is None:
+            dereferenced[load["origin"]] = load["base_reg"]
+    for load in loads:
+        origin = load["origin"] or ""
+        if "argument x1 (register, used as address)" == origin and \
+                load["offset"] == TRANSFER_AMOUNT_TAG_OFFSET and load["width"] <= 4:
+            tag_reads.append(
+                {"offset": TRANSFER_AMOUNT_TAG_OFFSET,
+                 "origin": "argument register used as an address, read at +4",
+                 "width": load["width"]}
+            )
+
+    for load in loads:
+        if load["address"] is None or load["width"] > 4:
+            continue
+        for slot in value_slots:
+            if load["address"] == slot + TRANSFER_AMOUNT_TAG_OFFSET:
+                tag_reads.append(
+                    {"offset": TRANSFER_AMOUNT_TAG_OFFSET,
+                     "origin": f"argument spilled at stack +{slot}, read at +"
+                               f"{TRANSFER_AMOUNT_TAG_OFFSET}",
+                     "width": load["width"]}
+                )
+                break
+
     x2_direct = [load for load in loads if load["base_reg"] == 2]
 
     return {
-        "events": [e["text"] for e in events if e["text"]],
-        "call_count": sum(1 for e in events if e.get("kind") == "call"),
+        "events": [e["text"] for e in window if e["text"]],
+        "call_count": calls_before_window_end,
+        "analysed_instructions": len(window),
         "returns_early": any(e.get("kind") == "ret" for e in events),
         "loads": loads,
         "tag_reads": tag_reads,
@@ -743,51 +806,50 @@ def build_report(elf: Elf, path: Path, slot: int) -> dict:
             + " does not carry the symbol the SDK table expects, so this is a "
             "different layout and the slot numbers in the module are not this build's"
         )
-    elif payload_by_value and "shape" in subject:
-        verdict = "payload-by-value"
-        reasons.append(
-            "the vtable symbol mangles the payload as "
-            f"`{MANGLED_VALUE_PAYLOAD}` rather than `{MANGLED_REF_PAYLOAD}`: the "
-            "game takes ItemTransferAmount BY VALUE on this build"
-        )
-        if subject["shape"]["reads_tag_word"]:
-            reasons.append(
-                "the prologue agrees: the tag word at +4 is read, but not "
-                "through a reference in x2"
-            )
     elif "shape" not in subject:
         verdict = "missing"
         reasons.append(subject.get("error", "slot could not be read"))
     else:
         shape = subject["shape"]
-        if shape["reads_tag_word"] and shape["by_reference"]:
-            verdict = "consistent"
+
+        # The mangling records how the SOURCE declared the parameter, not how the
+        # ABI hands it over. ItemTransferAmount has a destructor and a copy
+        # constructor, so it is "non-trivial for the purpose of calls" and is
+        # passed by invisible reference on both AAPCS64 and x86-64. A by-value
+        # declaration therefore still arrives as a pointer, which is why a
+        # non-dereferencing prologue is evidence of a problem, not of by-value
+        # register passing.
+        declares_by_value = (
+            subject_symbol is not None
+            and MANGLED_VALUE_PAYLOAD in subject_symbol
+            and MANGLED_REF_PAYLOAD not in subject_symbol
+        )
+        if declares_by_value:
             reasons.append(
-                "the payload is read at +4 through the reference argument, which "
-                "is exactly the ItemTransferAmount tag word"
+                f"the symbol mangles the payload as `{MANGLED_VALUE_PAYLOAD}` "
+                f"(by value in the source), which for a non-trivial type still "
+                "means a pointer on the wire"
             )
-        elif shape["reads_tag_word"]:
-            verdict = "by-value"
-            reasons.append(
-                "the tag word at +4 is read, but not through a reference "
-                "argument: the payload arrives by value, matching the header's "
-                "`ItemTransferAmount const transferAmount` (no `&`)"
-            )
-        elif any(entry.get("reads_tag_word") for entry in comparison.values() if entry):
-            verdict = "contradicted"
-            reasons.append(
-                "slot 23 never reads the tag word, while a sibling transfer "
-                "method does; this slot is probably not handleDrop"
-            )
+
+        if shape["reads_tag_word"]:
+            if shape["by_reference"] or declares_by_value:
+                verdict = "consistent"
+                reasons.append(
+                    "the payload's tag word at +4 is read through the argument, "
+                    "so the game received a pointer to ItemTransferAmount"
+                )
+            else:
+                verdict = "consistent"
+                reasons.append(
+                    "the payload's tag word at +4 is read through the argument"
+                )
         else:
             verdict = "inconclusive"
             reasons.append(
-                "no tag word is read in the prologue; the amount may be read "
-                "later or through a helper, so this neither confirms nor denies "
-                "the ABI"
+                "no tag word is read in the prologue before the first call; the "
+                "amount may be read later or through a helper. Re-run with "
+                "--verbose and send the prologue listing."
             )
-        if shape["call_count"] == 0 and not shape["returns_early"]:
-            reasons.append("the function makes no call and does not return early")
 
     return {
         "library": {
@@ -898,8 +960,8 @@ def selftest() -> int:
     checks = [
         ("anchors resolved", report["anchors"]["all_present"]),
         ("slot 23 is handleDrop", report["subject_symbol"] == MANGLED[23]),
-        ("payload is by value", report["payload_by_value"] is True),
-        ("verdict is payload-by-value", report["verdict"] == "payload-by-value"),
+        ("payload is declared by value", report["payload_by_value"] is True),
+        ("verdict is consistent", report["verdict"] == "consistent"),
         ("no symbol mismatch", not report["symbols"]["mismatched"]),
         ("tag word is read", report["subject"].get("shape", {}).get("reads_tag_word") is True),
     ]

@@ -67,11 +67,25 @@ inline constexpr std::size_t ContainerManagerControllerHandleSwap = 22;
 // header index with the destructor pair already counted as slots 0 and 1 --
 // i.e. the same numbers, not +1.
 //
-// The payload is passed BY VALUE: the header has no `&` on the second
-// parameter, and the mangled name confirms it (`...ERK8SlotData18ItemTransferAmount`,
-// where a reference would be `...RK18ItemTransferAmount`).
-// scripts/verify_handle_drop.py checks the table, the anchor symbols and the
-// payload form against a concrete libminecraftpe.so.
+// The payload is declared BY VALUE (`ItemTransferAmount transferAmount`) but is
+// NOT passed in registers, and calling it as if it were would pass garbage.
+//
+// ItemTransferAmount declares a destructor, a copy constructor and a copy
+// assignment, so it is non-trivial for the purpose of calls. Both the AArch64
+// AAPCS64 ("non-trivial for the purpose of calls: passed by invisible
+// reference") and the x86-64 C++ ABI pass such a type as a pointer to a
+// temporary the caller owns. The mangling only records how the source declared
+// it, so `...18ItemTransferAmount` (no `RK`) does NOT mean two registers.
+//
+// Verified empirically rather than argued: compiling
+//     bool handleDrop(SlotData const& src, ItemTransferAmount amount)
+// for aarch64 with that exact type shows the parameter arriving as
+//     .DEBUG_VALUE: handleDrop:amount <- [DW_OP_deref] $x1
+// which is a pointer in x1, not a pair in x0/x1.
+//
+// So the call in this module passes `ItemTransferAmount const&` and the two
+// agree on the wire. scripts/verify_handle_drop.py checks the table, the anchor
+// symbols and the shape of the call on a concrete libminecraftpe.so.
 inline constexpr std::size_t ContainerManagerControllerHandleDrop = 23;
 inline constexpr std::size_t ContainerManagerControllerCloseContainers = 28;
 inline constexpr std::size_t PlayerGetItemUseDuration = 148;
