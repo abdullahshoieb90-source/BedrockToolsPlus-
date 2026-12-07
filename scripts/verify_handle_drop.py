@@ -117,6 +117,10 @@ TRANSFER_AMOUNT_TAG_OFFSET = 4
 # ItemTransferAmountTag { RequestAmount = 0, TakeType = 1, PlaceType = 2 }.
 TAG_NAMES = {0: "RequestAmount", 1: "TakeType", 2: "PlaceType"}
 
+# Bumped whenever the analysis changes in a way that alters a verdict, so a
+# notebook that silently runs a stale copy can be detected instead of believed.
+TOOL_VERSION = "3"
+
 RTTI_PREFIX = "_ZTVN22ContainerManagerControllerE"
 RTTI_TYPEINFO = "_ZTIN22ContainerManagerControllerE"
 RTTI_TYPE_NAME = "26ContainerManagerController"
@@ -981,6 +985,9 @@ def main(argv: list[str]) -> int:
     )
     parser.add_argument("library", type=Path, nargs="?", help="path to libminecraftpe.so")
     parser.add_argument(
+        "--version", action="store_true", help="print the tool version and exit"
+    )
+    parser.add_argument(
         "--selftest", action="store_true",
         help="check the reader against tests/fixtures/fake_manager.so and exit",
     )
@@ -993,6 +1000,10 @@ def main(argv: list[str]) -> int:
         "--verbose", "-v", action="store_true", help="print the decoded prologue"
     )
     args = parser.parse_args(argv)
+
+    if args.version:
+        print(TOOL_VERSION)
+        return 0
 
     if args.selftest:
         return selftest()
