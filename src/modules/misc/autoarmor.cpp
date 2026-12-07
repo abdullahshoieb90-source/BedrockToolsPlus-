@@ -134,6 +134,18 @@ struct alignas(4) ItemTransferAmountBox {
 static_assert(sizeof(ItemTransferAmountBox) == 12, "ItemTransferAmount ABI");
 static_assert(offsetof(ItemTransferAmountBox, tag) == 4, "ItemTransferAmount ABI");
 
+// ItemTransferAmount is passed BY VALUE. LeviLamina's header for 1.26.x, which is
+// generated from this very library, declares it
+//     handleDrop(SlotData const& srcSlot, ItemTransferAmount const transferAmount)
+// with no `&`, and the mangled name on a stripped table says the same thing
+// (`...ERK8SlotData18ItemTransferAmount`, not `...RK18ItemTransferAmount`).
+// scripts/verify_handle_drop.py checks both on a real library.
+//
+// How the words actually arrive is decided by the platform ABI, not by the
+// pointer type written here: a non-trivial 12-byte aggregate is passed by
+// invisible reference on x86-64 and in registers on AArch64. The signature below
+// is what the host tests can call; on the device the words are the same either
+// way. scripts/verify_handle_drop.py reports which form a given build uses.
 using ContainerManagerHandleDropFn = bool (*)(void* manager,
                                               const BedrockSlotData& srcSlot,
                                               const ItemTransferAmountBox& transferAmount);

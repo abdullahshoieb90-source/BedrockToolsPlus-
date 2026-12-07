@@ -327,6 +327,25 @@ bedrocktools::events::RuntimeListener<bedrocktools::events::LocalPlayerTickEvent
 );
 ```
 
+### Verifying the ground-drop ABI
+
+Auto Armor's `Drop On Ground` target calls `ContainerManagerController::handleDrop`, the one native call in this project that no byte signature covers. `scripts/verify_handle_drop.py` checks it against a real `libminecraftpe.so`, read-only:
+
+```sh
+python3 scripts/verify_handle_drop.py /path/to/libminecraftpe.so --verbose
+python3 scripts/verify_handle_drop.py /path/to/libminecraftpe.so --json report.json
+python3 scripts/verify_handle_drop.py --selftest   # runs in CI
+```
+
+It finds the class's vtable through its RTTI, walks the relocations, prints every slot with the symbol that fills it, and reports whether slot 23 really is `handleDrop`, whether the anchors the module resolves by RTTI (9, 11, 14, 22) and `closeContainers` (28) land where the SDK table says, and whether the payload is passed by value or by reference — the mangled name answers that last question outright. `tools/autoarmor_drop_colab.ipynb` runs the same check in Colab, where the 342 MB library lives on Drive.
+
+The selftest builds nothing: it reads `tests/fixtures/fake_manager.so`, a cross-compiled AArch64 stand-in for the class. To rebuild that fixture (it is not committed, `*.so` is ignored):
+
+```sh
+clang++ --target=aarch64-linux-gnu -shared -fPIC -O2 \
+    tests/fixtures/fake_manager_controller.cpp -o tests/fixtures/fake_manager.so
+```
+
 ## Contributing
 
 Pull requests are highly appreciated. Keep changes focused, preserve the existing project structure, and test changes against the intended Minecraft version before submitting them.

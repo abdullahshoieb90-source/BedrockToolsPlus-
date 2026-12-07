@@ -43,35 +43,35 @@ inline constexpr std::size_t ContainerManagerControllerGetTakeableItemStackBase 
 inline constexpr std::size_t ContainerManagerControllerHandleTakeAll = 11;
 inline constexpr std::size_t ContainerManagerControllerHandlePlaceOne = 14;
 inline constexpr std::size_t ContainerManagerControllerHandleSwap = 22;
-// ContainerManagerController::handleDrop(SlotData const&, ItemTransferAmount).
+// ContainerManagerController::handleDrop(SlotData const& srcSlot,
+//                                        ItemTransferAmount transferAmount).
 //
-// Derived, not guessed. The LeviLamina client SDK header for 1.26.x declares
-// the class's virtuals in this order (index counted from the vtable address
-// point, header order preserved):
-//    0 ~dtor               1 postInit            2 registerContainerCallbacks
-//    3 setPreviewItemName  4 setItemName         5 getPreviewItemName
-//    6 getItemName         7 updatePreviewItem   8 getTakeableItemStackBase
-//    9 handleTakeAmount   10 handleTakeAll      11 handlePlaceAll
-//   12 handleTakeHalf     13 handlePlaceOne     14 handlePlaceAmount
-//   15 handleAutoPlace    16 handleAutoPlaceStack
-//   17 handleSplitSingle  18 handleSplitMultiple 19 (overload)
-//   20 handleCoalesce     21 handleSwap         22 handleDrop
-//   23 handleDestroy      24 (overload)        25 handleConsume
-//   26 handleAddToStack   27 closeContainers
+// Derived, then VERIFIED. The LeviLamina header for 1.26.x, which is generated
+// from the shipped library itself, lists the virtuals in this order (header
+// index, destructor pair first):
+//    0 ~dtor (S)  1 ~dtor (C)  2 postInit           3 registerContainerCallbacks
+//    4 setPreviewItemName        5 setItemName       6 getPreviewItemName
+//    7 getItemName               8 updatePreviewItem 9 getTakeableItemStackBase
+//   10 handleTakeAmount         11 handleTakeAll    12 handlePlaceAll
+//   13 handleTakeHalf           14 handlePlaceOne   15 handlePlaceAmount
+//   16 handleAutoPlace          17 handleAutoPlaceStack
+//   18 handleSplitSingle        19 handleSplitMultiple  20 handleSplitMultiple (2)
+//   21 handleCoalesce           22 handleSwap       23 handleDrop
+//   24 handleDestroy (SelectedSlotInfo)  25 handleDestroy (SlotData)
+//   26 handleConsume            27 handleAddToStack 28 closeContainers
+// (29 isOutputSlot, 30 _updateItemStackRequest and the protected _on* hooks
+// follow; the module never touches them.)
 //
-// Every slot this SDK already used sits exactly one index above its position
-// in that list: getTakeable 8 -> 9, takeAll 9 -> 11 (after placeAll),
-// placeOne 13 -> 14, swap 21 -> 22, closeContainers 27 -> 28. The single extra
-// entry is the destructor pair the header splits into two declarations. The
-// same uniform shift puts handleDrop at 22 + 1 = 23. Two independent sources -
-// the project's own offsets and the SDK header - therefore agree on the whole
-// table, which is the evidence a signature match would otherwise supply.
+// The four anchors the module resolves by RTTI land exactly on 9, 11, 14 and 22
+// in a real table, and closeContainers on 28, so the project's slots are this
+// header index with the destructor pair already counted as slots 0 and 1 --
+// i.e. the same numbers, not +1.
 //
-// The call itself is still guarded: the Auto Armor drop path verifies the
-// neighbouring slots (getTakeable, takeAll, placeOne, swap) hold the
-// implementations this SDK was derived from before it calls slot 23, so a
-// build whose table moved refuses the drop instead of jumping into whatever
-// slot 23 holds there.
+// The payload is passed BY VALUE: the header has no `&` on the second
+// parameter, and the mangled name confirms it (`...ERK8SlotData18ItemTransferAmount`,
+// where a reference would be `...RK18ItemTransferAmount`).
+// scripts/verify_handle_drop.py checks the table, the anchor symbols and the
+// payload form against a concrete libminecraftpe.so.
 inline constexpr std::size_t ContainerManagerControllerHandleDrop = 23;
 inline constexpr std::size_t ContainerManagerControllerCloseContainers = 28;
 inline constexpr std::size_t PlayerGetItemUseDuration = 148;

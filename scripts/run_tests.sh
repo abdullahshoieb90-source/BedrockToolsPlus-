@@ -183,6 +183,17 @@ for source in "${root}"/tests/*_test.cpp; do
     fi
 done
 
+# The native-ABI verifier checks itself against a cross-compiled AArch64 fixture,
+# so a wrong vtable walk or a broken relocation read cannot pass unnoticed.
+printf '\n=== verify_handle_drop.py --selftest ===\n'
+if command -v python3 >/dev/null 2>&1; then
+    if ! python3 "${root}/scripts/verify_handle_drop.py" --selftest; then
+        status=1
+    fi
+else
+    echo "  SKIP: python3 not available"
+fi
+
 printf '\n'
 if [ "${status}" -eq 0 ]; then
     echo "all test binaries passed"

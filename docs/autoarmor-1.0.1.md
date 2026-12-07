@@ -62,6 +62,16 @@ slot 23, and it is only called when the manager's table still matches the four
 implementations those slot numbers were derived from. If the game's table moved,
 the piece stays in the inventory.
 
+Slot 23 and the payload layout were checked against the LeviLamina header, which
+is generated from the shipped library, and `scripts/verify_handle_drop.py` checks
+them again against a concrete `libminecraftpe.so`: the vtable is found through its
+RTTI, every slot is printed with the symbol that fills it, and the anchors land
+where the table says. One thing that check settled: the game takes
+`ItemTransferAmount` **by value**, not by reference — the mangled name is
+`...ERK8SlotData18ItemTransferAmount`, not `...RK18ItemTransferAmount`. The
+module builds the same 12 bytes either way; what differs is how the platform ABI
+hands them over.
+
 ### On-screen button
 
 A floating keycap with a chestplate glyph, drawn the way Better F3 does it.
