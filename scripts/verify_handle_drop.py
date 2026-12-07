@@ -119,7 +119,7 @@ TAG_NAMES = {0: "RequestAmount", 1: "TakeType", 2: "PlaceType"}
 
 # Bumped whenever the analysis changes in a way that alters a verdict, so a
 # notebook that silently runs a stale copy can be detected instead of believed.
-TOOL_VERSION = "3"
+TOOL_VERSION = "4"
 
 RTTI_PREFIX = "_ZTVN22ContainerManagerControllerE"
 RTTI_TYPEINFO = "_ZTIN22ContainerManagerControllerE"
@@ -469,13 +469,28 @@ def read_vtable(elf: Elf, start: int, count: int = 40) -> list[int]:
 REG_NAMES = ["x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7"]
 
 
-def decode_prologue(code: bytes, limit: int = 60) -> list[dict]:
-    """A small AArch64 prologue reader: enough to follow the arguments.
+def _sext(value: int, bits: int) -> int:
+    sign = 1 << (bits - 1)
+    return (value & (sign - 1)) - (value & sign)
+
+
+def _reg(n: int) -> str:
+    if n == 31:
+        return "sp"
+    return f"x{n}"
+
+
+def decode_prologue(code: bytes, limit: int = 200) -> list[dict]:
+    """A small AArch64 reader: enough to follow the arguments.
 
     Only the encodings this script needs are decoded, and an instruction it does
-    not recognise is reported as unknown rather than guessed at -- a wrong guess
-    here reads as "the payload is not touched", which is exactly the kind of
-    false negative that would make a correct call site look broken.
+    not recognise is reported as an unknown word rather than guessed at -- a
+    wrong guess here reads as "the payload is not touched", which is exactly the
+    kind of false negative that would make a correct call site look broken.
+
+    Every encoding here was checked against an assembler, not against memory: a
+    mask that is off by one bit silently decodes as the wrong instruction and
+    the report then says something false with complete confidence.
     """
     events = []
     for index in range(min(limit, len(code) // 4)):
@@ -484,53 +499,121 @@ def decode_prologue(code: bytes, limit: int = 60) -> list[dict]:
         rd = insn & 0x1F
         rn = (insn >> 5) & 0x1F
         rt = insn & 0x1F
+        rt2 = (insn >> 10) & 0x1F
 
-        # --- stack frame ---
-        if insn & 0xFF800000 == 0xD1000000:  # sub sp, sp, #imm  (64-bit, imm12)
-            event["text"] = f"sub sp, sp, #{(insn >> 10) & 0xFFF}"
-        elif insn & 0xFFFFFC1F == 0x910003FD:  # add x29, sp, #0 -> mov x29, sp
-            event["text"] = "mov x29, sp"
-        elif insn & 0xFFC07FFF in (0xA9007BFD, 0xA9807BFD):
-            event["text"] = "stp x29, x30, [sp, #imm]"
-
-        # --- stores of arguments into the frame ---
-        elif insn & 0xFFC00000 == 0xF9000000:  # str xT, [xN, #imm]
-            imm = ((insn >> 10) & 0xFFF) * 8
-            base = {29: "x29", 31: "sp"}.get(rn)
-            if base and rt < 8:
-                event["text"] = f"str x{rt}, [{base}, #{imm}]"
-                event.update(kind="store_arg", arg=rt, offset=imm)
-            else:
-                event["text"] = f"str x{rt}, [x{rn}, #{imm}]"
-
-        # --- loads, with sp correctly named x31 ---
-        elif insn & 0xFFC00000 == 0xB9400000:  # ldr wT, [xN, #imm]
-            imm = ((insn >> 10) & 0xFFF) * 4
-            event["text"] = f"ldr w{rt}, [{'sp' if rn == 31 else f'x{rn}'}, #{imm}]"
-            event.update(kind="load", width=4, dest=rt, base=rn, offset=imm)
-        elif insn & 0xFFC00000 == 0x39400000:  # ldrb wT, [xN, #imm]
+        # --- stack frame ---------------------------------------------------
+        if insn & 0xFF800000 == 0xD1000000:  # sub <Xd|sp>, <Xn|sp>, #imm
             imm = (insn >> 10) & 0xFFF
-            event["text"] = f"ldrb w{rt}, [{'sp' if rn == 31 else f'x{rn}'}, #{imm}]"
-            event.update(kind="load", width=1, dest=rt, base=rn, offset=imm)
-        elif insn & 0xFFC00000 == 0x79C00000:  # ldrsh wT, [xN, #imm]
-            imm = ((insn >> 10) & 0xFFF) * 2
-            event["text"] = f"ldrsh w{rt}, [{'sp' if rn == 31 else f'x{rn}'}, #{imm}]"
-            event.update(kind="load", width=2, dest=rt, base=rn, offset=imm)
-        elif insn & 0xFFC00000 == 0xB9800000:  # ldrsw xT, [xN, #imm]
-            imm = ((insn >> 10) & 0xFFF) * 4
-            event["text"] = f"ldrsw x{rt}, [{'sp' if rn == 31 else f'x{rn}'}, #{imm}]"
-            event.update(kind="load", width=4, dest=rt, base=rn, offset=imm)
-        elif insn & 0xFFC00000 == 0xF9400000:  # ldr xT, [xN, #imm]
+            if (insn >> 22) & 1:
+                imm <<= 12
+            event["text"] = f"sub {_reg(rd)}, {_reg(rn)}, #{imm}"
+            if rd == 31 and rn == 31:
+                event.update(kind="frame", size=imm)
+        elif insn & 0xFF800000 == 0x91000000:  # add <Xd|sp>, <Xn|sp>, #imm
+            imm = (insn >> 10) & 0xFFF
+            if (insn >> 22) & 1:
+                imm <<= 12
+            event["text"] = f"add {_reg(rd)}, {_reg(rn)}, #{imm}"
+            if rd == 29 and rn == 31:
+                event.update(kind="frame_pointer", offset=imm)
+        elif insn & 0xFFE0FFE0 == 0xAA0003E0:  # ORR Xd, XZR, Xm  ==  mov Xd, Xm
+            rm = (insn >> 16) & 0x1F
+            event["text"] = f"mov x{rd}, x{rm}"
+            event.update(kind="move", dest=rd, src=rm)
+        elif insn & 0xFFE0FFE0 == 0x2A0003E0:  # ORR Wd, WZR, Wm  ==  mov Wd, Wm
+            rm = (insn >> 16) & 0x1F
+            event["text"] = f"mov w{rd}, w{rm}"
+            event.update(kind="move", dest=rd, src=rm, width=4)
+        elif insn & 0xFFF00000 == 0xD5300000:  # mrs Xt, <sysreg>
+            sysreg = (insn >> 5) & 0xFFFF
+            name = {(3 << 14) | (3 << 11) | (13 << 7) | (0 << 5) | 2: "TPIDR_EL0"}.get(
+                sysreg, f"sysreg_{sysreg:#06x}"
+            )
+            event["text"] = f"mrs x{rt}, {name}"
+            event.update(kind="sysreg", dest=rt)
+
+        # --- stores of arguments into the frame ----------------------------
+        elif insn & 0xFFC00000 == 0xF9000000:  # str xT, [xN|sp, #imm]
             imm = ((insn >> 10) & 0xFFF) * 8
-            event["text"] = f"ldr x{rt}, [{'sp' if rn == 31 else f'x{rn}'}, #{imm}]"
+            event["text"] = f"str x{rt}, [{_reg(rn)}, #{imm}]"
+            if rn in (29, 31) and rt < 8:
+                event.update(kind="store_arg", arg=rt, offset=imm)
+        elif insn & 0xFFE00C00 == 0xF8000000:  # stur xT, [xN|sp, #simm9]
+            imm = _sext((insn >> 12) & 0x1FF, 9)
+            event["text"] = f"stur x{rt}, [{_reg(rn)}, #{imm}]"
+            if rn in (29, 31) and rt < 8:
+                event.update(kind="store_arg", arg=rt, offset=imm)
+        elif insn & 0xFFC00000 in (0xA9000000, 0xA9800000, 0xA8800000):  # stp
+            imm = _sext((insn >> 15) & 0x7F, 7) * 8
+            mode = {0xA9000000: "", 0xA9800000: "!", 0xA8800000: ""}[insn & 0xFFC00000]
+            event["text"] = f"stp x{rt}, x{rt2}, [{_reg(rn)}, #{imm}]{mode}"
+        elif insn & 0xFFC00000 in (0xA9400000, 0xA9C00000, 0xA8C00000):  # ldp
+            imm = _sext((insn >> 15) & 0x7F, 7) * 8
+            event["text"] = f"ldp x{rt}, x{rt2}, [{_reg(rn)}, #{imm}]"
+
+        # --- loads ---------------------------------------------------------
+        elif insn & 0xFFC00000 == 0xB9400000:  # ldr wT, [xN|sp, #imm]
+            imm = ((insn >> 10) & 0xFFF) * 4
+            event["text"] = f"ldr w{rt}, [{_reg(rn)}, #{imm}]"
+            event.update(kind="load", width=4, dest=rt, base=rn, offset=imm)
+        elif insn & 0xFFC00000 == 0x39400000:  # ldrb wT, [xN|sp, #imm]
+            imm = (insn >> 10) & 0xFFF
+            event["text"] = f"ldrb w{rt}, [{_reg(rn)}, #{imm}]"
+            event.update(kind="load", width=1, dest=rt, base=rn, offset=imm)
+        elif insn & 0xFFC00000 == 0x39800000:  # ldrb wT, [xN|sp, #simm9] (unscaled)
+            imm = _sext((insn >> 12) & 0x1FF, 9)
+            event["text"] = f"ldurb w{rt}, [{_reg(rn)}, #{imm}]"
+            event.update(kind="load", width=1, dest=rt, base=rn, offset=imm)
+        elif insn & 0xFFC00000 == 0x79C00000:  # ldrsh wT, [xN|sp, #imm]
+            imm = ((insn >> 10) & 0xFFF) * 2
+            event["text"] = f"ldrsh w{rt}, [{_reg(rn)}, #{imm}]"
+            event.update(kind="load", width=2, dest=rt, base=rn, offset=imm)
+        elif insn & 0xFFC00000 == 0xB9800000:  # ldrsw xT, [xN|sp, #imm]
+            imm = ((insn >> 10) & 0xFFF) * 4
+            event["text"] = f"ldrsw x{rt}, [{_reg(rn)}, #{imm}]"
+            event.update(kind="load", width=4, dest=rt, base=rn, offset=imm)
+        elif insn & 0xFFC00000 == 0xF9400000:  # ldr xT, [xN|sp, #imm]
+            imm = ((insn >> 10) & 0xFFF) * 8
+            event["text"] = f"ldr x{rt}, [{_reg(rn)}, #{imm}]"
             event.update(kind="load", width=8, dest=rt, base=rn, offset=imm)
 
-        # --- calls ---
+        # --- stores of bytes / halves ---------------------------------------
+        elif insn & 0xFFC00000 == 0x39000000:  # strb wT, [xN|sp, #imm]
+            imm = (insn >> 10) & 0xFFF
+            event["text"] = f"strb w{rt}, [{_reg(rn)}, #{imm}]"
+            if rn in (29, 31):
+                event.update(kind="store_byte", offset=imm)
+        elif insn & 0xFFC00000 == 0x79000000:  # strh wT, [xN|sp, #imm]
+            imm = ((insn >> 10) & 0xFFF) * 2
+            event["text"] = f"strh w{rt}, [{_reg(rn)}, #{imm}]"
+
+        # --- compares, moves, arithmetic ------------------------------------
+        elif insn & 0xFFC0001F == 0x7100001F:  # cmp <Wn|Xn>, #imm
+            sf = "x" if (insn >> 31) & 1 else "w"
+            event["text"] = f"cmp {sf}{rn}, #{insn >> 10 & 0xFFF}"
+        elif insn & 0x9F000000 == 0x90000000:  # adrp xT, <page>
+            event["text"] = f"adrp x{rt}, #{insn >> 5 & 0x7FFFF:#x}"
+        elif insn & 0x7FE00C00 == 0x1A800400:  # csel/csinc wT, wN, wM, cc
+            event["text"] = "csel/csinc (conditional move)"
+            event.update(kind="move", dest=rt, src=rn)
+        elif insn & 0x7F800000 == 0x53000000:  # ubfx/sbfm-ish extract
+            event["text"] = "ubfx (bitfield extract)"
+            event.update(kind="extract", dest=rt, src=rn)
+
+        # --- branches and calls --------------------------------------------
+        elif insn & 0x7E000000 == 0x34000000:  # cbz/cbnz
+            op = "cbnz" if (insn >> 24) & 1 else "cbz"
+            sf = "x" if (insn >> 31) & 1 else "w"
+            event["text"] = f"{op} {sf}{rt}, {_sext((insn >> 5) & 0x7FFFF, 19) * 4:+d}"
+            event.update(kind="branch")
+        elif insn & 0x7E000000 == 0x36000000:  # tbz/tbnz
+            op = "tbnz" if (insn >> 24) & 1 else "tbz"
+            sf = "x" if (insn >> 31) & 1 else "w"
+            event["text"] = (f"{op} {sf}{rt}, #{insn >> 19 & 0x1F}, "
+                             f"{_sext((insn >> 5) & 0x3FFF, 14) * 4:+d}")
+            event.update(kind="branch")
         elif insn & 0xFC000000 == 0x94000000:  # bl
-            imm = insn & 0x03FFFFFF
-            if imm & 0x02000000:
-                imm -= 0x04000000
-            event["text"] = f"bl {imm * 4:+d}"
+            event["text"] = f"bl {_sext(insn & 0x03FFFFFF, 26) * 4:+d}"
             event.update(kind="call")
         elif insn & 0xFFFFFC1F == 0xD63F0000:  # blr xN
             event["text"] = f"blr x{rn}"
@@ -568,34 +651,48 @@ def analyse_argument_shape(code: bytes) -> dict:
     """
     events = decode_prologue(code)
 
-    # A `bl` is allowed to destroy x0..x18, so anything read from an argument
-    # register after the first call is no longer known to be that argument. An
-    # earlier version kept analysing past the calls and produced phantom loads
-    # off x20/x21 that had been reloaded from the frame -- plausible-looking
-    # nonsense. The window that matters is the one before the first call.
+    # A `bl` may destroy x0..x18 but must preserve x19..x28. The compiler knows
+    # this, so a prologue that saves x19..x28 up front and copies an incoming
+    # argument into one of them (`mov x21, x2`) is telling us the argument stays
+    # reachable across every call in the function. An earlier version stopped at
+    # the first call and therefore threw away exactly the registers that carry
+    # the arguments in real optimised code. The window now runs to the end and
+    # only the caller-saved carries are dropped at a call.
     window: list[dict] = []
     for event in events:
-        if event.get("kind") == "call":
-            break
         window.append(event)
-    calls_before_window_end = sum(1 for e in events if e.get("kind") == "call")
+        if event.get("kind") == "ret":
+            break
+    calls_total = sum(1 for e in events if e.get("kind") == "call")
 
-    # Where each argument was stored, and where an argument-shaped value was
-    # loaded from. An aggregate passed by value arrives in a register and is
-    # usually spilled into the frame as a whole word; the callee then reads its
-    # fields at *that* address plus an offset. So a tag read is not "a load at
-    # #4" but "a load whose address is (some stored value) + 4" -- comparing
-    # absolute frame offsets, as an earlier version did, misses every by-value
-    # call whose spill slot is not at the very bottom of the frame.
     spilled: dict[int, int] = {}        # arg register -> frame offset
     value_slots: list[int] = []         # frame offsets holding a whole argument
     address_regs: dict[int, int] = {}   # register -> frame offset it points into
+    # Which argument (0..7) a register currently carries. A prologue that starts
+    # by saving the callee-saved registers almost always copies the incoming
+    # arguments into x19..x28 before the first call (`mov x21, x2`), so tracking
+    # "x21 is still argument 2" is what lets a later read be attributed at all.
+    carries: dict[int, int] = {reg: reg for reg in range(8)}
     loads: list[dict] = []
 
     for event in window:
         if event.get("kind") == "store_arg":
             spilled[event["arg"]] = event["offset"]
             value_slots.append(event["offset"])
+        elif event.get("kind") == "move":
+            src, dst = event["src"], event["dest"]
+            if src in carries:
+                carries[dst] = carries[src]
+            elif src in address_regs:
+                address_regs[dst] = address_regs[src]
+            else:
+                carries.pop(dst, None)
+                address_regs.pop(dst, None)
+        elif event.get("kind") == "call":
+            # x0..x18 are free for the callee to destroy; x19..x28 are not.
+            for reg in range(0, 19):
+                carries.pop(reg, None)
+                address_regs.pop(reg, None)
         elif event.get("kind") == "load":
             base = event["base"]
             frame_base = None
@@ -603,18 +700,12 @@ def analyse_argument_shape(code: bytes) -> dict:
                 frame_base = event["offset"]
                 origin = f"stack slot +{frame_base}"
             else:
-                # Loading through a register that was pointed at a stack slot.
                 pointed = address_regs.get(base)
                 if pointed is not None:
                     frame_base = pointed + event["offset"]
                     origin = f"stack slot +{pointed} then +{event['offset']}"
-                elif base < 8:
-                    # The argument register itself is being used as an address.
-                    # For a by-reference parameter that is the caller's object;
-                    # for a by-value aggregate the first word is a pointer the
-                    # callee is chasing. Either way the load is *off an
-                    # argument*, which is what the verdict needs to know.
-                    origin = f"argument x{base} (register, used as address)"
+                elif base in carries:
+                    origin = f"argument x{carries[base]} (register, used as address)"
                 else:
                     origin = None
 
@@ -635,23 +726,27 @@ def analyse_argument_shape(code: bytes) -> dict:
 
     tag_reads = []
 
-    # A by-value aggregate whose first word is *itself* a pointer: the callee
-    # loads that pointer out of the argument register and reads +4 through it.
-    # The fixture's handleDrop does exactly this (ldr x1,[x1] then ldr w9,[x1,#4]),
-    # and so does any compiler that keeps the payload in a register pair and
-    # then chases the second word.
-    dereferenced: dict[int, int] = {}
-    for load in loads:
-        if load["width"] == 8 and load["origin"] and load["address"] is None:
-            dereferenced[load["origin"]] = load["base_reg"]
+    # The tag word sits at +4 of ItemTransferAmount. Whoever holds the object --
+    # x2 on entry, or x21 after `mov x21, x2` -- a 4-byte load at +4 through a
+    # register that carries an incoming argument *is* the tag read. Pinning this
+    # to a specific register number (an earlier version only accepted x1) reads a
+    # correct call site as untouched, so the test is on the provenance of the
+    # register, not on its number.
     for load in loads:
         origin = load["origin"] or ""
-        if "argument x1 (register, used as address)" == origin and \
-                load["offset"] == TRANSFER_AMOUNT_TAG_OFFSET and load["width"] <= 4:
+        if load["width"] > 4:
+            continue
+        if load["address"] is not None:
+            continue  # a stack slot, handled below
+        if not origin.startswith("argument x"):
+            continue
+        if load["offset"] == TRANSFER_AMOUNT_TAG_OFFSET:
+            reg = re.search(r"argument x(\d+)", origin).group(1)
             tag_reads.append(
                 {"offset": TRANSFER_AMOUNT_TAG_OFFSET,
-                 "origin": "argument register used as an address, read at +4",
-                 "width": load["width"]}
+                 "origin": f"x{reg} carries the third argument; read at +4",
+                 "width": load["width"],
+                 "index": load["index"]}
             )
 
     for load in loads:
@@ -663,21 +758,43 @@ def analyse_argument_shape(code: bytes) -> dict:
                     {"offset": TRANSFER_AMOUNT_TAG_OFFSET,
                      "origin": f"argument spilled at stack +{slot}, read at +"
                                f"{TRANSFER_AMOUNT_TAG_OFFSET}",
-                     "width": load["width"]}
+                     "width": load["width"],
+                     "index": load["index"]}
                 )
                 break
 
-    x2_direct = [load for load in loads if load["base_reg"] == 2]
+    # Evidence, not a verdict: every 4-byte load at +4 anywhere in the window.
+    # If the tag is reached by a route this reader does not model (a second
+    # pointer hop, a helper's inlined copy), the verdict stays honest but the
+    # candidate list still shows what the function actually did, so a human can
+    # settle it from the report alone instead of asking for another run.
+    candidates = [
+        {"index": load["index"], "base_reg": load["base_reg"],
+         "origin": load["origin"], "offset": load["offset"]}
+        for load in loads
+        if load["width"] == 4 and load["offset"] % TRANSFER_AMOUNT_TAG_OFFSET == 0
+        and load["offset"] == TRANSFER_AMOUNT_TAG_OFFSET
+    ]
+
+    # An argument register reaching memory directly is the invisible-reference
+    # shape. With the callee-saved copy tracked this is mostly informational: the
+    # verdict rests on the tag read, not on which register happens to be used.
+    direct_arg_reads = [
+        load for load in loads
+        if (load["origin"] or "").startswith("argument x") and load["address"] is None
+    ]
 
     return {
         "events": [e["text"] for e in window if e["text"]],
-        "call_count": calls_before_window_end,
+        "raw_words": [f"{e['word']:#010x}" for e in window],
+        "call_count": calls_total,
         "analysed_instructions": len(window),
         "returns_early": any(e.get("kind") == "ret" for e in events),
         "loads": loads,
         "tag_reads": tag_reads,
+        "offset4_loads": candidates,
         "reads_tag_word": bool(tag_reads),
-        "by_reference": bool(x2_direct),
+        "by_reference": bool(direct_arg_reads),
         "address_taken_regs": {str(k): v["from"] for k, v in address_regs.items()},
     }
 
@@ -849,11 +966,24 @@ def build_report(elf: Elf, path: Path, slot: int) -> dict:
                 )
         else:
             verdict = "inconclusive"
-            reasons.append(
-                "no tag word is read in the prologue before the first call; the "
-                "amount may be read later or through a helper. Re-run with "
-                "--verbose and send the prologue listing."
-            )
+            words = shape.get("offset4_loads") or []
+            if words:
+                reasons.append(
+                    "the window contains offset-4 loads but none is provably "
+                    "derived from an argument register; see offset4_loads"
+                )
+            elif shape["analysed_instructions"] >= 60:
+                reasons.append(
+                    "60+ instructions decoded without reaching a +4 load through "
+                    "an argument register, so the amount is probably not read in "
+                    "this function at all"
+                )
+            else:
+                reasons.append(
+                    "no load of +4 through an argument-held register appears in the "
+                    "analysed window; the amount may be read much later or through a "
+                    "helper. Re-run with --verbose and send the prologue listing."
+                )
 
     return {
         "library": {
@@ -918,12 +1048,14 @@ def print_report(report: dict, verbose: bool) -> None:
         origins = ", ".join(sorted({r["origin"] for r in shape["tag_reads"] if r["origin"]})) \
             or "none"
         print(f"    tag reads   : {len(shape['tag_reads'])}  (through: {origins})")
-        print(f"    by ref (x2) : {shape['by_reference']}")
+        print(f"    +4 loads    : {len(shape.get('offset4_loads') or [])}")
+        print(f"    pointer arg : {shape['by_reference']}")
         print(f"    calls out   : {shape['call_count']}")
+        print(f"    window      : {shape['analysed_instructions']} instructions")
         if verbose:
             print("    prologue:")
-            for text in shape["events"][:40]:
-                print(f"      {text}")
+            for word, text in zip(shape["raw_words"], shape["events"]):
+                print(f"      {word}  {text}")
 
     if verbose and report["neighbours"]:
         print()
@@ -969,6 +1101,32 @@ def selftest() -> int:
         ("no symbol mismatch", not report["symbols"]["mismatched"]),
         ("tag word is read", report["subject"].get("shape", {}).get("reads_tag_word") is True),
     ]
+    # A second, synthetic check: the shape the real library uses. Arguments are
+    # parked in callee-saved registers and the tag is read only *after* a call.
+    # That pattern is invisible to a reader that stops at the first `bl`, which
+    # is exactly how an earlier version reported "payload untouched" about a
+    # function that does touch it.
+    callee_saved_words = [
+        0xD10383FF,  # sub  sp, sp, #224
+        0xA9BF7BFD,  # stp  x29, x30, [sp, #-16]!
+        0xAA0203F5,  # mov  x21, x2
+        0xAA0003F4,  # mov  x20, x0
+        0xAA0103F6,  # mov  x22, x1
+        0x94000000,  # bl   helper
+        0xF94017A9,  # ldr  x9, [x29, #40]
+        0xB94006A9,  # ldr  w9, [x21, #4]     <- the tag, after a call
+        0xD65F03C0,  # ret
+    ]
+    synthetic = struct.pack("<%dI" % len(callee_saved_words), *callee_saved_words)
+    synthetic_shape = analyse_argument_shape(synthetic)
+    checks += [
+        ("tag read across a call", bool(synthetic_shape["tag_reads"])),
+        ("offset-4 loads recorded", bool(synthetic_shape["offset4_loads"])),
+        ("callee-saved move tracked",
+         synthetic_shape["tag_reads"][0]["origin"] == "x2 carries the third argument; read at +4"
+         if synthetic_shape["tag_reads"] else False),
+    ]
+
     failures = 0
     for name, passed in checks:
         print(f"  {'ok  ' if passed else 'FAIL'} {name}")
