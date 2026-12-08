@@ -26,6 +26,7 @@ public:
     // without the other, and so enabling the drop never implies a rule that
     // judges pieces and hands them to containers.
     bool dropArmorOnGround = false;
+    int dropDelayMs = bedrocktools::autoarmor::kDefaultDropDelayMs;
     int disposalScope = static_cast<int>(bedrocktools::autoarmor::DisposalScope::SessionLoot);
     bool keepEnchantedArmor = true;
     bool keepAnyEnchanted = true;

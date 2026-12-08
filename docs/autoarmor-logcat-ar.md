@@ -34,6 +34,7 @@ adb logcat -c && adb logcat | grep AutoArmor
 | `... no inventory collection answered` | لا `combined_hotbar_and_inventory_items` ولا `hotbar_items`/`inventory_items`. |
 | `... every candidate is a piece being worn` | كل قطعة في الجرد تلبس فعلًا (أو لا يوجد بديل لفتحة غير ملبوسة). **هذه ليست عطلًا.** |
 | `... a stronger armor piece is waiting to be equipped` | المود يكمّل لبس أقوى دروع أولًا، ولن يرمي شيء قبل انتهاء الترقية. لو تكررت الرسالة طويلًا فقد يكون التبديل فشل أو الخانة محجوبة مؤقتًا. |
+| `... waiting for the configured drop delay` | لم يمر وقت **Drop Delay** بعد آخر محاولة دروب؛ قلّل القيمة لتسريع الرمي. |
 | `... no inventory piece was recognised as armour` | المود قرأ الجرد لكن لم يتعرّف على أي قطعة كدرع (فشل قراءة الاسم). **هذا عطل** — أرسل السطر، فيه عدد الفتحات الممتلئة. |
 | `... the transfer was refused` | الحمولة أو حارس الـvtable رفض الاستدعاء. أرسل السطر كاملًا. |
 
