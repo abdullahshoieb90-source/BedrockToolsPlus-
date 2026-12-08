@@ -48,6 +48,7 @@ static const ExplicitDependency kExplicitDependencies[] = {
     {"disposalScope", "cleanUpArmor"},
     {"keepEnchantedArmor", "cleanUpArmor"},
     {"keepAnyEnchanted", "cleanUpArmor"},
+    {"dropDelayMs", "dropArmorOnGround"},
 
     // Auto Armor: "Drop Armor On Ground" is deliberately NOT listed here. It is
     // a feature of its own, so its toggle stays at the top level of the menu and
@@ -267,6 +268,9 @@ void registerModulesWithLauncher() {
                     } else if (kLower == "equipdelayms") {
                         minVal = 0;
                         maxVal = 1000;
+                    } else if (kLower == "dropdelayms") {
+                        minVal = 0;
+                        maxVal = 2000;
                     } else if (kLower == "mindurabilitypercent") {
                         minVal = 0;
                         maxVal = 50;

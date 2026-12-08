@@ -1200,6 +1200,7 @@ void testConfigPersistenceAndMenuCallbacks() {
     assert(mod.onMenuConfigChanged("preferThorns", "false"));
     assert(mod.onMenuConfigChanged("cleanUpArmor", "true"));
     assert(mod.onMenuConfigChanged("dropArmorOnGround", "true"));
+    assert(mod.onMenuConfigChanged("dropDelayMs", "350"));
     assert(mod.onMenuConfigChanged("disposalScope", "Any Weaker"));
     assert(mod.onMenuConfigChanged("keepEnchantedArmor", "false"));
     assert(mod.onMenuConfigChanged("keepAnyEnchanted", "false"));
@@ -1219,6 +1220,7 @@ void testConfigPersistenceAndMenuCallbacks() {
     assert(saved["keepAnyEnchanted"].get<bool>() == false);
     // The ground drop persists under its own key, independent of cleanUpArmor.
     assert(saved["dropArmorOnGround"].get<bool>() == true);
+    assert(saved["dropDelayMs"].get<int>() == 350);
 
     AutoArmorModule restored;
     restored.loadConfig(saved);
@@ -1235,6 +1237,7 @@ void testConfigPersistenceAndMenuCallbacks() {
     assert(!cfg.preferThorns);
     assert(cfg.cleanUpArmor);
     assert(cfg.dropArmorOnGround);
+    assert(cfg.dropDelayMs == 350);
     assert(cfg.disposalScope == aa::DisposalScope::AnyWeaker);
     assert(!cfg.keepEnchantedArmor);
     assert(!cfg.keepAnyEnchanted);
@@ -1293,9 +1296,14 @@ void testConfigPersistenceAndMenuCallbacks() {
 
     // Out-of-range clamp check.
     assert(restored.onMenuConfigChanged("equipDelayMs", "99999"));
+    assert(restored.onMenuConfigChanged("dropDelayMs", "99999"));
+    assert(restored.onMenuConfigChanged("dropDelayMs", "-20"));
     assert(restored.onMenuConfigChanged("minDurabilityPercent", "-20"));
     assert(restored.snapshotConfig().equipDelayMs == aa::kMaxEquipDelayMs);
+    assert(restored.snapshotConfig().dropDelayMs == aa::kMinDropDelayMs);
     assert(restored.snapshotConfig().minDurabilityPercent == aa::kMinDurabilityPercentMin);
+    assert(restored.onMenuConfigChanged("dropDelayMs", "99999"));
+    assert(restored.snapshotConfig().dropDelayMs == aa::kMaxDropDelayMs);
     std::cout << "[PASS] Config persistence, Radio index encoding, clamping & ModMenu callbacks\n";
 }
 
@@ -2337,6 +2345,75 @@ void testGroundDropEquipsStrongestBeforeDroppingWeakerOrEqual() {
     std::cout << "[PASS] Ground drop equips strongest first, then drops weaker or equal armor\n";
 }
 
+// Drop pacing is configurable and independent of the equip delay.
+void testGroundDropDelayControlsPacing() {
+    registerFakeManagerVtable();
+
+    FakeItemDef netheriteChest("netherite_chestplate", 592);
+    FakeItemDef diamondChest("diamond_chestplate", 429);
+    FakeItemDef ironChest("iron_chestplate", 240);
+    FakeItemDef leatherChest("leather_chestplate", 81);
+
+    AutoArmorModule::resetRuntimeForTest();
+    AutoArmorModule::setClockOverrideForTest(&fakeClockMs);
+    AutoArmorModule::setArmorContainerOverrideForTest(&fakeArmorContainerOverride);
+    g_nbtTrees.clear();
+    g_stackRawNames.clear();
+    bedrocktools::sdk::armorledger::clearSession();
+
+    FakePlayer player{};
+    g_activeFakePlayer = &player;
+    FakeContainerManager mgr{};
+    mgr.armor = &player.armor;
+    mgr.inv = &player.inv;
+    mgr.pocketUi = true;
+    mgr.populateContainersMap({
+        "armor_items",
+        "combined_hotbar_and_inventory_items",
+        "cursor_items",
+    });
+    FakeContainerScreenController screen(&mgr);
+
+    setFakeStack(player.armor.slots[1], &netheriteChest, "netherite_chestplate");
+    setFakeStack(player.inv.slots[20], &leatherChest, "leather_chestplate");
+    setFakeStack(player.inv.slots[21], &ironChest, "iron_chestplate");
+    setFakeStack(player.inv.slots[22], &diamondChest, "diamond_chestplate");
+
+    AutoArmorModule mod;
+    mod.enabled = true;
+    mod.onMenuConfigChanged("equipDelayMs", "0");
+    mod.onMenuConfigChanged("dropArmorOnGround", "true");
+    mod.onMenuConfigChanged("dropDelayMs", "200");
+    mod.onLocalPlayerTick(player.ptr());
+
+    mod.onContainerTick(screen.ptr());
+    assert(mgr.dropCalls == 1);
+    assert(mgr.lastDroppedIndex == 20);
+
+    g_nowMs += 50ULL;
+    mod.onContainerTick(screen.ptr());
+    assert(mgr.dropCalls == 1);
+    g_nowMs += 149ULL;
+    mod.onContainerTick(screen.ptr());
+    assert(mgr.dropCalls == 1);
+
+    // Exactly 200 ms after the previous attempt, the next piece may leave.
+    g_nowMs += 1ULL;
+    mod.onContainerTick(screen.ptr());
+    assert(mgr.dropCalls == 2);
+    assert(mgr.lastDroppedIndex == 21);
+
+    // Zero restores the fastest one-drop-per-tick behaviour immediately.
+    assert(mod.onMenuConfigChanged("dropDelayMs", "0"));
+    g_nowMs += 1ULL;
+    mod.onContainerTick(screen.ptr());
+    assert(mgr.dropCalls == 3);
+    assert(mgr.lastDroppedIndex == 22);
+
+    g_activeFakePlayer = nullptr;
+    std::cout << "[PASS] Ground drop delay controls pacing independently\n";
+}
+
 // A failed or temporarily blocked upgrade still has priority. The drop must not
 // use the cooldown as permission to discard armor while a better piece waits.
 void testGroundDropWaitsForAPendingUpgrade() {
@@ -2576,6 +2653,7 @@ int main() {
     testGroundDropAcceptsASubclassManager();
     testGroundDropFromOwnInventoryScreen();
     testGroundDropEquipsStrongestBeforeDroppingWeakerOrEqual();
+    testGroundDropDelayControlsPacing();
     testGroundDropWaitsForAPendingUpgrade();
     testOwnInventoryDropEquipsArmorOverANonArmorPiece();
     testOwnInventoryDropSparesAPieceItWouldWear();

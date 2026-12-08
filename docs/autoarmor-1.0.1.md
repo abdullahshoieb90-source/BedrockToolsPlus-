@@ -47,6 +47,11 @@ Pieces leave weakest first. Equal duplicates are dropped, but a better piece tha
 cannot be equipped is kept. A failed or temporarily blocked upgrade also keeps
 the drop waiting, and nothing is dropped while something sits on the cursor.
 
+**Drop Delay** controls the ground-drop speed in milliseconds (`0..2000`). It is
+independent of **Equip Delay**: `0` drops as fast as the screen ticks, while a
+larger value waits that long after each drop attempt. The default is `0`, so
+existing installations keep their previous speed.
+
 **Off by default**, and it stays off on any config that predates it, so installing
 an update never starts throwing armor away. There is no "Disposal Target" radio
 any more: it was a drop option living inside Clean Up, which meant the drop could

@@ -255,6 +255,7 @@ enum class DropGate {
     OnlyWornPieces,       // every candidate matches a piece being worn
     UnclassifiedInventory,// nothing in the inventory was recognised as armour
     UpgradePending,       // a stronger piece must be equipped before any drop
+    DropCooldown,         // the configured drop delay has not elapsed
     DropRefused,          // the transfer itself was refused
 };
 
@@ -272,6 +273,7 @@ inline const char* describeDropGate(DropGate gate) noexcept {
         case DropGate::OnlyWornPieces:       return "every candidate is a piece being worn";
         case DropGate::UnclassifiedInventory:return "no inventory piece was recognised as armour";
         case DropGate::UpgradePending:       return "a stronger armor piece is waiting to be equipped";
+        case DropGate::DropCooldown:         return "waiting for the configured drop delay";
         case DropGate::DropRefused:          return "the transfer was refused";
     }
     return "unknown";
@@ -1140,6 +1142,7 @@ aa::Config AutoArmorModule::snapshotConfig() const {
     cfg.preferThorns = preferThorns;
     cfg.cleanUpArmor = cleanUpArmor;
     cfg.dropArmorOnGround = dropArmorOnGround;
+    cfg.dropDelayMs = aa::clampDropDelayMs(dropDelayMs);
     cfg.disposalScope = static_cast<aa::DisposalScope>(std::clamp(disposalScope, 0, 2));
     cfg.keepEnchantedArmor = keepEnchantedArmor;
     cfg.keepAnyEnchanted = keepAnyEnchanted;
@@ -1377,8 +1380,9 @@ BedrockSlotData inventorySlotData(bool useCombined, int inventorySlot) noexcept 
 bool recordDisposal(void* manager,
                     const aa::DisposalAction& action,
                     std::uint64_t nowMs,
-                    bool ok) noexcept {
-    {
+                    bool ok,
+                    bool paceEquip = true) noexcept {
+    if (paceEquip) {
         std::lock_guard lock(s_stateMutex);
         s_state.cooldown.recordAction(nowMs);
     }
@@ -1808,6 +1812,13 @@ bool runDisposalOnOwnInventory(
         gate = DropGate::UpgradePending;
         return false;
     }
+    {
+        std::lock_guard lock(s_stateMutex);
+        if (!s_state.cooldown.canDrop(nowMs, cfg.dropDelayMs)) {
+            gate = DropGate::DropCooldown;
+            return false;
+        }
+    }
 
     // Drop only pieces that are weaker than or equal to the piece in their
     // armor slot. A better piece that cannot be equipped (for example a locked
@@ -1864,7 +1875,12 @@ bool runDisposalOnOwnInventory(
 
     const BedrockSlotData srcSlot = inventorySlotData(useCombined, action.sourceInventorySlot);
 
-    const bool dropped = recordDisposal(manager, action, nowMs, dropInventoryStack(manager, srcSlot));
+    {
+        std::lock_guard lock(s_stateMutex);
+        s_state.cooldown.recordDrop(nowMs);
+    }
+    const bool dropped = recordDisposal(manager, action, nowMs,
+                                        dropInventoryStack(manager, srcSlot), false);
     gate = dropped ? DropGate::None : DropGate::DropRefused;
     return dropped;
 }
@@ -2231,6 +2247,12 @@ bool AutoArmorModule::onMenuConfigChanged(std::string_view key, std::string_view
             dropArmorOnGround = parseBoolString(value);
             handled = true;
             clearBackoffs = true;
+        } else if (key == "dropDelayMs") {
+            int v = 0;
+            if (parseIntString(value, v)) {
+                dropDelayMs = aa::clampDropDelayMs(v);
+            }
+            handled = true;
         } else if (key == "disposalScope") {
             disposalScope = static_cast<int>(aa::parseDisposalScopeRadio(
                 value, static_cast<aa::DisposalScope>(disposalScope)));
@@ -2276,6 +2298,7 @@ void AutoArmorModule::saveConfig(nlohmann::json& j) {
     j["preferThorns"] = preferThorns;
     j["cleanUpArmor"] = cleanUpArmor;
     j["dropArmorOnGround"] = dropArmorOnGround;
+    j["dropDelayMs"] = aa::clampDropDelayMs(dropDelayMs);
     j["disposalScope"] = aa::disposalScopeRadioValue(
         static_cast<aa::DisposalScope>(std::clamp(disposalScope, 0, 2)));
     j["keepEnchantedArmor"] = keepEnchantedArmor;
@@ -2323,6 +2346,7 @@ void AutoArmorModule::loadConfig(const nlohmann::json& j) {
     loadBool("preferThorns", preferThorns);
     loadBool("cleanUpArmor", cleanUpArmor);
     loadBool("dropArmorOnGround", dropArmorOnGround);
+    loadInt("dropDelayMs", dropDelayMs, aa::kMinDropDelayMs, aa::kMaxDropDelayMs);
     loadBool("keepEnchantedArmor", keepEnchantedArmor);
     loadBool("keepAnyEnchanted", keepAnyEnchanted);
     loadBool("showScreenButton", showScreenButton);

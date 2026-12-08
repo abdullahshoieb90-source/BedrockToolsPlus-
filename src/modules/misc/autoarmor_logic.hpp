@@ -18,6 +18,12 @@ inline constexpr int kMinEquipDelayMs = 0;
 inline constexpr int kMaxEquipDelayMs = 1000;
 inline constexpr int kDefaultEquipDelayMs = 150;
 
+// Ground-drop pacing is independent of the equip delay. Zero keeps the
+// historical one-drop-per-tick behaviour; larger values slow the drop down.
+inline constexpr int kMinDropDelayMs = 0;
+inline constexpr int kMaxDropDelayMs = 2000;
+inline constexpr int kDefaultDropDelayMs = 0;
+
 inline constexpr int kMinDurabilityPercentMin = 0;
 inline constexpr int kMinDurabilityPercentMax = 50;
 inline constexpr int kDefaultMinDurabilityPercent = 0;
@@ -221,6 +227,7 @@ struct Config {
     // Keeping the two independent means neither can switch on the other, and a
     // player who only wants the drop never has to enable a container rule.
     bool dropArmorOnGround = false;
+    int dropDelayMs = kDefaultDropDelayMs;
     DisposalScope disposalScope = DisposalScope::SessionLoot;
     bool keepEnchantedArmor = true;
     // Keep anything enchanted at all, not only Mending / Thorns / Protection
@@ -242,6 +249,10 @@ struct EquipAction {
 
 inline int clampEquipDelayMs(int ms) noexcept {
     return std::clamp(ms, kMinEquipDelayMs, kMaxEquipDelayMs);
+}
+
+inline int clampDropDelayMs(int ms) noexcept {
+    return std::clamp(ms, kMinDropDelayMs, kMaxDropDelayMs);
 }
 
 inline int clampMinDurabilityPercent(int pct) noexcept {
@@ -575,7 +586,21 @@ public:
     void reset() noexcept {
         mLastActionMs = 0;
         mHasLastAction = false;
+        mLastDropMs = 0;
+        mHasLastDrop = false;
         mSlotBackoffUntilMs.fill(0);
+    }
+
+    bool canDrop(std::uint64_t nowMs, int delayMs) const noexcept {
+        if (!mHasLastDrop) return true;
+        const std::uint64_t required = static_cast<std::uint64_t>(clampDropDelayMs(delayMs));
+        if (required == 0) return true;
+        return nowMs >= mLastDropMs && (nowMs - mLastDropMs) >= required;
+    }
+
+    void recordDrop(std::uint64_t nowMs) noexcept {
+        mLastDropMs = nowMs;
+        mHasLastDrop = true;
     }
 
     void clearSlotBackoffs() noexcept {
@@ -617,6 +642,8 @@ public:
 private:
     std::uint64_t mLastActionMs = 0;
     bool mHasLastAction = false;
+    std::uint64_t mLastDropMs = 0;
+    bool mHasLastDrop = false;
     std::array<std::uint64_t, kArmorSlotCount> mSlotBackoffUntilMs{};
 };
 
