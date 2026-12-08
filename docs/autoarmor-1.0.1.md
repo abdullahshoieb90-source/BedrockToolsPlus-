@@ -35,19 +35,17 @@ Turn it on and clean up stays exactly the way you left it; turn Clean Up on and
 nothing gets dropped unless you also asked for it. Neither implies the other, and
 neither can switch the other on.
 
-With **Drop Armor On Ground** on, open your **own inventory screen** and every
-armor piece that is not currently worn leaves the inventory as a real world item —
-the same `ItemStackRequest` the game builds when you drag a piece out of the
-inventory window, so the server validates it exactly as it validates your own
-drop. Nothing is written into slot memory and no item is deleted.
+With **Drop Armor On Ground** on, open your **own inventory screen**. Auto Armor
+first equips the strongest armor it can use. After all upgrades finish, inventory
+pieces that are **weaker than or equal to** the newly worn piece in their armor
+slot leave as real world items — the same `ItemStackRequest` the game builds when
+you drag a piece out of the inventory window, so the server validates it exactly
+as it validates your own drop. Nothing is written into slot memory and no item is
+deleted.
 
-It takes **every piece that is not worn**, weakest first — including a spare as
-good as or better than what you wear. The container rule's "clear loss" margin,
-its session scope and its enchantment guards exist to protect armor you chose to
-keep, and that is not what an explicit drop means, so they do not apply here. Two
-things are still held back: a piece that would be *worn* (the best item for an
-empty armor slot) is left for the equip path, and nothing is dropped while
-something sits on the cursor.
+Pieces leave weakest first. Equal duplicates are dropped, but a better piece that
+cannot be equipped is kept. A failed or temporarily blocked upgrade also keeps
+the drop waiting, and nothing is dropped while something sits on the cursor.
 
 **Off by default**, and it stays off on any config that predates it, so installing
 an update never starts throwing armor away. There is no "Disposal Target" radio
@@ -56,9 +54,9 @@ only be reached by first enabling a container rule. Clean Up now has exactly one
 destination and one switch.
 
 It hands items away, so every doubt resolves towards keeping them: nothing runs
-without a screen open in front of you, the worn piece has to win by a real margin
-rather than a hair's breadth, an unreadable worn set stops the rule outright, and
-a container with no free slot keeps the piece.
+without a screen open in front of you, upgrades always finish before the first
+drop, an unreadable worn set stops the rule outright, and a piece stronger than
+the worn set is never discarded.
 
 The drop is the one call in this module that no signature covers, so it is
 guarded by a layout check: `ContainerManagerController::handleDrop` is vtable

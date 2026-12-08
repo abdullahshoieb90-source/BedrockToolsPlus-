@@ -254,6 +254,7 @@ enum class DropGate {
     InventoryScanFailed,  // no inventory collection answered
     OnlyWornPieces,       // every candidate matches a piece being worn
     UnclassifiedInventory,// nothing in the inventory was recognised as armour
+    UpgradePending,       // a stronger piece must be equipped before any drop
     DropRefused,          // the transfer itself was refused
 };
 
@@ -270,6 +271,7 @@ inline const char* describeDropGate(DropGate gate) noexcept {
         case DropGate::InventoryScanFailed:  return "no inventory collection answered";
         case DropGate::OnlyWornPieces:       return "every candidate is a piece being worn";
         case DropGate::UnclassifiedInventory:return "no inventory piece was recognised as armour";
+        case DropGate::UpgradePending:       return "a stronger armor piece is waiting to be equipped";
         case DropGate::DropRefused:          return "the transfer was refused";
     }
     return "unknown";
@@ -1795,12 +1797,22 @@ bool runDisposalOnOwnInventory(
     if (!scan.answered) { gate = DropGate::InventoryScanFailed; return false; }
     const bool useCombined = scan.useCombined;
 
-    // Every piece that is not worn is a candidate, including spares that are
-    // as good as or better than the worn set: this rule is not "clear loss",
-    // it is "left over". The container rule's margin, its session scope and
-    // its enchantment guards all protect armor the player chose to keep, which
-    // is not what an explicit drop asks for. Weakest first still decides the
-    // order, so junk clears before anything that might have been worth keeping.
+    // Finish equipping first. This deliberately ignores temporary slot backoffs:
+    // even a currently blocked upgrade must complete before the drop starts, or
+    // the drop could discard a spare while the strongest piece is still waiting
+    // in the inventory. Once no upgrade remains, the worn set is final for this
+    // pass and only pieces no better than it may leave.
+    const aa::EquipAction pending = aa::selectBestAction(
+        equipped, inventory, aa::kTotalInventorySlots, cfg);
+    if (pending.valid) {
+        gate = DropGate::UpgradePending;
+        return false;
+    }
+
+    // Drop only pieces that are weaker than or equal to the piece in their
+    // armor slot. A better piece that cannot be equipped (for example a locked
+    // elytra slot) is kept rather than destroyed. Weakest first decides the
+    // order, so junk clears before equal duplicates.
     //
     // What the caller validated still holds: a readable worn set, a
     // cursor-free screen, an answered inventory scan and, one level down, a
@@ -1824,13 +1836,15 @@ bool runDisposalOnOwnInventory(
         // recognises, which is the distinction that used to hide the feature.
         if (!slotOccupied[slotIdx]) continue;
         const double candScore = aa::scoreArmorPiece(candidate, cfg);
+        const double wornScore = aa::scoreArmorPiece(equipped[slotIdx], cfg);
+        if (candScore > wornScore + 1e-6) continue;
         if (!action.valid || candScore < worstScore - 1e-6) {
             worstScore = candScore;
             action.valid = true;
             action.sourceInventorySlot = static_cast<int>(invIdx);
             action.verdict = aa::DisposalVerdict::Dispose;
             action.candidateScore = candScore;
-            action.wornScore = aa::scoreArmorPiece(equipped[slotIdx], cfg);
+            action.wornScore = wornScore;
             action.expectedRawNameId = candidate.rawNameId;
             action.expectedDamage = candidate.damage;
         }
@@ -1952,32 +1966,6 @@ void AutoArmorModule::onContainerTick(void* screenController) {
         std::lock_guard lock(s_stateMutex);
         s_state.rejectedManager = manager;
         return;
-    }
-
-    // The player's own inventory screen: the armor collection is present, so
-    // this is not a storage visit. With Drop Armor On Ground enabled every
-    // piece that is not being worn leaves through the game's own drop transfer
-    // - exactly the gesture the player makes by dragging a piece out of this
-    // screen. This reads its own flag, not Clean Up and not the target radio:
-    // a player who wants the drop should not have to enable a rule that judges
-    // pieces, and Clean Up should not silently start throwing things away.
-    if (collections.inspectedMap && collections.hasArmor && cfg.dropArmorOnGround) {
-        DropGate gate = DropGate::None;
-        int gateSlots = 0;
-        int gateArmor = 0;
-        if (runDisposalOnOwnInventory(manager, collections, cfg, nowMs, gate, gateSlots, gateArmor)) {
-            m_disposeCount.fetch_add(1, std::memory_order_relaxed);
-            noteDropGate(manager, gate, gateSlots, gateArmor);
-            return;
-        }
-        // Say why this screen was left alone, once per manager instead of every
-        // frame: on a phone logcat is the only way to tell "the drop is off"
-        // from "the drop is on but could not act". Nothing in the path above
-        // can be observed by the player when it refuses, which is exactly why
-        // the last two reports looked identical.
-        if (gate != DropGate::NothingNotWorn || cfg.dropArmorOnGround) {
-            noteDropGate(manager, gate, gateSlots, gateArmor);
-        }
     }
 
     // Equipping only from here on. Filter out non-inventory container managers (Chest,
@@ -2114,7 +2102,23 @@ void AutoArmorModule::onContainerTick(void* screenController) {
 
     const aa::EquipAction action = aa::selectBestAction(
         equipped, inventory, aa::kTotalInventorySlots, cfg, blocked);
-    if (!action.valid) return;
+    if (!action.valid) {
+        // Equipping has priority over dropping. This branch is reached only
+        // when no equip can run now; runDisposalOnOwnInventory independently
+        // checks for a pending upgrade (including temporarily blocked slots)
+        // before it may throw anything away.
+        if (collections.inspectedMap && collections.hasArmor && cfg.dropArmorOnGround) {
+            DropGate gate = DropGate::None;
+            int gateSlots = 0;
+            int gateArmor = 0;
+            if (runDisposalOnOwnInventory(manager, collections, cfg, nowMs,
+                                          gate, gateSlots, gateArmor)) {
+                m_disposeCount.fetch_add(1, std::memory_order_relaxed);
+            }
+            noteDropGate(manager, gate, gateSlots, gateArmor);
+        }
+        return;
+    }
 
     // Build source & target BedrockSlotData matching this screen's exact UI collection layout.
     BedrockSlotData srcSlot = [&]() -> BedrockSlotData {

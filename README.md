@@ -241,7 +241,7 @@ Shipped as its own `AutoArmor.levipack` (entry `libAutoArmor.so`). It equips the
 - Equipping works both from the open inventory screen, through the game's own swap, and from the closed-screen hotbar path. Elytra, carved pumpkins and anything carrying Curse of Binding are left alone, and a piece below **Min Durability** is not worn.
 - A floating keycap toggles the module from the HUD; see [On-screen buttons](#on-screen-buttons).
 - **Clean Up Armor** (off by default) disposes of leftover armor. Every piece that is clearly beaten by what you already wear is put **back into that open container**, so a chest run ends with the best set worn and no leftovers filling your inventory. The piece an upgrade just took off goes the same way. Clean Up hands pieces to a container and nothing else — it has no drop option.
-- **Drop Armor On Ground** (off by default) is a feature of its own, not a mode of Clean Up Armor. Switch it on by itself — Clean Up can stay off — and open your own inventory screen: every armor piece that is not being worn goes **on the ground** as a real world item. Neither switch turns the other on, and nothing is ever dropped unless this one was enabled.
+- **Drop Armor On Ground** (off by default) is a feature of its own, not a mode of Clean Up Armor. Switch it on by itself — Clean Up can stay off — and open your own inventory screen: Auto Armor first equips the strongest armor, then drops inventory pieces that are **weaker than or equal to** the newly worn set as real world items. Neither switch turns the other on, and nothing is ever dropped unless this one was enabled.
 
 ### What Clean Up Armor will and will not give away
 
@@ -257,8 +257,8 @@ The rule is deliberately narrow — it hands items away, so every doubt resolves
 | An unreadable worn set stops it | If the armor you are wearing cannot be read, nothing is given away — "no answer" never becomes "wearing nothing". |
 | A full chest stops it | With `Open Container` and no free slot in the open container the piece stays in your inventory. The game answers "this slot is empty" and "there is no such slot" with the same object, so a slot is only used once it is proven to be inside the grid — an unproven one counts as full. |
 | A verified drop only | `Drop On Ground` uses `ContainerManagerController::handleDrop` (vtable slot 23), the same transfer the game's own drop gesture builds. It is the one call in this module no signature covers. The module must already have read the source through that manager's table, and an absent or aliased drop slot is refused. The concrete base and crafting wrappers are checked offline against the supported AArch64 library; subclass overrides remain usable on stripped builds. |
-| The piece you would wear stays | From your own inventory screen, a piece that is the best thing for an *empty* armor slot is never dropped — it is about to be worn. |
-| Everything else that is not worn goes | The ground drop takes every leftover piece, including spares as good as or better than the worn set, and regardless of `Disposal Scope` and `Clean Up Armor` — those are container concepts. Weakest first, still. |
+| Equipping finishes first | From your own inventory screen, every pending upgrade is completed before dropping starts. A failed or temporarily blocked upgrade also keeps the drop waiting. |
+| Only weaker or equal pieces go | The ground drop takes leftover pieces whose score is no higher than the newly worn piece in that armor slot. Equal duplicates go; a better piece that cannot be equipped is kept. `Disposal Scope` and `Clean Up Armor` do not apply. Weakest first. |
 
 It works on every storage screen, not only the ones whose container manager happens to be the base class: the screen is identified by the UI collections it actually carries rather than by its manager's exact subclass. One piece moves per tick, weakest first, and a piece the equip path is about to wear is skipped.
 
