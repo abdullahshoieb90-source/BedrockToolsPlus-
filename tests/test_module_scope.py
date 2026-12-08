@@ -175,7 +175,7 @@ class ModuleScopeTest(unittest.TestCase):
         match = re.search(r'target\("AutoArmor"\).*?os\.vrunv\(python\.program, args\)', xmake, re.S)
         self.assertIsNotNone(match)
         self.assertIn('table.insert(args, "--version")', match.group(0))
-        self.assertIn('table.insert(args, "1.0.1")', match.group(0))
+        self.assertIn('table.insert(args, "1.0.2")', match.group(0))
         self.assertIn('table.insert(args, "libAutoArmor.so")', match.group(0))
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -191,7 +191,7 @@ class ModuleScopeTest(unittest.TestCase):
                     "--icon", str(ROOT / "assets/bedrocktoolsplus.png"),
                     "--version-header", str(ROOT / "include/bedrocktools/Version.hpp"),
                     "--name", "Auto Armor",
-                    "--version", "1.0.1",
+                    "--version", "1.0.2",
                     "--description", "Automatically equips and upgrades the best armor from your hotbar and inventory (Singleplayer & Multiplayer).",
                     "--entry", "libAutoArmor.so",
                     "--output", str(out_pack),
@@ -203,7 +203,7 @@ class ModuleScopeTest(unittest.TestCase):
             with zipfile.ZipFile(out_pack, "r") as zf:
                 pkg_manifest = json.loads(zf.read("manifest.json"))
             self.assertEqual(pkg_manifest["name"], "Auto Armor")
-            self.assertEqual(pkg_manifest["version"], "1.0.1")
+            self.assertEqual(pkg_manifest["version"], "1.0.2")
             self.assertEqual(pkg_manifest["entry"], "libAutoArmor.so")
 
     def test_cheststealer_standalone_package_version(self):
