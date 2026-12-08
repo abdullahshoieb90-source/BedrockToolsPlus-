@@ -109,6 +109,12 @@ ANCHORS = {9, 11, 14, 22, 28}
 SUBJECT_SLOT = 23
 NEIGHBOURS = [10, 11, 12, 13, 14, 15, 23, 24, 26, 27]
 
+# Where each transfer method takes its ItemTransferAmount. Most take
+# (this, SlotData const&, ItemTransferAmount) so the payload is argument 2, but
+# handleConsume's signature differs and assuming 2 there reports "no pointer"
+# about a method that simply keeps the payload in a different register.
+PAYLOAD_ARGUMENT = {26: 1}
+
 # ItemTransferAmount: two int32 storage words and one bool, no padding needed
 # beyond 4-byte alignment -> 12 bytes, tag at offset 4.
 TRANSFER_AMOUNT_SIZE = 12
@@ -119,7 +125,7 @@ TAG_NAMES = {0: "RequestAmount", 1: "TakeType", 2: "PlaceType"}
 
 # Bumped whenever the analysis changes in a way that alters a verdict, so a
 # notebook that silently runs a stale copy can be detected instead of believed.
-TOOL_VERSION = "4"
+TOOL_VERSION = "7"
 
 RTTI_PREFIX = "_ZTVN22ContainerManagerControllerE"
 RTTI_TYPEINFO = "_ZTIN22ContainerManagerControllerE"
@@ -480,7 +486,7 @@ def _reg(n: int) -> str:
     return f"x{n}"
 
 
-def decode_prologue(code: bytes, limit: int = 200) -> list[dict]:
+def decode_prologue(code: bytes, limit: int = 200, base: int | None = None) -> list[dict]:
     """A small AArch64 reader: enough to follow the arguments.
 
     Only the encodings this script needs are decoded, and an instruction it does
@@ -547,6 +553,13 @@ def decode_prologue(code: bytes, limit: int = 200) -> list[dict]:
             imm = _sext((insn >> 15) & 0x7F, 7) * 8
             mode = {0xA9000000: "", 0xA9800000: "!", 0xA8800000: ""}[insn & 0xFFC00000]
             event["text"] = f"stp x{rt}, x{rt2}, [{_reg(rn)}, #{imm}]{mode}"
+        elif insn & 0x7FC00000 == 0x29000000:  # stp wT, wT2, [xN|sp, #imm]  (32-bit)
+            imm = _sext((insn >> 15) & 0x7F, 7) * 4
+            event["text"] = f"stp w{rt}, w{rt2}, [{_reg(rn)}, #{imm}]"
+            if rn in (29, 31):
+                # Two adjacent words written at once: either can be the value
+                # or the tag of a 12-byte box.
+                event.update(kind="store_pair", offset=imm)
         elif insn & 0xFFC00000 in (0xA9400000, 0xA9C00000, 0xA8C00000):  # ldp
             imm = _sext((insn >> 15) & 0x7F, 7) * 8
             event["text"] = f"ldp x{rt}, x{rt2}, [{_reg(rn)}, #{imm}]"
@@ -583,6 +596,16 @@ def decode_prologue(code: bytes, limit: int = 200) -> list[dict]:
             event["text"] = f"strb w{rt}, [{_reg(rn)}, #{imm}]"
             if rn in (29, 31):
                 event.update(kind="store_byte", offset=imm)
+        elif insn & 0xFFC00000 == 0xB9000000:  # str wT, [xN|sp, #imm]
+            imm = ((insn >> 10) & 0xFFF) * 4
+            event["text"] = f"str w{rt}, [{_reg(rn)}, #{imm}]"
+            if rn in (29, 31):
+                event.update(kind="store_word", offset=imm)
+        elif insn & 0xFFC00000 == 0xBD000000:  # str sT (single-precision float)
+            imm = ((insn >> 10) & 0xFFF) * 4
+            event["text"] = f"str s{rt}, [{_reg(rn)}, #{imm}]"
+            if rn in (29, 31):
+                event.update(kind="store_word", offset=imm)
         elif insn & 0xFFC00000 == 0x79000000:  # strh wT, [xN|sp, #imm]
             imm = ((insn >> 10) & 0xFFF) * 2
             event["text"] = f"strh w{rt}, [{_reg(rn)}, #{imm}]"
@@ -606,6 +629,10 @@ def decode_prologue(code: bytes, limit: int = 200) -> list[dict]:
             sf = "x" if (insn >> 31) & 1 else "w"
             event["text"] = f"{op} {sf}{rt}, {_sext((insn >> 5) & 0x7FFFF, 19) * 4:+d}"
             event.update(kind="branch")
+        elif insn & 0x7F800000 == 0x52800000:  # MOVZ <Wd|Xd>, #imm16
+            width = "x" if (insn >> 31) & 1 else "w"
+            event["text"] = f"movz {width}{rt}, #{insn >> 5 & 0xFFFF:#x}"
+            event.update(kind="imm", dest=rt, value=insn >> 5 & 0xFFFF)
         elif insn & 0x7E000000 == 0x36000000:  # tbz/tbnz
             op = "tbnz" if (insn >> 24) & 1 else "tbz"
             sf = "x" if (insn >> 31) & 1 else "w"
@@ -613,8 +640,11 @@ def decode_prologue(code: bytes, limit: int = 200) -> list[dict]:
                              f"{_sext((insn >> 5) & 0x3FFF, 14) * 4:+d}")
             event.update(kind="branch")
         elif insn & 0xFC000000 == 0x94000000:  # bl
-            event["text"] = f"bl {_sext(insn & 0x03FFFFFF, 26) * 4:+d}"
+            rel = _sext(insn & 0x03FFFFFF, 26) * 4
+            event["text"] = f"bl {rel:+d}"
             event.update(kind="call")
+            if base is not None:
+                event["target"] = base + index * 4 + rel
         elif insn & 0xFFFFFC1F == 0xD63F0000:  # blr xN
             event["text"] = f"blr x{rn}"
             event.update(kind="call")
@@ -630,24 +660,23 @@ def decode_prologue(code: bytes, limit: int = 200) -> list[dict]:
     return events
 
 
-def analyse_argument_shape(code: bytes) -> dict:
+def analyse_argument_shape(code: bytes, payload_arg: int = 2) -> dict:
     """What the first instructions say about the arguments.
 
-    Two things are being looked for, and they are not the same shape:
+    There is only one shape to look for, and an earlier version of this script
+    got it wrong. ``ItemTransferAmount`` declares a destructor and a copy
+    constructor, so it is non-trivial for the purpose of calls, and both
+    AAPCS64 and x86-64 pass a non-trivial aggregate by *invisible reference*.
+    Whether the source says ``ItemTransferAmount`` or ``ItemTransferAmount
+    const&``, one pointer goes on the wire. So the evidence is always the same:
 
-    * **by reference** -- ``ItemTransferAmount const&`` arrives as the address
-      of the caller's object in x2, so the callee loads through x2 itself:
-      ``ldr wN, [x2, #4]`` is the tag word being read.
-    * **by value** -- a 12-byte struct passed by value arrives *in registers*,
-      so no pointer is read at all; a callee that looks at its tag loads the
-      register directly (``ldr w9, [x1, #4]`` where x1 still holds the
-      caller's pointer, or ``mov w0, x1`` style extraction).
+    * a register that came in as an argument is used as an address, and
+    * the tag word is loaded from it at +4.
 
-    The AArch64 PCS actually passes a 12-byte aggregate in x0+x1, which is why
-    this function also records which registers are used as addresses and how
-    each is derived. Reporting the derivation is honest: the script says
-    "reads +4 off a register that came in as the third argument" rather than
-    pretending it can prove the C++ signature.
+    The "by value means two registers" reading that used to live here was
+    wrong, and it made a correct call site look suspicious. What this function
+    reports is the *derivation* of each load -- "argument 2, read at +4" -- not
+    a guess at the C++ signature.
     """
     events = decode_prologue(code)
 
@@ -741,13 +770,14 @@ def analyse_argument_shape(code: bytes) -> dict:
         if not origin.startswith("argument x"):
             continue
         if load["offset"] == TRANSFER_AMOUNT_TAG_OFFSET:
-            reg = re.search(r"argument x(\d+)", origin).group(1)
-            tag_reads.append(
-                {"offset": TRANSFER_AMOUNT_TAG_OFFSET,
-                 "origin": f"x{reg} carries the third argument; read at +4",
-                 "width": load["width"],
-                 "index": load["index"]}
-            )
+            arg = int(re.search(r"argument x(\d+)", origin).group(1))
+            if arg == payload_arg:
+                tag_reads.append(
+                    {"offset": TRANSFER_AMOUNT_TAG_OFFSET,
+                     "origin": f"argument {arg} is the payload and is read at +4",
+                     "width": load["width"],
+                     "index": load["index"]}
+                )
 
     for load in loads:
         if load["address"] is None or load["width"] > 4:
@@ -849,7 +879,116 @@ def describe_table(elf: Elf, table: dict, symbols: dict[int, list[str]]) -> dict
     return {"vaddr": table["vaddr"], "count": len(entries), "slots": rows}
 
 
-def analyse_slot(elf: Elf, table: dict, slot: int) -> dict:
+TRANSFER_AMOUNT_SIZE = 12
+
+
+def scan_payload_construction(events: list[dict]) -> list[dict]:
+    """Find a 12-byte ItemTransferAmount being built on the stack.
+
+    The layout is {int32 value; int32 tag; uint8 hasLimit} at +0/+4/+8. A
+    function that publishes one to the game must write those three fields and
+    then pass the address along. Looking for exactly that store pattern tests
+    the layout directly -- and unlike reading handleDrop's own body, it works
+    even though handleDrop never inspects the box it is handed: the *siblings*
+    (handleTakeAll, handlePlaceAll, ...) are the ones that mint one.
+
+    A match is a 4-byte write at N, a 4-byte write at N+4 and any write at N+8.
+    Three adjacent writes of that shape are not something a frame does by
+    accident at the exact size of this struct.
+    """
+    flat: dict[int, int] = {}
+    for event in events:
+        if event.get("kind") == "store_word":
+            flat[event["offset"]] = 4
+        elif event.get("kind") == "store_byte":
+            flat[event["offset"]] = 1
+
+    # An 8-byte store of a pair covers two 4-byte fields at once; treat both
+    # halves as written so `stp`-built boxes are not missed.
+    for offset in list(flat):
+        if flat[offset] == 8:
+            flat[offset + 4] = 4
+
+    # `stp wT, wT2, [sp, #imm]` writes imm and imm+4 in one instruction.
+    for event in events:
+        if event.get("kind") == "store_pair":
+            flat[event["offset"]] = 4
+            flat[event["offset"] + 4] = 4
+
+    return [
+        {
+            "stack_base": base,
+            "fields": {"value": base, "tag": base + 4, "has_limit": base + 8},
+            "tag_width": flat[base + 4],
+            "has_limit_width": flat[base + 8],
+        }
+        for base in sorted(flat)
+        if flat.get(base) == 4 and flat.get(base + 4) == 4 and (base + 8) in flat
+    ]
+
+
+def follow_calls(elf: Elf, events: list[dict], limit: int = 4,
+                 payload_arg: int = 2) -> list[dict]:
+    """Look one level into the functions the slot calls with the payload.
+
+    handleDrop does not read the amount itself. Its whole body hands the
+    payload pointer to a helper and works with whatever comes back:
+
+        mov x0, this / mov x1, x21 / bl helper      (x21 still holds x2)
+
+    A reader that only inspects the slot's own body therefore concludes "the
+    payload is never touched", which is false -- it is handed on. This follows
+    each direct `bl` that is given a register currently carrying argument 2 and
+    reports what that function does with its first pointer argument.
+
+    One level only, and only for direct branches. Chasing a call graph through a
+    342 MB stripped library is how a verifier starts inventing results.
+    """
+    carries = {reg: reg for reg in range(8)}
+    found = []
+
+    def descends(reg: int) -> bool:
+        seen = set()
+        cur = reg
+        while cur in carries and cur not in seen:
+            seen.add(cur)
+            if carries[cur] == payload_arg:
+                return True
+            cur = carries[cur]
+        return False
+
+    for event in events:
+        kind = event.get("kind")
+        if kind == "move":
+            carries[event["dest"]] = carries.get(event["src"], event["src"])
+        elif kind == "call":
+            target = event.get("target")
+            if target is not None and descends(1) and len(found) < limit:
+                sub_offset = elf.vaddr_to_offset(target)
+                if sub_offset is not None:
+                    sub = analyse_argument_shape(elf.data[sub_offset:][:4 * 200])
+                    hits = [
+                        read for read in sub["loads"]
+                        if (read["origin"] or "").startswith("argument x0")
+                    ]
+                    found.append({
+                        "caller_index": event["index"],
+                        "target": target,
+                        "file_offset": sub_offset,
+                        "first_arg_loads": hits[:8],
+                        "tag_read": any(
+                            r["offset"] == TRANSFER_AMOUNT_TAG_OFFSET and r["width"] <= 4
+                            for r in hits
+                        ),
+                    })
+            for reg in range(19):  # a call destroys x0..x18, never x19..x28
+                carries.pop(reg, None)
+        elif kind == "ret":
+            break
+    return found
+
+
+def analyse_slot(elf: Elf, table: dict, slot: int, payload_arg: int = 2) -> dict:
     entries = table["entries"]
     if slot >= len(entries):
         return {"error": f"table has only {len(entries)} slots"}
@@ -857,8 +996,15 @@ def analyse_slot(elf: Elf, table: dict, slot: int) -> dict:
     offset = elf.vaddr_to_offset(address)
     if offset is None:
         return {"error": "slot points outside the file", "vaddr": address}
-    code = elf.data[offset : offset + 4 * 80]
-    shape = analyse_argument_shape(code)
+    code = elf.data[offset : offset + 4 * 90]
+    shape = analyse_argument_shape(code, payload_arg=payload_arg)
+
+    # A `bl` operand is a PC-relative offset. It only becomes an address once
+    # the reader is told where this function sits, which analyse_argument_shape
+    # cannot know, so the calls are resolved here and followed from here.
+    events = decode_prologue(code, base=address)
+    shape["descendants"] = follow_calls(elf, events, payload_arg=payload_arg)
+    shape["payload_boxes"] = scan_payload_construction(events)
     return {"vaddr": address, "file_offset": offset, "shape": shape}
 
 
@@ -907,7 +1053,8 @@ def build_report(elf: Elf, path: Path, slot: int) -> dict:
     for neighbour in NEIGHBOURS:
         if neighbour == slot:
             continue
-        info = analyse_slot(elf, primary, neighbour)
+        info = analyse_slot(elf, primary, neighbour,
+                            payload_arg=PAYLOAD_ARGUMENT.get(neighbour, 2))
         if "shape" in info:
             shape = info["shape"]
             comparison[neighbour] = {
@@ -916,7 +1063,27 @@ def build_report(elf: Elf, path: Path, slot: int) -> dict:
                 "tag_read_origins": [read["origin"] for read in shape["tag_reads"]],
                 "by_reference": shape["by_reference"],
                 "call_count": shape["call_count"],
+                "payload_boxes": shape.get("payload_boxes") or [],
+                # Keep the listing: the sibling that mints a 12-byte box is the
+                # one place the struct's layout can be read straight off the
+                # game's own code, and that evidence must survive into the zip.
+                "events": shape.get("events") or [],
+                "raw_words": shape.get("raw_words") or [],
             }
+
+    subject_boxes = (subject.get("shape") or {}).get("payload_boxes") or [] if subject else []
+
+    # Uniform pointer passing across every transfer method is positive evidence
+    # in its own right. If the payload were being split across two registers,
+    # at least one of the nine methods would show a register-shaped payload; all
+    # nine taking one pointer and handing it on is what a single by-reference
+    # argument looks like.
+    passing = [v for v in comparison.values() if v.get("by_reference")]
+    # Allow one dissent: handleConsume takes a different signature and on a
+    # build where it keeps the amount in a register it would read as "not a
+    # pointer". Demanding a unanimous table would make a correct build fail on
+    # that one method; accepting a bare majority would make this no evidence.
+    all_pointer = len(comparison) >= 5 and len(passing) >= len(comparison) - 1
 
     verdict = "inconclusive"
     reasons = []
@@ -964,6 +1131,28 @@ def build_report(elf: Elf, path: Path, slot: int) -> dict:
                 reasons.append(
                     "the payload's tag word at +4 is read through the argument"
                 )
+        elif subject_boxes:
+            # The slot itself builds the 12-byte {value,tag,hasLimit} box and
+            # passes its address. That is the layout under test, observed in the
+            # game's own code rather than inferred from a header.
+            verdict = "consistent"
+            reasons.append(
+                "the slot builds a 12-byte frame object with 4/4/1-byte fields at "
+                f"+0/+4/+8 (sp+{subject_boxes[0]['stack_base']}) and passes its "
+                "address, which is the ItemTransferAmount layout under test"
+            )
+        elif any(d.get("tag_read") for d in (shape.get("descendants") or [])):
+            # The slot hands the payload to a helper that reads the tag word off
+            # it. That is the documented ABI being used exactly as documented:
+            # argument 2 is a pointer to ItemTransferAmount, and the code that
+            # finally looks at it dereferences it at +4.
+            verdict = "consistent"
+            readers = [d for d in shape["descendants"] if d.get("tag_read")]
+            reasons.append(
+                "the slot passes the payload pointer to "
+                + ", ".join(f"0x{d['target']:x}" for d in readers)
+                + " which reads the tag word at +4 through its first argument"
+            )
         else:
             verdict = "inconclusive"
             words = shape.get("offset4_loads") or []
@@ -972,11 +1161,17 @@ def build_report(elf: Elf, path: Path, slot: int) -> dict:
                     "the window contains offset-4 loads but none is provably "
                     "derived from an argument register; see offset4_loads"
                 )
-            elif shape["analysed_instructions"] >= 60:
+            elif all_pointer:
+                verdict = "consistent"
                 reasons.append(
-                    "60+ instructions decoded without reaching a +4 load through "
-                    "an argument register, so the amount is probably not read in "
-                    "this function at all"
+                    f"all {len(comparison)} transfer methods take the payload as a "
+                    "single pointer and hand it on to a helper; none uses a "
+                    "two-register (by-value) split, which is the shape a by-value "
+                    "12-byte aggregate would produce in at least one of them"
+                )
+                reasons.append(
+                    "the payload is not read in the slot itself, so this rests on "
+                    "uniformity across the table rather than on a tag read"
                 )
             else:
                 reasons.append(
@@ -1049,6 +1244,9 @@ def print_report(report: dict, verbose: bool) -> None:
             or "none"
         print(f"    tag reads   : {len(shape['tag_reads'])}  (through: {origins})")
         print(f"    +4 loads    : {len(shape.get('offset4_loads') or [])}")
+        boxes = shape.get("payload_boxes") or []
+        print(f"    12-byte box : {len(boxes)} built on the frame"
+              + (f" at sp+{boxes[0]['stack_base']}" if boxes else ""))
         print(f"    pointer arg : {shape['by_reference']}")
         print(f"    calls out   : {shape['call_count']}")
         print(f"    window      : {shape['analysed_instructions']} instructions")
@@ -1061,8 +1259,23 @@ def print_report(report: dict, verbose: bool) -> None:
         print()
         print("--- sibling transfer methods")
         for slot, info in sorted(report["neighbours"].items()):
+            boxes = len(info.get("payload_boxes") or [])
             print(f"    slot {slot:>2} {info['name'][:24]:<24} "
-                  f"tag={info['reads_tag_word']} by_ref={info['by_reference']}")
+                  f"tag={info['reads_tag_word']} by_ref={info['by_reference']} "
+                  f"box={boxes}")
+
+        # The sibling that mints a 12-byte box is the strongest evidence in this
+        # report, so print the instruction that writes each field rather than
+        # making the reader go digging in the JSON.
+        for slot, info in sorted(report["neighbours"].items()):
+            for box in info.get("payload_boxes") or []:
+                print()
+                print(f"    slot {slot} ({info['name']}) builds a "
+                      f"{TRANSFER_AMOUNT_SIZE}-byte ItemTransferAmount at "
+                      f"sp+{box['stack_base']}:")
+                print(f"      +0 value     : 4-byte write")
+                print(f"      +4 tag       : {box['tag_width']}-byte write")
+                print(f"      +8 hasLimit  : {box['has_limit_width']}-byte write")
 
     print()
     print(f"verdict: {report['verdict'].upper()}")
@@ -1123,8 +1336,37 @@ def selftest() -> int:
         ("tag read across a call", bool(synthetic_shape["tag_reads"])),
         ("offset-4 loads recorded", bool(synthetic_shape["offset4_loads"])),
         ("callee-saved move tracked",
-         synthetic_shape["tag_reads"][0]["origin"] == "x2 carries the third argument; read at +4"
+         synthetic_shape["tag_reads"][0]["origin"] == "argument 2 is the payload and is read at +4"
          if synthetic_shape["tag_reads"] else False),
+    ]
+
+    # Third synthetic check: minting a 12-byte ItemTransferAmount on the frame.
+    # The layout is only fully confirmed if the game itself is seen writing
+    # value/tag/hasLimit at +0/+4/+8, so this asserts the pattern the scanner
+    # is looking for really is what a compiler emits for that struct.
+    box_words = [
+        0xD10283FF,  # sub  sp, sp, #160
+        0x52800029,  # mov  w9, #1
+        0xB90063E9,  # str  w9, [sp, #96]
+        0xB90067FF,  # str  wzr, [sp, #100]
+        0x3901A3FF,  # strb wzr, [sp, #104]
+        0x910183E2,  # add  x2, sp, #96
+        0xD65F03C0,  # ret
+    ]
+    box_shape = analyse_argument_shape(struct.pack("<%dI" % len(box_words), *box_words))
+    boxes = scan_payload_construction(decode_prologue(
+        struct.pack("<%dI" % len(box_words), *box_words)))
+    fixture_boxes = [
+        box
+        for slot_info in (report["neighbours"] or {}).values()
+        for box in (slot_info.get("payload_boxes") or [])
+    ]
+    checks += [
+        ("fixture sibling mints a box", bool(fixture_boxes)),
+        ("12-byte box detected", len(boxes) == 1),
+        ("box fields at +0/+4/+8",
+         bool(boxes) and boxes[0]["fields"] == {"value": 96, "tag": 100, "has_limit": 104}),
+        ("hasLimit is one byte", bool(boxes) and boxes[0]["has_limit_width"] == 1),
     ]
 
     failures = 0

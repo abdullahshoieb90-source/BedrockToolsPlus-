@@ -86,7 +86,22 @@ const void* ContainerManagerController::getTakeableItemStackBase(const SlotData&
 
 bool ContainerManagerController::handleTakeAmount(const SlotData&, int, const SlotData&) { return true; }
 bool ContainerManagerController::handleTakeAll(const SlotData&, const SlotData&) { return true; }
-bool ContainerManagerController::handlePlaceAll(const SlotData&, const SlotData&) { return true; }
+// A sibling that mints a 12-byte ItemTransferAmount on its frame and hands the
+// address to a helper -- the pattern the real library's siblings show. This is
+// what the layout scanner in the verification script is looking for, so the
+// fixture has to actually produce it or the scanner is never exercised.
+__attribute__((noinline))
+static bool consume_box(ItemTransferAmount const* amount) {
+    return amount->tag == 0 && amount->value > 0 && amount->hasLimit == 0;
+}
+
+bool ContainerManagerController::handlePlaceAll(const SlotData&, const SlotData& src) {
+    ItemTransferAmount amount;
+    amount.value = src.index;
+    amount.tag = 0;
+    amount.hasLimit = 0;
+    return consume_box(&amount);
+}
 bool ContainerManagerController::handleTakeHalf(const SlotData&, const SlotData&) { return true; }
 bool ContainerManagerController::handlePlaceOne(const SlotData&, const SlotData&) { return true; }
 bool ContainerManagerController::handlePlaceAmount(const SlotData&, int, const SlotData&) { return true; }
