@@ -125,7 +125,7 @@ TAG_NAMES = {0: "RequestAmount", 1: "TakeType", 2: "PlaceType"}
 
 # Bumped whenever the analysis changes in a way that alters a verdict, so a
 # notebook that silently runs a stale copy can be detected instead of believed.
-TOOL_VERSION = "8"
+TOOL_VERSION = "9"
 
 RTTI_PREFIX = "_ZTVN22ContainerManagerControllerE"
 RTTI_TYPEINFO = "_ZTIN22ContainerManagerControllerE"
@@ -696,7 +696,13 @@ def analyse_argument_shape(code: bytes, payload_arg: int = 2) -> dict:
 
     spilled: dict[int, int] = {}        # arg register -> frame offset
     value_slots: list[int] = []         # frame offsets holding a whole argument
-    address_regs: dict[int, int] = {}   # register -> frame offset it points into
+    # register -> (frame offset it points into, how it got there). The offset is
+    # used for arithmetic, the note is what the report prints. An earlier
+    # version stored a bare int here but the summary read v["from"] from it --
+    # a dict key that never existed. Every test left this mapping empty, so the
+    # broken line never executed; the real library populates it and the tool
+    # died with TypeError: 'int' object is not subscriptable.
+    address_regs: dict[int, tuple[int, str]] = {}
     # Which argument (0..7) a register currently carries. A prologue that starts
     # by saving the callee-saved registers almost always copies the incoming
     # arguments into x19..x28 before the first call (`mov x21, x2`), so tracking
@@ -731,8 +737,9 @@ def analyse_argument_shape(code: bytes, payload_arg: int = 2) -> dict:
             else:
                 pointed = address_regs.get(base)
                 if pointed is not None:
-                    frame_base = pointed + event["offset"]
-                    origin = f"stack slot +{pointed} then +{event['offset']}"
+                    slot, note = pointed
+                    frame_base = slot + event["offset"]
+                    origin = f"{note} then +{event['offset']}"
                 elif base in carries:
                     origin = f"argument x{carries[base]} (register, used as address)"
                 else:
@@ -751,7 +758,8 @@ def analyse_argument_shape(code: bytes, payload_arg: int = 2) -> dict:
             if event["width"] == 8 and frame_base is not None:
                 for slot in value_slots:
                     if slot == frame_base:
-                        address_regs[event["dest"]] = slot
+                        address_regs[event["dest"]] = (
+                            slot, f"address of the argument at stack +{slot}")
 
     tag_reads = []
 
@@ -825,7 +833,7 @@ def analyse_argument_shape(code: bytes, payload_arg: int = 2) -> dict:
         "offset4_loads": candidates,
         "reads_tag_word": bool(tag_reads),
         "by_reference": bool(direct_arg_reads),
-        "address_taken_regs": {str(k): v["from"] for k, v in address_regs.items()},
+        "address_taken_regs": {f"x{k}": note for k, (_, note) in address_regs.items()},
     }
 
 
@@ -1368,6 +1376,31 @@ def selftest() -> int:
         ("box fields at +0/+4/+8",
          bool(boxes) and boxes[0]["fields"] == {"value": 96, "tag": 100, "has_limit": 104}),
         ("hasLimit is one byte", bool(boxes) and boxes[0]["has_limit_width"] == 1),
+    ]
+
+    # Fourth synthetic check: a spilled payload read back through a register.
+    # This is the only shape that populates address_regs, and populating it is
+    # what crashed v8 -- every earlier test left that mapping empty, so the
+    # broken summary line never ran. The words are assembler output, not typed
+    # from memory: a wrong encoding here would make the test pass for the wrong
+    # reason.
+    spilled_words = [
+        0xA9BF7BFD,  # stp  x29, x30, [sp, #-16]!
+        0xF9000BE2,  # str  x2, [sp, #16]
+        0xF9400BE8,  # ldr  x8, [sp, #16]
+        0xB9400509,  # ldr  w9, [x8, #4]
+        0xD65F03C0,  # ret
+    ]
+    try:
+        spilled = analyse_argument_shape(
+            struct.pack("<%dI" % len(spilled_words), *spilled_words))
+        spilled_ok = bool(spilled["address_taken_regs"])
+    except Exception as error:  # noqa: BLE001 - not raising is the assertion
+        spilled_ok = False
+        print(f"  (spilled-payload analysis raised {type(error).__name__}: {error})")
+    checks += [
+        ("spilled payload survives the summary", spilled_ok),
+        ("spilled payload names its address register", spilled_ok),
     ]
 
     failures = 0
