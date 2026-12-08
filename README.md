@@ -29,6 +29,8 @@ The source is public so people can study how a real LeviLauncher mod is structur
 
 **Misc:** Hit Sound, CommentKey, Command Hotkey
 
+**Combat:** Aim Assist
+
 **Performance:** Sodium
 
 ### Standalone packs
@@ -44,14 +46,15 @@ Some modules are not part of `BedrockToolsPlus.levipack` at all: they are built 
 | `TrajectoryPreview.levipack` | Trajectory Preview |
 | `ItemHighlighter.levipack` | Item Highlighter |
 | `ImmersivePortals.levipack` | Immersive Portals |
+| `AimAssist.levipack` | Aim Assist |
 
 A standalone pack carries only the hooks its own module needs, keeps its settings in its own `config.json` (for example `/sdcard/games/ChestStealer/config.json`), and shows up as its own entry in the launcher's mod list — it does not add anything to the BedrockToolsPlus menu.
 
-`Sodium.levipack` is built the same way, with one difference: Sodium is also a module of `BedrockToolsPlus.levipack`, so that pack is the same module for players who only want this one.
+`Sodium.levipack` and `AimAssist.levipack` are built the same way, with one difference: Sodium and Aim Assist are also modules of `BedrockToolsPlus.levipack`, so those packs are the same modules for players who only want that one.
 
 ### On-screen buttons
 
-**Auto Armor**, **Chest Stealer** and **Auto Bow** each draw a floating keycap, the way Better F3 does, because none of them has an overlay of its own: without a button the only way to switch one off mid-game is to leave the world and open the mod menu. Tapping it toggles the module; the keycap is grey while the module is off and green while it is on, so the state can be read at a glance. Each one carries its own glyph (a chestplate, a chest, a bow) so three installed packs are told apart, and each can be moved in the HUD Editor or hidden with its **Show Screen Button** setting (on by default).
+**Auto Armor**, **Chest Stealer**, **Auto Bow** and **Aim Assist** each draw a floating keycap, the way Better F3 does, because none of them has an overlay of its own: without a button the only way to switch one off mid-game is to leave the world and open the mod menu. Tapping it toggles the module; the keycap is grey while the module is off and green while it is on, so the state can be read at a glance. Each one carries its own glyph (a chestplate, a chest, a bow, a crosshair) so three installed packs are told apart, and each can be moved in the HUD Editor or hidden with its **Show Screen Button** setting (on by default).
 
 The keycap always shows the module's real state, including a toggle made from the mod menu or a keybind. It has to work that way round: the launcher owns the on/off state of a `Toggle`-behaviour button and offers no way to push a state into it, and it also fires a "switched off" event whenever such a button's overlay is merely hidden — which would turn the module off behind the player's back. These buttons are therefore plain `Click` buttons whose artwork the module re-registers whenever its state changes.
 
@@ -266,6 +269,16 @@ It works on every storage screen, not only the ones whose container manager happ
 
 The decision rules, the selection order and the ledger are covered on the host by `tests/autoarmor_test.cpp` and `tests/armorledger_test.cpp`. The shared on-screen keycap is covered by `tests/overlaytoggle_test.cpp`.
 
+## Aim Assist
+
+Aim Assist gently pulls the crosshair toward the best nearby player or mob inside a small cone around where you are already looking — a partial correction, not a lock-on. Each frame it applies only **Strength** (default 0.35) of the remaining angle through the same `applyTurnDelta` path Auto Bow uses, frame-rate independently and capped at 20 degrees per tick, so even Strength 1.0 converges over a few ticks instead of snapping. It is in the main pack and as the standalone `AimAssist.levipack` (config at `/sdcard/games/AimAssist/config.json`, with the usual floating keycap).
+
+- **Target Mode / Priority / Aim Point** pick who it helps with and where on their box: players, mobs or both; nearest to the crosshair or nearest in distance; head, body or feet. The current target is sticky, so the assist does not flicker between two equally close targets.
+- **Range** (default 6 blocks, 2-32) and **FOV Angle** (default 30 degrees, 5-90) bound where it engages; it can never pull toward a target behind you. **Require Line Of Sight** and **Ignore Invisible** filter blocked and hidden targets, and a 0.25-degree deadzone stops jitter once converged.
+- **Activation** decides when: **Always**, **While Attacking** (for 0.3 s after a swing), or **While Holding Attack** (primary mouse button held). Turning off **Assist Pitch** leaves the vertical aim entirely to you, and **Predict Movement** adds a one-tick lead on a strafing target.
+- Do not run it together with Auto Bow on the same target: Auto Bow fully locks while a bow is drawn (with gravity compensation), and both would steer the camera. Aim Assist's short default range keeps it out of a distant bow fight.
+- The eleven signatures it needs are the same pattern table the rest of the mod uses (verified on 1.26.60.X). `scripts/verify_aimassist_signatures.py` checks them against a real `libminecraftpe.so`, and `tools/aimassist_colab_verify.ipynb` runs that check in Colab against the library on Drive; see `docs/aimassist-ar.md`.
+
 ## Sodium
 
 The **Sodium** module is a native performance module: it removes draw calls the game would spend on actors nobody can see. It is *not* the Java Edition Sodium mod (Bedrock's renderer cannot be replaced from a client module) and it makes no FPS promise.
@@ -311,7 +324,7 @@ xmake f -y -p android -a arm64-v8a -m release --ndk=/path/to/android-ndk-r28c
 xmake -y
 ```
 
-The release build produces `libBedrockToolsPlus.so` and `BedrockToolsPlus.levipack` in the xmake target directory, plus one `.so` and one `.levipack` per standalone target (`ChestStealer`, `AutoBow`, `AutoArmor`, `BetterF3`, `TrajectoryPreview`, `ItemHighlighter`, `ImmersivePortals`). Build a single one with `xmake -y ChestStealer`.
+The release build produces `libBedrockToolsPlus.so` and `BedrockToolsPlus.levipack` in the xmake target directory, plus one `.so` and one `.levipack` per standalone target (`ChestStealer`, `AutoBow`, `AimAssist`, `AutoArmor`, `BetterF3`, `TrajectoryPreview`, `ItemHighlighter`, `ImmersivePortals`, `Sodium`). Build a single one with `xmake -y ChestStealer`.
 
 Public SDK headers are under `include/bedrocktools`. Shared runtime code lives under `src/core`, while features are kept under `src/modules` by category. Minecraft signatures and offsets are version-specific, so those are the main pieces that normally need updating for a new game build.
 

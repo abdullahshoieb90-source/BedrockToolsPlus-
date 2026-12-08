@@ -2,6 +2,7 @@
 #include "ExternalButtonRefresh.hpp"
 #include "modules/ModuleRegistry.hpp"
 #include "modules/misc/autobow_aim.hpp"
+#include "modules/player/aimassist_logic.hpp"
 #include "modules/visual/hitrange_geometry.hpp"
 #include "config/ConfigManager.hpp"
 #include <pl/ModMenu.hpp>
@@ -358,10 +359,20 @@ void registerModulesWithLauncher() {
                            kLower.find("posx") != std::string::npos ||
                            kLower.find("posy") != std::string::npos) {
                     maxVal = 2000.0f;
+                } else if (kLower == "maxrange" && mod->moduleId.find("AimAssist") != std::string::npos) {
+                    // Aim Assist range in blocks (melee-oriented; its own
+                    // bounds, not AutoBow's 4..96 targeting range).
+                    minVal = aimassist::minRange;
+                    maxVal = aimassist::maxRange;
                 } else if (kLower == "maxrange") {
                     // AutoBow targeting range in blocks.
                     minVal = autobow::minRange;
                     maxVal = autobow::maxRange;
+                } else if (kLower == "fovangle" && mod->moduleId.find("AimAssist") != std::string::npos) {
+                    // Aim Assist cone half-angle in degrees (capped at 90 so
+                    // the assist can never pull toward a target behind you).
+                    minVal = aimassist::minFovAngle;
+                    maxVal = aimassist::maxFovAngle;
                 } else if (kLower == "fovangle") {
                     // AutoBow cone half-angle in degrees (180 = full 360 surround).
                     minVal = autobow::minFovAngle;
