@@ -59,6 +59,30 @@
 - `CONSISTENT` — كل الأنماط موجودة؛ المودول يعمل على هذا البناء.
 - `MISSING` — نمط مفقود؛ أرسل ملف الـZIP (لا ترسل المكتبة نفسها) وسنحدّث الـpattern من بنائك.
 
+### نتيجة تحقق مسجّلة (2026-12-08)
+
+شُغّل الدفتر على المكتبة الموجودة على Drive (`libminecraftpe.so`، الحجم
+342231392 بايت، SHA-256
+`3c24bf3a20471be41449f1e5cd9354c657995468e412d1631d9828b3f3824892`)
+وكانت النتيجة **`CONSISTENT`**: كل الأنماط الأحد عشر وُجدت **مرة واحدة
+بالضبط** (`non_unique: false`)، ومنها:
+
+| Signature | العنوان (file offset = VA) |
+|---|---|
+| `LocalPlayerApplyTurnDelta` | `0xAF60400` |
+| `NormalTick` | `0xAF5EB10` |
+| `ClientInstanceUpdate` | `0x9B7B418` |
+| `GameModeAttackInternal` | `0x1009D7D8` |
+| `BlockSourceIsSolidBlockingBlock` | `0x10374160` |
+| `ActorFetchNearbyActorsSorted` | `0xFDB3E5C` |
+
+الدليل الحاسم: عنوان `LocalPlayerApplyTurnDelta` هو **نفسه** العنوان
+الموثّق في `autobow_aim.hpp` لبناء 1.26.60.X ‏(`0xAF60400`)، أي أن هذه
+المكتبة مطابقة تخطيطيًا للبناء الذي بُنيت عليه الـsignatures والأوفستات،
+رغم اختلاف اسم المجلد على Drive. (حقل `version_strings` في التقرير
+استدلالي فقط — سلاسل مثل `1.26.50` تظهر في أماكن أخرى بالملف — فلا
+تعتمد عليه وحده لتحديد البناء.)
+
 يمكنك أيضًا تشغيل الأداة محليًا:
 
 ```sh

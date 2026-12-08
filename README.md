@@ -277,7 +277,7 @@ Aim Assist gently pulls the crosshair toward the best nearby player or mob insid
 - **Range** (default 6 blocks, 2-32) and **FOV Angle** (default 30 degrees, 5-90) bound where it engages; it can never pull toward a target behind you. **Require Line Of Sight** and **Ignore Invisible** filter blocked and hidden targets, and a 0.25-degree deadzone stops jitter once converged.
 - **Activation** decides when: **Always**, **While Attacking** (for 0.3 s after a swing), or **While Holding Attack** (primary mouse button held). Turning off **Assist Pitch** leaves the vertical aim entirely to you, and **Predict Movement** adds a one-tick lead on a strafing target.
 - Do not run it together with Auto Bow on the same target: Auto Bow fully locks while a bow is drawn (with gravity compensation), and both would steer the camera. Aim Assist's short default range keeps it out of a distant bow fight.
-- The eleven signatures it needs are the same pattern table the rest of the mod uses (verified on 1.26.60.X). `scripts/verify_aimassist_signatures.py` checks them against a real `libminecraftpe.so`, and `tools/aimassist_colab_verify.ipynb` runs that check in Colab against the library on Drive; see `docs/aimassist-ar.md`.
+- The eleven signatures it needs are the same pattern table the rest of the mod uses (verified on 1.26.60.X, and confirmed as unique hits on the maintainer's 342 MB library, SHA-256 `3c24bf3a…`, on 2026-12-08 — `LocalPlayerApplyTurnDelta` sits at the same `0xAF60400` the 1.26.60.X disassembly documented). `scripts/verify_aimassist_signatures.py` checks them against a real `libminecraftpe.so`, and `tools/aimassist_colab_verify.ipynb` runs that check in Colab against the library on Drive; see `docs/aimassist-ar.md`.
 
 ## Sodium
 
