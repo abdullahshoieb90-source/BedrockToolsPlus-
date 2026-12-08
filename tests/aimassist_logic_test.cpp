@@ -357,6 +357,167 @@ int main() {
         assert(!aimassist::computeAssistStep({0.0f, 0.0f}, {0.0f, nan}, 0.5f, true, 0.05f).shouldApply);
     }
 
+    // ---- Velocity-smoothed assist (AssistSmoother) ---------------------------
+    {
+        // Rate/accel curves: monotonic in Strength, rate capped so
+        // Strength = 1.0 is finite (no instant jump), accel grows with
+        // Strength so the smoothing engages hardest exactly there.
+        assert(aimassist::turnRateForStrength(0.05f) < aimassist::turnRateForStrength(0.35f));
+        assert(aimassist::turnRateForStrength(0.35f) < aimassist::turnRateForStrength(1.0f));
+        assert(aimassist::turnRateForStrength(1.0f) <= 38.0f + 1e-3f);
+        assert(near(aimassist::turnRateForStrength(1.0f), aimassist::turnRateForStrength(0.85f), 1e-3f));
+        assert(aimassist::maxAccelForStrength(0.05f) < aimassist::maxAccelForStrength(0.35f));
+        assert(aimassist::maxAccelForStrength(0.35f) < aimassist::maxAccelForStrength(1.0f));
+        assert(near(aimassist::maxAccelForStrength(1.0f), aimassist::maxAccelDegPerSec2, 1e-3f));
+
+        // Ramp-up at Strength 1.0, 60 fps: the first frame moves far less
+        // than the rate cap (the stateless step would jump straight to
+        // 400deg/s * dt = 6.67deg), the second frame moves more as the
+        // velocity builds, and no frame ever exceeds the rate cap or
+        // overshoots the target.
+        {
+            aimassist::AssistSmoother smoother;
+            const Vec2 target{0.0f, 60.0f};
+            Vec2 pos{0.0f, 0.0f};
+            const float dt = 1.0f / 60.0f;
+            float firstStep = 0.0f, secondStep = 0.0f, peakStep = 0.0f;
+            for (int i = 0; i < 120; ++i) {
+                const auto step = smoother.step(pos, target, 1.0f, true, dt);
+                if (!step.shouldApply) break;
+                assert(step.rotationDelta.y >= -1e-6f); // never reverses
+                assert(step.rotationDelta.y <= aimassist::maxTurnRateDegPerSec * dt + 1e-3f);
+                if (i == 0) firstStep = step.rotationDelta.y;
+                if (i == 1) secondStep = step.rotationDelta.y;
+                peakStep = std::max(peakStep, step.rotationDelta.y);
+                pos = applyStep(pos, step);
+                assert(pos.y <= target.y + 1e-3f); // never overshoots
+            }
+            assert(firstStep > 0.0f && firstStep < 3.0f);
+            assert(secondStep > firstStep * 2.0f); // velocity still ramping
+            assert(peakStep <= aimassist::maxTurnRateDegPerSec * dt + 1e-3f);
+            assert(std::fabs(target.y - pos.y) < 0.3f); // settled in the deadzone
+        }
+
+        // Braking: once close to the target at Strength 1.0 the per-frame
+        // steps only shrink -- the turn settles instead of stopping dead
+        // or buzzing around the aim point.
+        {
+            aimassist::AssistSmoother smoother;
+            const Vec2 target{0.0f, 30.0f};
+            Vec2 pos{0.0f, 0.0f};
+            const float dt = 1.0f / 60.0f;
+            float prevStep = -1.0f;
+            bool braking = false;
+            for (int i = 0; i < 180; ++i) {
+                const float errorBefore = target.y - pos.y;
+                const auto step = smoother.step(pos, target, 1.0f, true, dt);
+                if (!step.shouldApply) break;
+                if (errorBefore < 8.0f) {
+                    if (braking) assert(step.rotationDelta.y <= prevStep + 1e-3f);
+                    braking = true;
+                }
+                prevStep = step.rotationDelta.y;
+                pos = applyStep(pos, step);
+                assert(pos.y <= target.y + 1e-3f);
+            }
+            assert(braking);
+            assert(std::fabs(target.y - pos.y) < 0.3f);
+        }
+
+        // Default strength keeps the gentle exponential feel: first tick
+        // moves less than the stateless 35% step (the trapezoid averages
+        // the ramp), then converges without overshoot.
+        {
+            aimassist::AssistSmoother smoother;
+            const Vec2 target{0.0f, 20.0f};
+            Vec2 pos{0.0f, 0.0f};
+            const auto first = smoother.step(pos, target, 0.35f, true, 0.05f);
+            assert(first.shouldApply);
+            assert(first.rotationDelta.y > 2.0f && first.rotationDelta.y < 7.0f);
+            assert(first.turnDelta.y > 0.0f); // sign convention preserved
+            pos = applyStep(pos, first);
+            for (int i = 0; i < 40; ++i) {
+                pos = applyStep(pos, smoother.step(pos, target, 0.35f, true, 0.05f));
+                assert(pos.y <= target.y + 1e-3f);
+            }
+            assert(std::fabs(target.y - pos.y) < 0.5f);
+        }
+
+        // Frame-rate independence (approximately): tick-rate and
+        // 60 fps subdivisions of the same second land together.
+        {
+            const Vec2 target{0.0f, 20.0f};
+            aimassist::AssistSmoother coarseSmoother, fineSmoother;
+            Vec2 coarse{0.0f, 0.0f}, fine{0.0f, 0.0f};
+            for (int i = 0; i < 20; ++i) {
+                coarse = applyStep(coarse, coarseSmoother.step(coarse, target, 0.35f, true, 0.05f));
+            }
+            for (int i = 0; i < 60; ++i) {
+                fine = applyStep(fine, fineSmoother.step(fine, target, 0.35f, true, 0.05f / 3.0f));
+            }
+            assert(std::fabs(target.y - coarse.y) < 0.5f);
+            assert(std::fabs(target.y - fine.y) < 0.5f);
+            assert(near(coarse.y, fine.y, 1.0f));
+        }
+
+        // Deadzone entry spends the velocity: no step, no leftover spin.
+        {
+            aimassist::AssistSmoother smoother;
+            Vec2 pos{0.0f, 0.0f};
+            const Vec2 target{0.0f, 20.0f};
+            for (int i = 0; i < 3; ++i) {
+                pos = applyStep(pos, smoother.step(pos, target, 0.5f, true, 0.05f));
+            }
+            assert(smoother.velocityDegPerSec.y > 1.0f);
+            const auto settled = smoother.step(pos, pos, 0.5f, true, 0.05f);
+            assert(!settled.shouldApply);
+            assert(near(smoother.velocityDegPerSec.y, 0.0f));
+        }
+
+        // Target reversal: leftover velocity toward the old side must
+        // never move the crosshair further that way, and the new target
+        // is reached without overshoot.
+        {
+            aimassist::AssistSmoother smoother;
+            const float dt = 1.0f / 60.0f;
+            Vec2 pos{0.0f, 0.0f};
+            const Vec2 right{0.0f, 30.0f};
+            for (int i = 0; i < 3; ++i) {
+                pos = applyStep(pos, smoother.step(pos, right, 1.0f, true, dt));
+            }
+            const float reversalY = pos.y;
+            assert(reversalY > 5.0f);
+            const Vec2 left{0.0f, -30.0f};
+            for (int i = 0; i < 180; ++i) {
+                pos = applyStep(pos, smoother.step(pos, left, 1.0f, true, dt));
+                assert(pos.y <= reversalY + 1e-3f);
+                assert(pos.y >= left.y - 1e-3f);
+            }
+            assert(std::fabs(left.y - pos.y) < 0.3f);
+        }
+
+        // Yaw-only, yaw seam, and pitch clamp behave like the stateless
+        // step.
+        {
+            aimassist::AssistSmoother smoother;
+            auto yawOnly = smoother.step({0.0f, 0.0f}, {-30.0f, 10.0f}, 0.5f, false, 0.05f);
+            assert(yawOnly.shouldApply);
+            assert(near(yawOnly.rotationDelta.x, 0.0f));
+            assert(yawOnly.rotationDelta.y > 0.0f);
+
+            aimassist::AssistSmoother seamSmoother;
+            auto seam = seamSmoother.step({0.0f, 170.0f}, {0.0f, -170.0f}, 0.5f, true, 0.05f);
+            assert(seam.shouldApply);
+            assert(seam.rotationDelta.y > 0.0f); // short way right across +/-180
+
+            aimassist::AssistSmoother pitchSmoother;
+            auto pitch = pitchSmoother.step({80.0f, 0.0f}, {120.0f, 0.0f}, 1.0f, true, 0.05f);
+            assert(pitch.shouldApply);
+            assert(pitch.rotationDelta.x <= 9.9f + 1e-3f);
+            assert(applyStep({80.0f, 0.0f}, pitch).x <= 89.9f);
+        }
+    }
+
     std::cout << "aimassist_logic_test: all assertions passed\n";
     return 0;
 }

@@ -416,6 +416,45 @@ void testClientUpdateSteeringAndScreenOpenStop() {
     assert(g_world.appliedDeltas.size() == before);
 }
 
+void testHighStrengthRampsSmoothly() {
+    resetWorld();
+    AimAssistModule mod;
+    mod.onInit();
+    mod.setMasterEnabled(true);
+    mod.strength = 1.0f;
+
+    ActorBundle self;
+    self.setup(0.0f, 64.0f, 0.0f, true, false);
+    ActorBundle mob;
+    mob.setup(-2.0f, 64.0f, 4.0f, false, true);
+    g_world.nearby = {{&mob.actor, 4.5f, 0.0f}};
+
+    const Vec3 eye = autobow::eyePosition(self.aabb.box);
+    const Vec3 aim = autobow::aimPointOnBox(mob.aabb.box, autobow::AimBody);
+    const Vec2 expected = autobow::directionToAngles({aim.x - eye.x, aim.y - eye.y, aim.z - eye.z});
+    assert(expected.y > 20.0f && expected.y < 35.0f);
+
+    // First tick at Strength 1.0: the velocity ramp (trapezoid average)
+    // keeps this well under the stateless step's rate-cap jump (~19deg
+    // of yaw here), while still visibly pulling.
+    tickWithFullDt(mod, &self.actor);
+    assert(g_world.appliedDeltas.size() == 1);
+    assert(self.rot.y > 1.0f);
+    assert(self.rot.y < expected.y * 0.6f);
+
+    // Repeated ticks: yaw only ever moves toward the aim point -- no
+    // overshoot past it and no backwards oscillation while settling.
+    float prevYaw = self.rot.y;
+    for (int i = 0; i < 30; ++i) {
+        tickWithFullDt(mod, &self.actor);
+        assert(self.rot.y >= prevYaw - 1e-4f);
+        assert(self.rot.y <= expected.y + 0.05f);
+        prevYaw = self.rot.y;
+    }
+    assert(near(self.rot.y, expected.y, 0.5f));
+    assert(near(self.rot.x, expected.x, 0.5f));
+}
+
 void testConfigRoundTrip() {
     AimAssistModule mod;
     nlohmann::json saved;
@@ -509,6 +548,7 @@ int main() {
     testYawOnlyAssistIgnoresPitch();
     testLineOfSightBlocksAssist();
     testClientUpdateSteeringAndScreenOpenStop();
+    testHighStrengthRampsSmoothly();
     testConfigRoundTrip();
     testScreenToggleButton();
 

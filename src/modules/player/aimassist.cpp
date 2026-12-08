@@ -88,6 +88,9 @@ struct RuntimeAimState {
     Clock::time_point lastAttack{};
     bool attackHeld = false;
     autobow::PendingTurnTracker turnTracker{};
+    // Velocity ramp/braking state for the smoothed pull. Reset with the
+    // lock (clearAimLockLocked) and on target switch, like turnTracker.
+    aimassist::AssistSmoother smoother{};
 };
 
 std::mutex g_stateMutex;
@@ -213,6 +216,7 @@ void clearAimLockLocked() {
     g_state.lastTick = {};
     g_state.lastApply = {};
     g_state.turnTracker.reset();
+    g_state.smoother.reset();
 }
 
 bool activationSatisfiedLocked(const AimAssistModule::ConfigSnapshot& cfg,
@@ -229,13 +233,18 @@ void applyAssistStep(void* localPlayer,
                      const Vec2& desiredAngles,
                      const AimAssistModule::ConfigSnapshot& cfg,
                      float dtSeconds,
-                     autobow::PendingTurnTracker& tracker) {
+                     autobow::PendingTurnTracker& tracker,
+                     aimassist::AssistSmoother& smoother) {
     if (!s_applyTurnDelta || !isValidPtr(localPlayer)) return;
     Vec2 observedRot{};
     if (!readActorRotation(localPlayer, observedRot)) return;
 
     const Vec2 effectiveRot = tracker.effectiveRotation(observedRot, dtSeconds);
-    const autobow::TurnStep step = aimassist::computeAssistStep(
+    // Velocity-smoothed step: same strength rate as the stateless
+    // computeAssistStep, but the turn velocity ramps up/down with a
+    // finite acceleration (growing with Strength) and brakes into the
+    // target, instead of jumping straight to the rate cap.
+    const autobow::TurnStep step = smoother.step(
         effectiveRot, desiredAngles, cfg.strength, cfg.assistPitch, dtSeconds);
     if (!step.shouldApply) return;
 
@@ -513,11 +522,18 @@ void AimAssistModule::onPlayerTick(void* localPlayer) {
     bool applyNow = false;
     float dtSeconds = 0.05f;
     autobow::PendingTurnTracker trackerCopy{};
+    aimassist::AssistSmoother smootherCopy{};
 
     {
         std::lock_guard lock(g_stateMutex);
         if (g_state.trackedPlayer != localPlayer) {
             g_state.turnTracker.reset();
+            g_state.smoother.reset();
+        }
+        // A target switch restarts the velocity ramp: leftover velocity
+        // toward the old target would read as a sideways jolt.
+        if (g_state.lockedActor != result.actor) {
+            g_state.smoother.reset();
         }
         g_state.active = true;
         g_state.trackedPlayer = localPlayer;
@@ -537,14 +553,16 @@ void AimAssistModule::onPlayerTick(void* localPlayer) {
             }
             g_state.lastApply = now;
             trackerCopy = g_state.turnTracker;
+            smootherCopy = g_state.smoother;
         }
     }
 
     if (applyNow) {
-        applyAssistStep(localPlayer, result.desiredAngles, cfg, dtSeconds, trackerCopy);
+        applyAssistStep(localPlayer, result.desiredAngles, cfg, dtSeconds, trackerCopy, smootherCopy);
         std::lock_guard lock(g_stateMutex);
         if (g_state.active && g_state.trackedPlayer == localPlayer) {
             g_state.turnTracker = trackerCopy;
+            g_state.smoother = smootherCopy;
         }
     }
 }
@@ -568,6 +586,7 @@ void AimAssistModule::onClientUpdate(void* clientInstance) {
     Vec2 desiredAngles{};
     float dtSeconds = 0.016f;
     autobow::PendingTurnTracker trackerCopy{};
+    aimassist::AssistSmoother smootherCopy{};
     bool shouldRun = false;
 
     {
@@ -594,16 +613,18 @@ void AimAssistModule::onClientUpdate(void* clientInstance) {
         }
         g_state.lastApply = now;
         trackerCopy = g_state.turnTracker;
+        smootherCopy = g_state.smoother;
         shouldRun = true;
     }
 
     if (!shouldRun) return;
 
-    applyAssistStep(livePlayer, desiredAngles, cfg, dtSeconds, trackerCopy);
+    applyAssistStep(livePlayer, desiredAngles, cfg, dtSeconds, trackerCopy, smootherCopy);
 
     std::lock_guard lock(g_stateMutex);
     if (g_state.active && g_state.trackedPlayer == livePlayer) {
         g_state.turnTracker = trackerCopy;
+        g_state.smoother = smootherCopy;
     }
 }
 

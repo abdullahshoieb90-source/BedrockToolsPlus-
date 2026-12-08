@@ -258,6 +258,13 @@ inline SelectionResult selectBestTarget(
 // maxTurnDegPerTick worth of rotation. Returns AutoBow's TurnStep so the
 // verified `turnDelta = {-dPitch, +dYaw}` convention is shared, not
 // re-derived: dPitch = -turnDelta.x and dYaw = +turnDelta.y.
+//
+// This stateless step is kept as the reference/proportional controller.
+// The module itself drives the crosshair through AssistSmoother below,
+// which wraps the same rate curve in a velocity ramp: at high Strength
+// the plain step's factor reaches 1.0, so the turn velocity would jump
+// straight to the cap and stop dead at the deadzone -- exactly the snap
+// the smoother exists to remove.
 inline autobow::TurnStep computeAssistStep(const bedrocktools::sdk::Vec2& currentRot,
                                            const bedrocktools::sdk::Vec2& desiredRot,
                                            float strength,
@@ -295,5 +302,150 @@ inline autobow::TurnStep computeAssistStep(const bedrocktools::sdk::Vec2& curren
     out.turnDelta = {-stepPitch, stepYaw};
     return out;
 }
+
+// ---- Velocity-smoothed assist ---------------------------------------------
+//
+// AssistSmoother keeps a persistent angular velocity (deg/sec, in
+// ActorRotation space) and moves it toward the proportional controller's
+// desired velocity with a finite acceleration limit, plus a braking
+// curve near the target:
+//
+//   desiredVel = rate(Strength) * remainingAngle     (the old step's rate,
+//                                                      with Strength capped
+//                                                      at 0.85 so the rate
+//                                                      stays finite)
+//   desiredVel clamped to sqrt(2 * accel * remaining) (can still stop in
+//                                                      time -> smooth settle)
+//   velocity   moves toward desiredVel by at most accel * dt
+//   step       = trapezoid(vOld, vNew) * dt, clamped per-axis so it can
+//                never move away from the target or overshoot it
+//
+// The acceleration limit grows quadratically with Strength, so the
+// smoothing is barely felt at gentle settings (the exponential pull is
+// already smooth there) and takes over exactly where the plain step
+// would snap: high Strength now ramps the turn velocity up over a few
+// frames, cruises at the same 20deg/tick-equivalent rate cap, and
+// brakes into the deadzone instead of stopping dead. Reset the smoother
+// whenever the lock is dropped or the target changes, so velocity
+// toward a stale target never leaks into the next pull.
+inline constexpr float maxTurnRateDegPerSec = maxTurnDegPerTick / 0.05f;
+inline constexpr float minAccelDegPerSec2 = 2500.0f;
+inline constexpr float maxAccelDegPerSec2 = 12000.0f;
+
+// Exponential approach rate (1/sec) for a Strength setting: the rate the
+// stateless step's per-tick factor implies, capped so Strength = 1.0
+// stays a fast-but-finite pull instead of an instant jump to the target.
+inline float turnRateForStrength(float strength) {
+    const float s = std::min(safeStrength(strength), 0.85f);
+    return std::clamp(-std::log(1.0f - s) / 0.05f, 1.0f, 38.0f);
+}
+
+// Turn acceleration limit (deg/sec^2) for a Strength setting. Quadratic
+// in Strength: gentle settings keep essentially the plain exponential
+// feel, strong settings get a longer, smoother velocity ramp.
+inline float maxAccelForStrength(float strength) {
+    const float s = safeStrength(strength);
+    return minAccelDegPerSec2 + (maxAccelDegPerSec2 - minAccelDegPerSec2) * s * s;
+}
+
+struct AssistSmoother {
+    // Current turn velocity in ActorRotation space {pitchDeg, yawDeg}/sec:
+    // positive pitch velocity looks down, positive yaw turns right.
+    bedrocktools::sdk::Vec2 velocityDegPerSec{0.0f, 0.0f};
+
+    void reset() { velocityDegPerSec = {0.0f, 0.0f}; }
+
+    autobow::TurnStep step(const bedrocktools::sdk::Vec2& currentRot,
+                           const bedrocktools::sdk::Vec2& desiredRot,
+                           float strength,
+                           bool assistPitch,
+                           float dtSeconds) {
+        autobow::TurnStep out{};
+        if (!autobow::finiteVec2(currentRot) || !autobow::finiteVec2(desiredRot)) {
+            reset();
+            return out;
+        }
+
+        const float curPitch = autobow::clampPitch(currentRot.x);
+        const float targetPitch = autobow::clampPitch(desiredRot.x);
+        const float errorPitch = assistPitch ? (targetPitch - curPitch) : 0.0f;
+        const float errorYaw = autobow::wrapDegrees(desiredRot.y - currentRot.y);
+
+        const bool pitchInside = !assistPitch || std::fabs(errorPitch) < deadzoneDeg;
+        const bool yawInside = std::fabs(errorYaw) < deadzoneDeg;
+        if (pitchInside && yawInside) {
+            reset();
+            return out;
+        }
+
+        const float dt = std::isfinite(dtSeconds) ? std::clamp(dtSeconds, 0.001f, 0.10f) : 0.05f;
+        const float rate = turnRateForStrength(strength);
+        const float accel = maxAccelForStrength(strength);
+
+        // Desired velocity per axis: proportional to the remaining angle,
+        // braked so the turn can still stop before the deadzone edge.
+        float desiredVelPitch = 0.0f;
+        float desiredVelYaw = 0.0f;
+        if (!pitchInside) {
+            const float brake = std::sqrt(2.0f * accel * std::max(std::fabs(errorPitch) - deadzoneDeg, 0.0f));
+            desiredVelPitch = std::clamp(rate * errorPitch, -brake, brake);
+        }
+        if (!yawInside) {
+            const float brake = std::sqrt(2.0f * accel * std::max(std::fabs(errorYaw) - deadzoneDeg, 0.0f));
+            desiredVelYaw = std::clamp(rate * errorYaw, -brake, brake);
+        }
+
+        // Accelerate toward the desired velocity, then cap the speed at
+        // the same rate the stateless step's per-tick cap implies.
+        const float maxDeltaV = accel * dt;
+        float newVelPitch = velocityDegPerSec.x +
+            std::clamp(desiredVelPitch - velocityDegPerSec.x, -maxDeltaV, maxDeltaV);
+        float newVelYaw = velocityDegPerSec.y +
+            std::clamp(desiredVelYaw - velocityDegPerSec.y, -maxDeltaV, maxDeltaV);
+        if (!assistPitch) newVelPitch = 0.0f;
+        const float speed = std::hypot(newVelPitch, newVelYaw);
+        if (speed > maxTurnRateDegPerSec && speed > 1e-6f) {
+            const float scale = maxTurnRateDegPerSec / speed;
+            newVelPitch *= scale;
+            newVelYaw *= scale;
+        }
+
+        // Trapezoid integration: the step is the average of the velocity
+        // before and after this frame's acceleration, so a ramp-up frame
+        // moves half-way instead of jumping at the new velocity.
+        float stepPitch = 0.5f * (velocityDegPerSec.x + newVelPitch) * dt;
+        float stepYaw = 0.5f * (velocityDegPerSec.y + newVelYaw) * dt;
+        if (!assistPitch) stepPitch = 0.0f;
+
+        // Never move away from the target (e.g. while the velocity is
+        // still reversing after the target jumped to the other side) and
+        // never overshoot it in one frame.
+        if (errorPitch > 0.0f) stepPitch = std::clamp(stepPitch, 0.0f, errorPitch);
+        else if (errorPitch < 0.0f) stepPitch = std::clamp(stepPitch, errorPitch, 0.0f);
+        else stepPitch = 0.0f;
+        if (errorYaw > 0.0f) stepYaw = std::clamp(stepYaw, 0.0f, errorYaw);
+        else if (errorYaw < 0.0f) stepYaw = std::clamp(stepYaw, errorYaw, 0.0f);
+        else stepYaw = 0.0f;
+
+        // Physical pitch clamp: a step that would cross it is shortened
+        // and the pitch velocity is spent.
+        const float steppedPitch = curPitch + stepPitch;
+        const float clampedPitch = autobow::clampPitch(steppedPitch);
+        if (clampedPitch != steppedPitch) {
+            stepPitch = clampedPitch - curPitch;
+            newVelPitch = 0.0f;
+        }
+
+        velocityDegPerSec = {newVelPitch, newVelYaw};
+
+        if (!std::isfinite(stepPitch) || !std::isfinite(stepYaw)) return out;
+        if (std::fabs(stepPitch) < 1e-4f && std::fabs(stepYaw) < 1e-4f) return out;
+
+        out.shouldApply = true;
+        out.rotationDelta = {stepPitch, stepYaw};
+        out.turnDelta = {-stepPitch, stepYaw};
+        return out;
+    }
+};
 
 } // namespace aimassist

@@ -19,8 +19,11 @@ public:
 
     float maxRange = aimassist::defaultRange;
     float fovAngle = aimassist::defaultFovAngle;
-    // Fraction of the remaining angle corrected per tick (frame-rate
-    // independent). 0.35 is a gentle pull; 1.0 is the strongest setting.
+    // Strength of the pull (frame-rate independent). 0.35 is a gentle
+    // pull; 1.0 is the strongest setting. The applied turn is
+    // velocity-smoothed (see aimassist::AssistSmoother): the higher the
+    // Strength, the longer the acceleration ramp and braking settle, so
+    // strong settings stay smooth instead of snapping.
     float strength = aimassist::defaultStrength;
 
     bool assistPitch = true;
