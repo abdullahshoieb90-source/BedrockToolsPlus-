@@ -45,10 +45,12 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import shutil
 import json
 import re
 import struct
 import sys
+import tempfile
 from pathlib import Path
 
 # --- what the SDK believes -------------------------------------------------
@@ -109,11 +111,20 @@ ANCHORS = {9, 11, 14, 22, 28}
 SUBJECT_SLOT = 23
 NEIGHBOURS = [10, 11, 12, 13, 14, 15, 23, 24, 26, 27]
 
-# Where each transfer method takes its ItemTransferAmount. Most take
-# (this, SlotData const&, ItemTransferAmount) so the payload is argument 2, but
-# handleConsume's signature differs and assuming 2 there reports "no pointer"
-# about a method that simply keeps the payload in a different register.
-PAYLOAD_ARGUMENT = {26: 1}
+# Where each transfer method takes its ItemTransferAmount.
+#
+# Most take (this, SlotData const&, ItemTransferAmount) -> argument 2. These two
+# are different, and leaving them on the default produces a misleading "does not
+# take a pointer" about a method that is simply holding something else:
+#
+#   handleTakeAmount(SlotData const&, int amount, SlotData const&)
+#       argument 2 is a plain int, not a box at all.
+#   handleConsume(SlotData const&, ItemTransferAmount)
+#       the payload is argument 1.
+#
+# `None` means the method carries no ItemTransferAmount argument, so it is not
+# evidence either way and is left out of the uniformity count.
+PAYLOAD_ARGUMENT = {10: None, 26: 1}
 
 # ItemTransferAmount: two int32 storage words and one bool, no padding needed
 # beyond 4-byte alignment -> 12 bytes, tag at offset 4.
@@ -125,7 +136,7 @@ TAG_NAMES = {0: "RequestAmount", 1: "TakeType", 2: "PlaceType"}
 
 # Bumped whenever the analysis changes in a way that alters a verdict, so a
 # notebook that silently runs a stale copy can be detected instead of believed.
-TOOL_VERSION = "9"
+TOOL_VERSION = "10"
 
 RTTI_PREFIX = "_ZTVN22ContainerManagerControllerE"
 RTTI_TYPEINFO = "_ZTIN22ContainerManagerControllerE"
@@ -782,7 +793,7 @@ def analyse_argument_shape(code: bytes, payload_arg: int = 2) -> dict:
             if arg == payload_arg:
                 tag_reads.append(
                     {"offset": TRANSFER_AMOUNT_TAG_OFFSET,
-                     "origin": f"argument {arg} is the payload and is read at +4",
+                     "origin": f"argument x{arg} is the payload, read at +4",
                      "width": load["width"],
                      "index": load["index"]}
                 )
@@ -945,25 +956,39 @@ def follow_calls(elf: Elf, events: list[dict], limit: int = 4,
         mov x0, this / mov x1, x21 / bl helper      (x21 still holds x2)
 
     A reader that only inspects the slot's own body therefore concludes "the
-    payload is never touched", which is false -- it is handed on. This follows
-    each direct `bl` that is given a register currently carrying argument 2 and
-    reports what that function does with its first pointer argument.
+    payload is never touched", which is false -- it is handed on.
+
+    The register it travels in is *not* fixed. Here the helper takes (this,
+    amount) so the payload leaves in x1 and arrives as the callee's argument 1.
+    Assuming it is always x1 out and x0 in (which an earlier version did) looks
+    for the tag in the callee's first argument and reports "not read" about a
+    function that reads it. So the register is tracked, not named: whichever
+    argument register still carries the payload at the call is the one mapped
+    into the callee's argument numbering.
 
     One level only, and only for direct branches. Chasing a call graph through a
     342 MB stripped library is how a verifier starts inventing results.
     """
-    carries = {reg: reg for reg in range(8)}
+    carries = {reg: reg for reg in range(8)}   # register -> the argument it holds
     found = []
 
-    def descends(reg: int) -> bool:
-        seen = set()
-        cur = reg
-        while cur in carries and cur not in seen:
-            seen.add(cur)
-            if carries[cur] == payload_arg:
-                return True
-            cur = carries[cur]
-        return False
+    # A `bl` to a PLT entry is not a call to the function that takes the payload.
+    # The stub just jumps through the GOT, so reading it as if it were the callee
+    # reports "the helper does not touch its arguments" about a trampoline. That
+    # is exactly what a global symbol produces: `bl` to .plt, not to .text.
+    plt = elf.section(".plt")
+    plt_range = (plt["addr"], plt["addr"] + plt["size"]) if plt else None
+
+    def payload_register() -> int | None:
+        for reg in range(8):
+            seen = set()
+            cur = reg
+            while cur in carries and cur not in seen:
+                seen.add(cur)
+                if carries[cur] == payload_arg:
+                    return reg
+                cur = carries[cur]
+        return None
 
     for event in events:
         kind = event.get("kind")
@@ -971,18 +996,31 @@ def follow_calls(elf: Elf, events: list[dict], limit: int = 4,
             carries[event["dest"]] = carries.get(event["src"], event["src"])
         elif kind == "call":
             target = event.get("target")
-            if target is not None and descends(1) and len(found) < limit:
-                sub_offset = elf.vaddr_to_offset(target)
+            carrying = payload_register()
+            if target is not None and carrying is not None and len(found) < limit:
+                in_plt = plt_range and plt_range[0] <= target < plt_range[1]
+                sub_offset = None if in_plt else elf.vaddr_to_offset(target)
                 if sub_offset is not None:
-                    sub = analyse_argument_shape(elf.data[sub_offset:][:4 * 200])
+                    # In the callee the payload is whichever parameter slot the
+                    # caller put it in: x1 here means argument 1, x2 means 2.
+                    callee_arg = carrying
+                    sub = analyse_argument_shape(
+                        elf.data[sub_offset:][:4 * 200], payload_arg=callee_arg)
+                    # Must match the origin string that analyse_argument_shape
+                    # emits ("argument N (register, used as address)"); an
+                    # earlier version looked for "argument xN" and matched
+                    # nothing, reporting every helper as not reading the tag.
+                    marker = f"argument x{callee_arg} "
                     hits = [
                         read for read in sub["loads"]
-                        if (read["origin"] or "").startswith("argument x0")
+                        if (read["origin"] or "").startswith(marker)
                     ]
                     found.append({
                         "caller_index": event["index"],
                         "target": target,
                         "file_offset": sub_offset,
+                        "caller_register": f"x{carrying}",
+                        "callee_argument": callee_arg,
                         "first_arg_loads": hits[:8],
                         "tag_read": any(
                             r["offset"] == TRANSFER_AMOUNT_TAG_OFFSET and r["width"] <= 4
@@ -1061,6 +1099,11 @@ def build_report(elf: Elf, path: Path, slot: int) -> dict:
     for neighbour in NEIGHBOURS:
         if neighbour == slot:
             continue
+        if neighbour in PAYLOAD_ARGUMENT and PAYLOAD_ARGUMENT[neighbour] is None:
+            # This method has no ItemTransferAmount parameter; counting it as
+            # "does not take a pointer" would weaken the uniformity evidence
+            # with a method that was never in question.
+            continue
         info = analyse_slot(elf, primary, neighbour,
                             payload_arg=PAYLOAD_ARGUMENT.get(neighbour, 2))
         if "shape" in info:
@@ -1086,11 +1129,12 @@ def build_report(elf: Elf, path: Path, slot: int) -> dict:
     # at least one of the nine methods would show a register-shaped payload; all
     # nine taking one pointer and handing it on is what a single by-reference
     # argument looks like.
+    # Every method in `comparison` is one that really does take an
+    # ItemTransferAmount, so the question is whether they agree. One dissent is
+    # tolerated because a single method can hold the amount in a way this
+    # reader does not model (through a helper, or after a spill), and demanding
+    # unanimity would turn a reader limitation into a verdict about the ABI.
     passing = [v for v in comparison.values() if v.get("by_reference")]
-    # Allow one dissent: handleConsume takes a different signature and on a
-    # build where it keeps the amount in a register it would read as "not a
-    # pointer". Demanding a unanimous table would make a correct build fail on
-    # that one method; accepting a bare majority would make this no evidence.
     all_pointer = len(comparison) >= 5 and len(passing) >= len(comparison) - 1
 
     verdict = "inconclusive"
@@ -1172,8 +1216,13 @@ def build_report(elf: Elf, path: Path, slot: int) -> dict:
             elif all_pointer:
                 verdict = "consistent"
                 reasons.append(
-                    f"all {len(comparison)} transfer methods take the payload as a "
-                    "single pointer and hand it on to a helper; none uses a "
+                    "the payload is never loaded at +4 anywhere in this function's "
+                    f"{shape['analysed_instructions']}-instruction window, so the slot "
+                    "does not read it at all -- it passes the pointer on"
+                )
+                reasons.append(
+                    f"{len(passing)} of {len(comparison)} transfer methods take the "
+                    "payload as a single pointer and hand it on; none uses a "
                     "two-register (by-value) split, which is the shape a by-value "
                     "12-byte aggregate would produce in at least one of them"
                 )
@@ -1256,6 +1305,9 @@ def print_report(report: dict, verbose: bool) -> None:
         boxes = shape.get("payload_boxes") or []
         print(f"    12-byte box : {len(boxes)} built on the frame"
               + (f" at sp+{boxes[0]['stack_base']}" if boxes else ""))
+        followed = shape.get("descendants") or []
+        if followed:
+            print(f"    payload to  : {len(followed)} helper(s) it calls")
         print(f"    pointer arg : {shape['by_reference']}")
         print(f"    calls out   : {shape['call_count']}")
         print(f"    window      : {shape['analysed_instructions']} instructions")
@@ -1294,6 +1346,69 @@ def print_report(report: dict, verbose: bool) -> None:
     print("Remember: this only says whether the decoded shape matches the "
           "documented ABI. A negative or inconclusive result means the module's "
           "vtable guard will keep the piece rather than risk a wrong call.")
+
+
+def follow_calls_from_bytes(code: bytes, caller_offset: int) -> list[dict]:
+    """Run follow_calls over loose code, without a game library.
+
+    follow_calls needs an Elf to turn a `bl` target into a file offset, so this
+    wraps the given bytes in the smallest valid ELF that satisfies the reader:
+    one PT_LOAD at vaddr 0 covering the code, no sections. The caller sits at
+    `caller_offset`; a `bl` inside it is resolved against the same buffer.
+    """
+    size = len(code)
+    ehsize, phentsize, phnum, shentsize = 64, 56, 1, 64
+    body_offset = ehsize + phentsize
+    # Elf insists on a section table, so emit one: a null section and a zeroed
+    # section-name table. The reader only needs it to exist.
+    shoff = body_offset + size
+    shnum = 2
+
+    ident = b"\x7fELF" + bytes([2, 1, 1, 0]) + bytes(8)
+    header = ident + struct.pack(
+        "<HHIQQQIHHHHHH",
+        2,                      # e_type = ET_EXEC
+        183,                    # e_machine = AArch64
+        1,                      # e_version
+        0,                      # e_entry
+        ehsize,                 # e_phoff
+        shoff,                  # e_shoff
+        0,                      # e_flags
+        ehsize,                 # e_ehsize
+        phentsize,              # e_phentsize
+        phnum,                  # e_phnum
+        shentsize,              # e_shentsize
+        shnum,                  # e_shnum
+        1,                      # e_shstrndx
+    )
+    program = struct.pack(
+        "<IIQQQQQQ",
+        1,                      # p_type = PT_LOAD
+        5,                      # p_flags = R|X
+        0,                      # p_offset
+        0,                      # p_vaddr
+        0,                      # p_paddr
+        body_offset + size,     # p_filesz
+        body_offset + size,     # p_memsz
+        16,                     # p_align
+    )
+    sections = (
+        struct.pack("<IIQQQQIIQQ", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)     # SHT_NULL
+        + struct.pack("<IIQQQQIIQQ", 0, 3, 0, 0, shoff + 2 * shentsize,
+                      0, 0, 0, 1, 0)                              # .shstrtab
+    )
+    blob = header + program + code + sections
+
+    scratch = Path(tempfile.mkdtemp()) / "follow.so"
+    scratch.write_bytes(blob)
+    try:
+        elf = Elf(scratch)
+        # decode_prologue always starts at byte 0 of what it is given, so hand
+        # it the caller's slice; `base` then makes its `bl` operands absolute.
+        events = decode_prologue(code[caller_offset:], base=body_offset + caller_offset)
+        return follow_calls(elf, events)
+    finally:
+        shutil.rmtree(scratch.parent, ignore_errors=True)
 
 
 def selftest() -> int:
@@ -1345,7 +1460,7 @@ def selftest() -> int:
         ("tag read across a call", bool(synthetic_shape["tag_reads"])),
         ("offset-4 loads recorded", bool(synthetic_shape["offset4_loads"])),
         ("callee-saved move tracked",
-         synthetic_shape["tag_reads"][0]["origin"] == "argument 2 is the payload and is read at +4"
+         synthetic_shape["tag_reads"][0]["origin"] == "argument x2 is the payload, read at +4"
          if synthetic_shape["tag_reads"] else False),
     ]
 
@@ -1402,6 +1517,43 @@ def selftest() -> int:
         ("spilled payload survives the summary", spilled_ok),
         ("spilled payload names its address register", spilled_ok),
     ]
+
+    # Fifth synthetic check: the payload leaves the caller in x1, not x0, and
+    # the callee reads the tag through the argument it arrived in. The real
+    # slot 23 does exactly this (`mov x1, x21` then `bl`); an earlier version
+    # looked for the tag in the callee's argument 0 regardless and so reported
+    # every helper as not reading a payload that it does read.
+    #
+    # The callee has to be real code in a real ELF, so this builds one from
+    # these words: the caller calls the callee, which parks argument 1 in x19
+    # and loads +4 through it.
+    # 13 words: callee at offset 0 (5 instructions), one word of padding, then
+    # the caller at offset 0x18. The first `bl` is at 0x3c and targets 0x00
+    # (-0xf0 / 4 = -60 words); the second is at 0x48 and targets 0x00 again.
+    follow_code = b"".join(struct.pack("<I", w) for w in [
+        0xAA0103F3,  #  0: 0x00  mov  x19, x1        <- callee: park argument 1
+        0xB9400669,  #  1: 0x04  ldr  w9, [x19, #4]  <- the tag
+        0x7100013F,  #  2: 0x08  cmp  w9, #0
+        0x1A9F17E0,  #  3: 0x0c  cset w0, eq
+        0xD65F03C0,  #  4: 0x10  ret
+        0x00000000,  #  5: 0x14  padding
+        0xD10083FF,  #  6: 0x18  sub  sp, sp, #32    <- caller entry
+        0xA9017BFD,  #  7: 0x1c  stp  x29, x30, [sp, #16]
+        0xAA0203F5,  #  8: 0x20  mov  x21, x2
+        0x97FFFFF7,  #  9: 0x24  bl   -> 0x00 (callee)
+        0xAA1503E1,  # 10: 0x28  mov  x1, x21
+        0x97FFFFF5,  # 11: 0x2c  bl   -> 0x00 (callee)
+        0xD65F03C0,  # 12: 0x30  ret
+    ])
+    followed_ok = False
+    try:
+        followed = follow_calls_from_bytes(follow_code, caller_offset=0x18)
+        followed_ok = any(
+            d.get("caller_register") == "x1" and d.get("tag_read") for d in followed
+        )
+    except Exception as error:  # noqa: BLE001 - not raising is not the assertion
+        print(f"  (call following raised {type(error).__name__}: {error})")
+    checks += [("payload followed when it leaves in x1", followed_ok)]
 
     failures = 0
     for name, passed in checks:
