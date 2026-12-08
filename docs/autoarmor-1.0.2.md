@@ -1,14 +1,33 @@
-# Auto Armor 1.0.1 — release notes
+# Auto Armor 1.0.2 — release notes
 
 `AutoArmor.levipack`, entry `libAutoArmor.so`, Minecraft Bedrock 1.26.60.x.
-Everything below is new since 1.0.0. Settings carry over: an existing config is
-read exactly as it was, and a config written before **Drop Armor On Ground**
-existed reads as "off", so nothing a player already owns starts being dropped on
-an upgrade.
+1.0.2 adds one setting on top of 1.0.1. Settings carry over: an existing config
+is read exactly as it was, and a config written before **Drop Delay** existed
+reads as `0` — the speed 1.0.1 already had — so nothing changes until the
+slider is moved.
 
 ---
 
-## New
+## New since 1.0.1
+
+### Drop Delay
+
+**Drop Delay** controls the ground-drop speed in milliseconds (`0..2000`). It is
+independent of **Equip Delay**: `0` drops as fast as the screen ticks, while a
+larger value waits that long after each drop attempt. The default is `0`, so
+existing installations keep their previous speed.
+
+It is a setting of **Drop Armor On Ground** and changes nothing about which
+pieces are dropped: the strongest armor is still equipped first, and only
+pieces weaker than or equal to the worn piece in their slot leave. While the
+timer is still running the module holds the next piece back and reports
+`waiting for the configured drop delay` in the log.
+
+---
+
+## Also in this pack (1.0.1)
+
+Everything below shipped in 1.0.1 and is unchanged in 1.0.2.
 
 ### Clean Up Armor
 
@@ -46,11 +65,7 @@ deleted.
 Pieces leave weakest first. Equal duplicates are dropped, but a better piece that
 cannot be equipped is kept. A failed or temporarily blocked upgrade also keeps
 the drop waiting, and nothing is dropped while something sits on the cursor.
-
-**Drop Delay** controls the ground-drop speed in milliseconds (`0..2000`). It is
-independent of **Equip Delay**: `0` drops as fast as the screen ticks, while a
-larger value waits that long after each drop attempt. The default is `0`, so
-existing installations keep their previous speed.
+Speed is controlled by [Drop Delay](#drop-delay).
 
 **Off by default**, and it stays off on any config that predates it, so installing
 an update never starts throwing armor away. There is no "Disposal Target" radio
@@ -87,7 +102,7 @@ Button** setting (on by default).
 
 ---
 
-## Fixed
+## Fixed in 1.0.1
 
 - **Clean Up worked on a hopper but never on a chest.** The equip path's
   manager-class check sat in front of the Clean Up branch, and it only admits
@@ -123,28 +138,26 @@ Button** setting (on by default).
 ## Discord post
 
 ```text
-Auto Armor 1.0.1
+Auto Armor 1.0.2
 
-• NEW — Clean Up Armor
-  Leftover armor is disposed of so a raid ends with the best set worn and a
-  clean inventory. Off by default. Disposal Scope (This Chest Only / Any
-  Weaker) and Keep Enchanted Armor come with it.
+• NEW — Drop Delay
+  Control how fast armor is dropped on the ground: 0–2000 ms, 0 by default.
+  Independent of Equip Delay, and 0 keeps the speed you already have.
 
-• NEW — Drop Armor On Ground
+• Drop Armor On Ground
   A switch of its own, next to Clean Up Armor — not a mode inside it. Turn it
-  on alone and open your inventory: every armor piece you are not wearing goes
-  on the ground as a real item, exactly like dragging it out yourself. Spares
-  as good as your own included; a piece you would wear and anything on your
-  cursor are held back. Off by default, and Clean Up works with it off.
+  on alone and open your inventory: Auto Armor equips the strongest armor
+  first, then drops every piece weaker than or equal to what you are wearing
+  as a real item, exactly like dragging it out yourself. A better piece you
+  cannot equip and anything on your cursor are held back. Off by default,
+  and Clean Up works with it off.
 
-• NEW — On-screen button
+• Clean Up Armor
+  Leftover armor goes back into the open chest, so a raid ends with the best
+  set worn and a clean inventory. Off by default. Disposal Scope (This Chest
+  Only / Any Weaker) and Keep Enchanted Armor come with it.
+
+• On-screen button
   A floating keycap toggles the module from the HUD: grey off, green on.
   Move it in the HUD Editor or hide it with Show Screen Button.
-
-• Fixed — Clean Up now works on chests, not only hoppers
-• Fixed — looted armor you never wore is handled, not just the piece an
-  upgrade took off
-• Fixed — armor is no longer passed back and forth with Chest Stealer
-• Fixed — a full container keeps your piece instead of risking it
-• Fixed all known bugs and improved stability
 ```
