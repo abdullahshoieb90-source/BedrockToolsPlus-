@@ -224,11 +224,18 @@ struct Config {
     // clearly beaten by what the player wears. Off by default - it gives items
     // away, so it is never something a user gets without asking for it.
     bool cleanUpArmor = false;
+    // A feature of its own, not a mode of Clean Up. Clean Up is a rule that
+    // decides whether a piece is a clear loss and may hand it to an open
+    // container; this is the separate thing the player asked for: on their own
+    // inventory screen, put every piece that is not being worn on the ground.
+    // Keeping the two independent means neither can switch on the other, and a
+    // player who only wants the drop never has to enable a container rule.
+    bool dropArmorOnGround = false;
     DisposalScope disposalScope = DisposalScope::SessionLoot;
     bool keepEnchantedArmor = true;
-    // Where a piece goes when the rule fires. Open Container is the original
-    // behaviour; Drop puts it on the ground exactly as the player's own drop
-    // gesture would.
+    // Where a Clean Up piece goes when that rule fires. Open Container is the
+    // original behaviour; Drop puts it on the ground. This only affects the
+    // Clean Up rule -- dropArmorOnGround does not read it.
     DisposalTarget disposalTarget = DisposalTarget::OpenContainer;
     // Keep anything enchanted at all, not only Mending / Thorns / Protection
     // III+. AllSpare reaches armor the player deliberately owns, so a broader

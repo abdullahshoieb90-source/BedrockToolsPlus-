@@ -1165,6 +1165,7 @@ void testConfigPersistenceAndMenuCallbacks() {
     assert(mod.onMenuConfigChanged("equipWhileUsingItem", "true"));
     assert(mod.onMenuConfigChanged("preferThorns", "false"));
     assert(mod.onMenuConfigChanged("cleanUpArmor", "true"));
+    assert(mod.onMenuConfigChanged("dropArmorOnGround", "true"));
     assert(mod.onMenuConfigChanged("disposalScope", "Any Weaker"));
     assert(mod.onMenuConfigChanged("keepEnchantedArmor", "false"));
     assert(mod.onMenuConfigChanged("disposalTarget", "Drop On Ground"));
@@ -1181,6 +1182,8 @@ void testConfigPersistenceAndMenuCallbacks() {
            "1,This Chest Only,Any Weaker,All Spare Armor");
     assert(saved["disposalTarget"].get<std::string>() == "1,Open Container,Drop On Ground");
     assert(saved["keepAnyEnchanted"].get<bool>() == false);
+    // The ground drop persists under its own key, independent of cleanUpArmor.
+    assert(saved["dropArmorOnGround"].get<bool>() == true);
 
     AutoArmorModule restored;
     restored.loadConfig(saved);
@@ -1196,6 +1199,7 @@ void testConfigPersistenceAndMenuCallbacks() {
     assert(cfg.equipWhileUsingItem);
     assert(!cfg.preferThorns);
     assert(cfg.cleanUpArmor);
+    assert(cfg.dropArmorOnGround);
     assert(cfg.disposalScope == aa::DisposalScope::AnyWeaker);
     assert(!cfg.keepEnchantedArmor);
     assert(cfg.disposalTarget == aa::DisposalTarget::Drop);
@@ -1206,6 +1210,7 @@ void testConfigPersistenceAndMenuCallbacks() {
     {
         nlohmann::json legacy = saved;
         legacy.erase("cleanUpArmor");
+        legacy.erase("dropArmorOnGround");
         legacy.erase("disposalScope");
         legacy.erase("keepEnchantedArmor");
         legacy.erase("disposalTarget");
@@ -1214,6 +1219,9 @@ void testConfigPersistenceAndMenuCallbacks() {
         upgraded.loadConfig(legacy);
         const auto legacyCfg = upgraded.snapshotConfig();
         assert(!legacyCfg.cleanUpArmor);
+        // The drop is a separate feature and is off on any config that predates
+        // it: an upgrade must never start throwing armor away.
+        assert(!legacyCfg.dropArmorOnGround);
         assert(legacyCfg.disposalScope == aa::DisposalScope::SessionLoot);
         assert(legacyCfg.keepEnchantedArmor);
         // A build that predates the drop target keeps handing pieces back to
@@ -2030,8 +2038,10 @@ void testGroundDropFromOwnInventoryScreen() {
     AutoArmorModule mod;
     mod.enabled = true;
     mod.onMenuConfigChanged("equipDelayMs", "0");
-    mod.onMenuConfigChanged("cleanUpArmor", "true");
-    mod.onMenuConfigChanged("disposalTarget", "Drop On Ground");
+    // The ground drop is its own toggle. Clean Up is deliberately left off and
+    // the target radio is never touched, so this covers the configuration the
+    // user asked for: the drop works on its own.
+    mod.onMenuConfigChanged("dropArmorOnGround", "true");
     mod.onLocalPlayerTick(player.ptr());
 
     // This screen is not a container visit, so there is no baseline tick: the
@@ -2113,8 +2123,7 @@ void testOwnInventoryDropSparesAPieceItWouldWear() {
     AutoArmorModule mod;
     mod.enabled = true;
     mod.onMenuConfigChanged("equipDelayMs", "0");
-    mod.onMenuConfigChanged("cleanUpArmor", "true");
-    mod.onMenuConfigChanged("disposalTarget", "Drop On Ground");
+    mod.onMenuConfigChanged("dropArmorOnGround", "true");
     mod.onLocalPlayerTick(player.ptr());
 
     // An empty boot slot with a pair of boots in the inventory: the boots are
@@ -2136,20 +2145,24 @@ void testOwnInventoryDropSparesAPieceItWouldWear() {
     std::cout << "[PASS] A piece the module would wear is not dropped\n";
 }
 
-// The own-inventory path is off unless the user asked for it: the default
-// scope must not touch the inventory screen at all, and the default target
-// must never drop anything.
+// A drop that works on its own, and only when asked for.
+//
+// This used to assert that the drop required Clean Up Armor plus the Drop
+// target. That is exactly the coupling the user rejected: they wanted a drop
+// they could switch on by itself, and with Clean Up off nothing ever happened
+// -- the drop looked broken. Each case below therefore varies only the two
+// independent switches and the two Clean Up radios, and the expected outcome is
+// stated in terms of them alone.
 void testOwnInventoryScreenIsOptIn() {
     registerFakeManagerVtable();
 
     FakeItemDef netheriteChest("netherite_chestplate", 592);
     FakeItemDef ironChest("iron_chestplate", 240);
 
-    FakeItemDef cobblestone("cobblestone", 0);
-    (void)cobblestone;
-
-    auto run = [&](const char* scope, const char* target, int expectedDrops,
-                   int expectedDisposals) {
+    // dropOn / cleanUp / scope / target -> the leftover iron chestplate either
+    // leaves the inventory onto the ground or stays put.
+    auto run = [&](bool dropOn, bool cleanUp, const char* scope, const char* target,
+                   int expectedDrops, int expectedDisposals) {
         AutoArmorModule::resetRuntimeForTest();
         AutoArmorModule::setClockOverrideForTest(&fakeClockMs);
         AutoArmorModule::setArmorContainerOverrideForTest(&fakeArmorContainerOverride);
@@ -2176,7 +2189,8 @@ void testOwnInventoryScreenIsOptIn() {
         AutoArmorModule mod;
         mod.enabled = true;
         mod.onMenuConfigChanged("equipDelayMs", "0");
-        mod.onMenuConfigChanged("cleanUpArmor", "true");
+        mod.onMenuConfigChanged("dropArmorOnGround", dropOn ? "true" : "false");
+        mod.onMenuConfigChanged("cleanUpArmor", cleanUp ? "true" : "false");
         if (scope) mod.onMenuConfigChanged("disposalScope", scope);
         if (target) mod.onMenuConfigChanged("disposalTarget", target);
         mod.onLocalPlayerTick(player.ptr());
@@ -2187,29 +2201,39 @@ void testOwnInventoryScreenIsOptIn() {
         }
         assert(mod.disposeCount() == static_cast<std::uint64_t>(expectedDisposals));
         assert(mgr.dropCalls == expectedDrops);
+        // Nothing on this screen may be handed to a container: there is no
+        // container open. A regression here would be a piece silently vanishing.
         assert(mgr.placeOneCalls == 0);
         g_activeFakePlayer = nullptr;
     };
 
-    // The default scope with the drop target: the container scope plays no
-    // part on this screen, so the leftover piece goes. That is the point of
-    // the option - a player who switches it on should not also have to find a
-    // second radio.
-    run(nullptr, "Drop On Ground", 1, 1);
-    // The container target asks for the old behaviour, so this screen is left
-    // alone: nothing here can be handed anywhere and a drop is never a
-    // fallback for it.
-    run("All Spare Armor", "Open Container", 0, 0);
-    run(nullptr, "Open Container", 0, 0);
-    // A wider scope with the drop target changes nothing extra.
-    run("All Spare Armor", "Drop On Ground", 1, 1);
+    // The feature on its own: Clean Up off, both Clean Up radios untouched.
+    run(true, false, nullptr, nullptr, 1, 1);
+    // The same, with the Clean Up radios set to values that would once have
+    // decided the outcome. They must not matter while the drop is what is on.
+    run(true, false, "All Spare Armor", "Open Container", 1, 1);
+    run(true, false, nullptr, "Open Container", 1, 1);
+    // The feature off: nothing is dropped, whatever Clean Up is set to.
+    run(false, false, nullptr, nullptr, 0, 0);
+    run(false, false, "All Spare Armor", "Drop On Ground", 0, 0);
+    // Clean Up on its own never turns the drop on. On the player's own
+    // inventory there is no container to hand a piece to, so nothing happens --
+    // that is the user's "Clean Up and the drop are separate things" rule.
+    run(false, true, "All Spare Armor", "Drop On Ground", 0, 0);
+    run(false, true, nullptr, "Drop On Ground", 0, 0);
+    // And both together still drop exactly one piece, not two.
+    run(true, true, "All Spare Armor", "Drop On Ground", 1, 1);
 
-    // A fresh install starts on the drop target; only a config written before
-    // the setting existed is pinned back to the container (see the load test).
+    // A fresh install ships with both features off, so upgrading or installing
+    // can never start throwing armor away on its own.
     AutoArmorModule fresh;
-    assert(fresh.snapshotConfig().disposalTarget == aa::DisposalTarget::Drop);
+    assert(fresh.snapshotConfig().dropArmorOnGround == false);
+    assert(fresh.snapshotConfig().cleanUpArmor == false);
+    // The target radio belongs to Clean Up and keeps its original default, so
+    // a config that never touched it hands pieces back rather than dropping.
+    assert(fresh.snapshotConfig().disposalTarget == aa::DisposalTarget::OpenContainer);
 
-    std::cout << "[PASS] The inventory screen is only touched when both settings ask for it\n";
+    std::cout << "[PASS] The ground drop is its own switch and needs nothing else on\n";
 }
 
 } // namespace

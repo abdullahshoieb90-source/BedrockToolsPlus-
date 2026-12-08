@@ -22,15 +22,18 @@ public:
     bool equipWhileUsingItem = false;
     bool preferThorns = true;
     bool cleanUpArmor = false;
+    // Its own switch, not a Clean Up mode: independent so either can be used
+    // without the other, and so enabling the drop never implies a rule that
+    // judges pieces and hands them to containers.
+    bool dropArmorOnGround = false;
     int disposalScope = static_cast<int>(bedrocktools::autoarmor::DisposalScope::SessionLoot);
     bool keepEnchantedArmor = true;
-    // Where a disposed piece goes. Drop is the ground, through the game's own
-    // drop transfer, so it looks exactly like the player dropping it by hand.
-    // A fresh install drops: that is what the option is for. A config written
-    // before this setting existed has no "disposalTarget" key, and loadConfig
-    // pins those to OpenContainer so an upgrade never starts dropping pieces a
-    // player was only ever having handed back.
-    int disposalTarget = static_cast<int>(bedrocktools::autoarmor::DisposalTarget::Drop);
+    // Where a piece the CLEAN UP rule gives away goes. This is the container
+    // rule's destination only -- it has no say over the ground drop, which has
+    // its own toggle above. Open Container is the original behaviour, so a
+    // fresh install and an upgraded config both hand pieces back unless the
+    // player deliberately picks the ground.
+    int disposalTarget = static_cast<int>(bedrocktools::autoarmor::DisposalTarget::OpenContainer);
     bool keepAnyEnchanted = true;
     bool showScreenButton = true;
 

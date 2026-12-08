@@ -1076,6 +1076,7 @@ aa::Config AutoArmorModule::snapshotConfig() const {
     cfg.equipWhileUsingItem = equipWhileUsingItem;
     cfg.preferThorns = preferThorns;
     cfg.cleanUpArmor = cleanUpArmor;
+    cfg.dropArmorOnGround = dropArmorOnGround;
     cfg.disposalScope = static_cast<aa::DisposalScope>(std::clamp(disposalScope, 0, 2));
     cfg.keepEnchantedArmor = keepEnchantedArmor;
     cfg.disposalTarget =
@@ -1678,8 +1679,7 @@ bool runDisposalOnOwnInventory(
     const ManagerCollectionInfo& collections,
     const aa::Config& cfg,
     std::uint64_t nowMs) {
-    if (!cfg.cleanUpArmor) return false;
-    if (cfg.disposalTarget != aa::DisposalTarget::Drop) return false;
+    if (!cfg.dropArmorOnGround) return false;
     if (!collections.inspectedMap || !collections.hasArmor) return false;
 
     void* getTakeableRaw = readVtableSlot(
@@ -1847,13 +1847,13 @@ void AutoArmorModule::onContainerTick(void* screenController) {
     }
 
     // The player's own inventory screen: the armor collection is present, so
-    // this is not a storage visit. With the Drop target selected every piece
-    // that is not being worn leaves through the game's own drop transfer -
-    // exactly the gesture the player makes by dragging a piece out of this
-    // screen. The scope radio is a container concept and plays no part here;
-    // it is the target alone that says whether this screen is acted on.
-    if (collections.inspectedMap && collections.hasArmor &&
-        cfg.cleanUpArmor && cfg.disposalTarget == aa::DisposalTarget::Drop) {
+    // this is not a storage visit. With Drop Armor On Ground enabled every
+    // piece that is not being worn leaves through the game's own drop transfer
+    // - exactly the gesture the player makes by dragging a piece out of this
+    // screen. This reads its own flag, not Clean Up and not the target radio:
+    // a player who wants the drop should not have to enable a rule that judges
+    // pieces, and Clean Up should not silently start throwing things away.
+    if (collections.inspectedMap && collections.hasArmor && cfg.dropArmorOnGround) {
         if (runDisposalOnOwnInventory(manager, collections, cfg, nowMs)) {
             m_disposeCount.fetch_add(1, std::memory_order_relaxed);
             return;
@@ -2103,6 +2103,10 @@ bool AutoArmorModule::onMenuConfigChanged(std::string_view key, std::string_view
             cleanUpArmor = parseBoolString(value);
             handled = true;
             clearBackoffs = true;
+        } else if (key == "dropArmorOnGround") {
+            dropArmorOnGround = parseBoolString(value);
+            handled = true;
+            clearBackoffs = true;
         } else if (key == "disposalScope") {
             disposalScope = static_cast<int>(aa::parseDisposalScopeRadio(
                 value, static_cast<aa::DisposalScope>(disposalScope)));
@@ -2152,6 +2156,7 @@ void AutoArmorModule::saveConfig(nlohmann::json& j) {
     j["equipWhileUsingItem"] = equipWhileUsingItem;
     j["preferThorns"] = preferThorns;
     j["cleanUpArmor"] = cleanUpArmor;
+    j["dropArmorOnGround"] = dropArmorOnGround;
     j["disposalScope"] = aa::disposalScopeRadioValue(
         static_cast<aa::DisposalScope>(std::clamp(disposalScope, 0, 2)));
     j["keepEnchantedArmor"] = keepEnchantedArmor;
@@ -2200,6 +2205,7 @@ void AutoArmorModule::loadConfig(const nlohmann::json& j) {
     loadBool("equipWhileUsingItem", equipWhileUsingItem);
     loadBool("preferThorns", preferThorns);
     loadBool("cleanUpArmor", cleanUpArmor);
+    loadBool("dropArmorOnGround", dropArmorOnGround);
     loadBool("keepEnchantedArmor", keepEnchantedArmor);
     loadBool("keepAnyEnchanted", keepAnyEnchanted);
     loadBool("showScreenButton", showScreenButton);

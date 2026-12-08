@@ -47,8 +47,15 @@ static const ExplicitDependency kExplicitDependencies[] = {
     // the owning toggle, so the prefix heuristic cannot find it.
     {"disposalScope", "cleanUpArmor"},
     {"keepEnchantedArmor", "cleanUpArmor"},
-    {"disposalTarget", "cleanUpArmor"},
     {"keepAnyEnchanted", "cleanUpArmor"},
+    {"disposalTarget", "cleanUpArmor"},
+
+    // Auto Armor: "Drop Armor On Ground" is deliberately NOT listed here. It is
+    // a feature of its own, so its toggle stays at the top level of the menu and
+    // works with Clean Up Armor off. The drop used to be chosen through the
+    // disposalTarget radio above, which only appeared once Clean Up was on --
+    // so a player who wanted the drop had to enable a container rule first, and
+    // if they did not, the drop silently never fired.
 
     // Sodium: the frame rate Auto Performance aims for only matters while
     // Auto Performance itself is on.

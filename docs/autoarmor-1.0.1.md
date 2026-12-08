@@ -26,30 +26,33 @@ Off by default. Four settings come with it:
 | **Clean Up Armor** | off | The rule itself |
 | **Disposal Scope** | `This Chest Only` | `This Chest Only` touches only armor that arrived during this visit; `Any Weaker` considers the whole inventory |
 | **Keep Enchanted Armor** | on | Mending, Thorns and Protection III and above are kept whatever they score |
-| **Disposal Target** | `Drop On Ground` | `Open Container` hands the piece to the open container; `Drop On Ground` throws it on the ground where you are standing |
+| **Disposal Target** | `Open Container` | Where a Clean Up piece goes: `Open Container` hands it to the open container, `Drop On Ground` throws it on the ground where you are standing |
 
-### Drop On Ground
+### Drop Armor On Ground
 
-The second disposal target. Instead of handing a leftover piece to a chest, it
-goes on the ground as a real world item — the same `ItemStackRequest` the game
-builds when you drag a piece out of the inventory window, so the server
-validates it exactly as it validates your own drop. Nothing is written into slot
-memory and no item is deleted.
+A feature of its own, with its own switch — **not** a mode of Clean Up Armor.
+Turn it on and clean up stays exactly the way you left it; turn Clean Up on and
+nothing gets dropped unless you also asked for it. Neither implies the other, and
+neither can switch the other on.
 
-It works from your **own inventory screen** as well as from a storage screen,
-because that is where a hand-drop happens; `Open Container` still only acts on a
-storage screen. On the inventory screen the rule takes **every piece that is not
-worn**, weakest first — including a spare as good as or better than what you
-wear. The container rule's "clear loss" margin, its session scope and its
-enchantment guards exist to protect armor you chose to keep, and that is not what
-an explicit drop means, so they do not apply here. Two things are still held
-back: a piece that would be *worn* (the best item for an empty armor slot) is
-left for the equip path, and nothing is dropped while something sits on the
-cursor.
+With **Drop Armor On Ground** on, open your **own inventory screen** and every
+armor piece that is not currently worn leaves the inventory as a real world item —
+the same `ItemStackRequest` the game builds when you drag a piece out of the
+inventory window, so the server validates it exactly as it validates your own
+drop. Nothing is written into slot memory and no item is deleted.
 
-Only the stock container target keeps its old rules; a fresh install starts on
-`Drop On Ground`, while a config saved before this setting existed is pinned to
-`Open Container` so an upgrade never starts dropping a player's armor.
+It takes **every piece that is not worn**, weakest first — including a spare as
+good as or better than what you wear. The container rule's "clear loss" margin,
+its session scope and its enchantment guards exist to protect armor you chose to
+keep, and that is not what an explicit drop means, so they do not apply here. Two
+things are still held back: a piece that would be *worn* (the best item for an
+empty armor slot) is left for the equip path, and nothing is dropped while
+something sits on the cursor.
+
+**Off by default**, and it stays off on any config that predates it, so installing
+an update never starts throwing armor away. Clean Up's **Disposal Target** relates
+to the container rule only; it has no say over this toggle, and `Open Container`
+remains its default.
 
 It hands items away, so every doubt resolves towards keeping them: nothing runs
 without a screen open in front of you, the worn piece has to win by a real margin
@@ -125,13 +128,12 @@ Auto Armor 1.0.1
   clean inventory. Off by default. Disposal Scope (This Chest Only / Any
   Weaker), Keep Enchanted Armor and Disposal Target come with it.
 
-• NEW — Drop On Ground
-  The new Disposal Target. Instead of handing a piece to the open chest it
-  goes on the ground as a real item, exactly like dragging it out of the
-  inventory yourself — and the inventory screen is enough, no chest needed.
-  It takes every piece that is not worn, spares as good as yours included,
-  while a piece you would wear and anything on your cursor are held back.
-  Open Container is still there and keeps its old, narrow rules.
+• NEW — Drop Armor On Ground
+  A switch of its own, next to Clean Up Armor — not a mode inside it. Turn it
+  on alone and open your inventory: every armor piece you are not wearing goes
+  on the ground as a real item, exactly like dragging it out yourself. Spares
+  as good as your own included; a piece you would wear and anything on your
+  cursor are held back. Off by default, and Clean Up works with it off.
 
 • NEW — On-screen button
   A floating keycap toggles the module from the HUD: grey off, green on.

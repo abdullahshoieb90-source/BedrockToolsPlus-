@@ -240,7 +240,8 @@ Shipped as its own `AutoArmor.levipack` (entry `libAutoArmor.so`). It equips the
 
 - Equipping works both from the open inventory screen, through the game's own swap, and from the closed-screen hotbar path. Elytra, carved pumpkins and anything carrying Curse of Binding are left alone, and a piece below **Min Durability** is not worn.
 - A floating keycap toggles the module from the HUD; see [On-screen buttons](#on-screen-buttons).
-- **Clean Up Armor** (off by default) disposes of leftover armor. **Disposal Target** decides where it goes: with `Open Container` (the original behaviour) every piece that is clearly beaten by what you already wear is put **back into that open container**, so a chest run ends with the best set worn and no leftovers filling your inventory; with `Drop On Ground` the leftover pieces are **dropped on the ground**, the same way dragging them out of the inventory window does, and the inventory screen itself is enough — no container required. The piece an upgrade just took off goes the same way.
+- **Clean Up Armor** (off by default) disposes of leftover armor. **Disposal Target** decides where it goes: with `Open Container` (the original behaviour) every piece that is clearly beaten by what you already wear is put **back into that open container**, so a chest run ends with the best set worn and no leftovers filling your inventory; with `Drop On Ground` the leftover pieces are **dropped on the ground** the same way dragging them out of the inventory window does. The piece an upgrade just took off goes the same way.
+- **Drop Armor On Ground** (off by default) is a feature of its own, not a mode of Clean Up Armor. Switch it on by itself — Clean Up can stay off — and open your own inventory screen: every armor piece that is not being worn goes **on the ground** as a real world item. Neither switch turns the other on, and nothing is ever dropped unless this one was enabled.
 
 ### What Clean Up Armor will and will not give away
 
@@ -248,7 +249,7 @@ The rule is deliberately narrow — it hands items away, so every doubt resolves
 
 | Guard | Behaviour |
 |---|---|
-| Only with a container open | With `Open Container` it runs only on a storage screen that is open in front of you; your own inventory screen is never touched. With `Drop On Ground` it runs on your own inventory screen too, which is where a hand-drop happens. |
+| Only with a container open | Clean Up runs only on a storage screen that is open in front of you; your own inventory screen is never touched by it. The inventory screen is the ground drop's business, not Clean Up's. |
 | Only this session's armor | Applies to `Open Container`. By default (**Disposal Scope** = `This Chest Only`) only pieces that arrived during this visit — Chest Stealer's loot, armor you picked up yourself, plus the piece an upgrade just removed — may go. Armor you brought with you is never touched, and identical copies are counted, so if you walk in with two diamond chestplates and loot a third, only the third is in scope. Switch to `Any Weaker` to let it consider your whole inventory. |
 | Only a clear loss | Applies to `Open Container`. The worn piece must beat the candidate by a real margin, not the hair's breadth that decides an upgrade. A near-tie is kept as a spare. |
 | Enchantments win | Applies to `Open Container`. **Keep Enchanted Armor** (on by default) keeps anything with Mending, Thorns or Protection III and above, whatever its score. |
@@ -257,7 +258,7 @@ The rule is deliberately narrow — it hands items away, so every doubt resolves
 | A full chest stops it | With `Open Container` and no free slot in the open container the piece stays in your inventory. The game answers "this slot is empty" and "there is no such slot" with the same object, so a slot is only used once it is proven to be inside the grid — an unproven one counts as full. |
 | A verified drop only | `Drop On Ground` uses `ContainerManagerController::handleDrop` (vtable slot 23), the same transfer the game's own drop gesture builds. It is the one call in this module no signature covers, so it is made only once the manager's vtable still matches the four implementations the slot numbers were derived from; a table that moved means the piece stays. |
 | The piece you would wear stays | From your own inventory screen, a piece that is the best thing for an *empty* armor slot is never dropped — it is about to be worn. |
-| Everything else that is not worn goes | `Drop On Ground` on your own inventory takes every leftover piece, including spares as good as or better than the worn set, and regardless of `Disposal Scope` — that radio is a container concept. Weakest first, still. |
+| Everything else that is not worn goes | The ground drop takes every leftover piece, including spares as good as or better than the worn set, and regardless of `Disposal Scope` and `Clean Up Armor` — those are container concepts. Weakest first, still. |
 
 It works on every storage screen, not only the ones whose container manager happens to be the base class: the screen is identified by the UI collections it actually carries rather than by its manager's exact subclass. One piece moves per tick, weakest first, and a piece the equip path is about to wear is skipped.
 
@@ -329,7 +330,7 @@ bedrocktools::events::RuntimeListener<bedrocktools::events::LocalPlayerTickEvent
 
 ### Verifying the ground-drop ABI
 
-Auto Armor's `Drop On Ground` target calls `ContainerManagerController::handleDrop`, the one native call in this project that no byte signature covers. `scripts/verify_handle_drop.py` checks it against a real `libminecraftpe.so`, read-only:
+Auto Armor's ground drop calls `ContainerManagerController::handleDrop`, the one native call in this project that no byte signature covers. `scripts/verify_handle_drop.py` checks it against a real `libminecraftpe.so`, read-only:
 
 ```sh
 python3 scripts/verify_handle_drop.py /path/to/libminecraftpe.so --verbose
