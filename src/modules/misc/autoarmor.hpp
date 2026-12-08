@@ -28,12 +28,6 @@ public:
     bool dropArmorOnGround = false;
     int disposalScope = static_cast<int>(bedrocktools::autoarmor::DisposalScope::SessionLoot);
     bool keepEnchantedArmor = true;
-    // Where a piece the CLEAN UP rule gives away goes. This is the container
-    // rule's destination only -- it has no say over the ground drop, which has
-    // its own toggle above. Open Container is the original behaviour, so a
-    // fresh install and an upgraded config both hand pieces back unless the
-    // player deliberately picks the ground.
-    int disposalTarget = static_cast<int>(bedrocktools::autoarmor::DisposalTarget::OpenContainer);
     bool keepAnyEnchanted = true;
     bool showScreenButton = true;
 

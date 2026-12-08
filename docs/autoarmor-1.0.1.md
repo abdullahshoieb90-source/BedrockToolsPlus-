@@ -2,9 +2,9 @@
 
 `AutoArmor.levipack`, entry `libAutoArmor.so`, Minecraft Bedrock 1.26.60.x.
 Everything below is new since 1.0.0. Settings carry over: an existing config is
-read exactly as it was, and a config written before **Disposal Target** existed
-stays on `Open Container`, so nothing a player already owns starts being dropped
-on an upgrade.
+read exactly as it was, and a config written before **Drop Armor On Ground**
+existed reads as "off", so nothing a player already owns starts being dropped on
+an upgrade.
 
 ---
 
@@ -16,8 +16,9 @@ The chest-raid companion. With a storage screen open, every armor piece that is
 clearly beaten by what you already wear is put **back into that open
 container** — a chest run now ends with the best set worn and nothing left
 filling the inventory. The piece an upgrade just took off goes the same way.
-**Disposal Target** can send those pieces to the ground instead; see
-[Drop On Ground](#drop-on-ground) below.
+Clean Up has one destination: the open container. It never drops anything —
+see [Drop Armor On Ground](#drop-armor-on-ground) for the separate feature that
+does.
 
 Off by default. Four settings come with it:
 
@@ -26,7 +27,6 @@ Off by default. Four settings come with it:
 | **Clean Up Armor** | off | The rule itself |
 | **Disposal Scope** | `This Chest Only` | `This Chest Only` touches only armor that arrived during this visit; `Any Weaker` considers the whole inventory |
 | **Keep Enchanted Armor** | on | Mending, Thorns and Protection III and above are kept whatever they score |
-| **Disposal Target** | `Open Container` | Where a Clean Up piece goes: `Open Container` hands it to the open container, `Drop On Ground` throws it on the ground where you are standing |
 
 ### Drop Armor On Ground
 
@@ -50,9 +50,10 @@ empty armor slot) is left for the equip path, and nothing is dropped while
 something sits on the cursor.
 
 **Off by default**, and it stays off on any config that predates it, so installing
-an update never starts throwing armor away. Clean Up's **Disposal Target** relates
-to the container rule only; it has no say over this toggle, and `Open Container`
-remains its default.
+an update never starts throwing armor away. There is no "Disposal Target" radio
+any more: it was a drop option living inside Clean Up, which meant the drop could
+only be reached by first enabling a container rule. Clean Up now has exactly one
+destination and one switch.
 
 It hands items away, so every doubt resolves towards keeping them: nothing runs
 without a screen open in front of you, the worn piece has to win by a real margin
@@ -126,7 +127,7 @@ Auto Armor 1.0.1
 • NEW — Clean Up Armor
   Leftover armor is disposed of so a raid ends with the best set worn and a
   clean inventory. Off by default. Disposal Scope (This Chest Only / Any
-  Weaker), Keep Enchanted Armor and Disposal Target come with it.
+  Weaker) and Keep Enchanted Armor come with it.
 
 • NEW — Drop Armor On Ground
   A switch of its own, next to Clean Up Armor — not a mode inside it. Turn it

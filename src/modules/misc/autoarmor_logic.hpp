@@ -199,16 +199,6 @@ enum class DisposalScope : int {
     AllSpare = 2,
 };
 
-// Where a piece the Clean Up rule gives away ends up.
-enum class DisposalTarget : int {
-    // Back into the open container's grid (the original behaviour: a chest raid
-    // ends with nothing left filling the inventory).
-    OpenContainer = 0,
-    // Onto the ground, through the game's own drop transfer - the same
-    // ItemStackRequest the player's drop gesture produces.
-    Drop = 1,
-};
-
 struct Config {
     OperatingMode mode = OperatingMode::Smart;
     int equipDelayMs = kDefaultEquipDelayMs;
@@ -233,10 +223,6 @@ struct Config {
     bool dropArmorOnGround = false;
     DisposalScope disposalScope = DisposalScope::SessionLoot;
     bool keepEnchantedArmor = true;
-    // Where a Clean Up piece goes when that rule fires. Open Container is the
-    // original behaviour; Drop puts it on the ground. This only affects the
-    // Clean Up rule -- dropArmorOnGround does not read it.
-    DisposalTarget disposalTarget = DisposalTarget::OpenContainer;
     // Keep anything enchanted at all, not only Mending / Thorns / Protection
     // III+. AllSpare reaches armor the player deliberately owns, so a broader
     // guard is offered.
@@ -379,36 +365,6 @@ inline DisposalScope parseDisposalScopeRadio(
     return fallback;
 }
 
-inline std::string_view disposalTargetLabel(DisposalTarget target) noexcept {
-    switch (target) {
-        case DisposalTarget::Drop: return "Drop On Ground";
-        case DisposalTarget::OpenContainer:
-        default:                   return "Open Container";
-    }
-}
-
-inline int safeDisposalTargetIndex(DisposalTarget target) noexcept {
-    const int idx = static_cast<int>(target);
-    return (idx >= 0 && idx <= 1) ? idx : 0;
-}
-
-inline std::string disposalTargetRadioValue(DisposalTarget target) {
-    // LeviLauncher ConfigType::Radio encodes "<selectedIndex>,<opt0>,<opt1>,...".
-    return std::to_string(safeDisposalTargetIndex(target)) + ",Open Container,Drop On Ground";
-}
-
-inline DisposalTarget parseDisposalTargetRadio(
-    std::string_view raw,
-    DisposalTarget fallback = DisposalTarget::OpenContainer) noexcept {
-    const std::string_view token = trimRadioToken(raw);
-    if (token == "0" || token == "Open Container" || token == "open_container") {
-        return DisposalTarget::OpenContainer;
-    }
-    if (token == "1" || token == "Drop On Ground" || token == "drop" || token == "Drop") {
-        return DisposalTarget::Drop;
-    }
-    return fallback;
-}
 
 inline ArmorPiece classifyArmorItem(std::string_view rawNameId) {
     ArmorPiece piece{};

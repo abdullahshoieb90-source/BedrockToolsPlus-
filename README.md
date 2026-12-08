@@ -240,7 +240,7 @@ Shipped as its own `AutoArmor.levipack` (entry `libAutoArmor.so`). It equips the
 
 - Equipping works both from the open inventory screen, through the game's own swap, and from the closed-screen hotbar path. Elytra, carved pumpkins and anything carrying Curse of Binding are left alone, and a piece below **Min Durability** is not worn.
 - A floating keycap toggles the module from the HUD; see [On-screen buttons](#on-screen-buttons).
-- **Clean Up Armor** (off by default) disposes of leftover armor. **Disposal Target** decides where it goes: with `Open Container` (the original behaviour) every piece that is clearly beaten by what you already wear is put **back into that open container**, so a chest run ends with the best set worn and no leftovers filling your inventory; with `Drop On Ground` the leftover pieces are **dropped on the ground** the same way dragging them out of the inventory window does. The piece an upgrade just took off goes the same way.
+- **Clean Up Armor** (off by default) disposes of leftover armor. Every piece that is clearly beaten by what you already wear is put **back into that open container**, so a chest run ends with the best set worn and no leftovers filling your inventory. The piece an upgrade just took off goes the same way. Clean Up hands pieces to a container and nothing else — it has no drop option.
 - **Drop Armor On Ground** (off by default) is a feature of its own, not a mode of Clean Up Armor. Switch it on by itself — Clean Up can stay off — and open your own inventory screen: every armor piece that is not being worn goes **on the ground** as a real world item. Neither switch turns the other on, and nothing is ever dropped unless this one was enabled.
 
 ### What Clean Up Armor will and will not give away
