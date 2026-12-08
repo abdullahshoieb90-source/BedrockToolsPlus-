@@ -455,6 +455,32 @@ void testHighStrengthRampsSmoothly() {
     assert(near(self.rot.x, expected.x, 0.5f));
 }
 
+void testFullCircleFovAssistsBehindTarget() {
+    resetWorld();
+    AimAssistModule mod;
+    mod.onInit();
+    mod.setMasterEnabled(true);
+
+    ActorBundle self;
+    self.setup(0.0f, 64.0f, 0.0f, true, false);
+    // Behind-left of the player (~153deg off-axis): outside a 90deg cone.
+    ActorBundle behind;
+    behind.setup(-2.0f, 64.0f, -4.0f, false, true);
+    g_world.nearby = {{&behind.actor, 4.5f, 0.0f}};
+
+    mod.fovAngle = 90.0f;
+    mod.onPlayerTick(&self.actor);
+    assert(g_world.appliedDeltas.empty());
+
+    // At the 360-degree full-circle setting the same target is admitted
+    // and the assist starts turning the player around toward it.
+    mod.clearRuntimeState();
+    mod.fovAngle = 360.0f;
+    tickWithFullDt(mod, &self.actor);
+    assert(g_world.appliedDeltas.size() == 1);
+    assert(self.rot.y > 1.0f);
+}
+
 void testConfigRoundTrip() {
     AimAssistModule mod;
     nlohmann::json saved;
@@ -487,7 +513,7 @@ void testConfigRoundTrip() {
     // Out-of-bounds values clamp to Aim Assist's own bounds (not AutoBow's).
     nlohmann::json custom;
     custom["maxRange"] = 500.0f;
-    custom["fovAngle"] = 180.0f;
+    custom["fovAngle"] = 720.0f; // clamps to the 360-degree full-circle max
     custom["strength"] = 0.0f;
     custom["assistPitch"] = false;
     custom["predictMovement"] = true;
@@ -549,6 +575,7 @@ int main() {
     testLineOfSightBlocksAssist();
     testClientUpdateSteeringAndScreenOpenStop();
     testHighStrengthRampsSmoothly();
+    testFullCircleFovAssistsBehindTarget();
     testConfigRoundTrip();
     testScreenToggleButton();
 

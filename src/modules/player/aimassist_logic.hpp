@@ -40,7 +40,10 @@ inline constexpr float maxRange = 32.0f;
 inline constexpr float defaultRange = 6.0f;
 
 inline constexpr float minFovAngle = 5.0f;
-inline constexpr float maxFovAngle = 90.0f;
+// 360 = a full circle: angular distance never exceeds 180deg, so any
+// setting >= 180 already admits targets anywhere around the player;
+// the slider still goes to 360 so the cone reads as a full turn.
+inline constexpr float maxFovAngle = 360.0f;
 inline constexpr float defaultFovAngle = 30.0f;
 
 inline constexpr float minStrength = 0.05f;
@@ -305,39 +308,46 @@ inline autobow::TurnStep computeAssistStep(const bedrocktools::sdk::Vec2& curren
 
 // ---- Velocity-smoothed assist ---------------------------------------------
 //
-// AssistSmoother keeps a persistent angular velocity (deg/sec, in
-// ActorRotation space) and moves it toward the proportional controller's
-// desired velocity with a finite acceleration limit, plus a braking
-// curve near the target:
+// AssistSmoother keeps a persistent angular velocity AND acceleration
+// (deg/sec and deg/sec^2, in ActorRotation space) and drives them
+// toward the proportional controller's desired velocity under both an
+// acceleration limit and a jerk limit, plus a braking curve near the
+// target:
 //
 //   desiredVel = rate(Strength) * remainingAngle     (the old step's rate,
 //                                                      with Strength capped
-//                                                      at 0.85 so the rate
+//                                                      at 0.80 so the rate
 //                                                      stays finite)
 //   desiredVel clamped to sqrt(2 * accel * remaining) (can still stop in
 //                                                      time -> smooth settle)
-//   velocity   moves toward desiredVel by at most accel * dt
+//   accel      moves toward the accel that would reach desiredVel this
+//              frame, itself limited to a max change of jerk * dt --
+//              so the acceleration ramps in/out (an S-curve velocity
+//              profile) instead of jumping straight to its limit
+//   velocity   += accel * dt
 //   step       = trapezoid(vOld, vNew) * dt, clamped per-axis so it can
 //                never move away from the target or overshoot it
 //
-// The acceleration limit grows quadratically with Strength, so the
-// smoothing is barely felt at gentle settings (the exponential pull is
-// already smooth there) and takes over exactly where the plain step
-// would snap: high Strength now ramps the turn velocity up over a few
-// frames, cruises at the same 20deg/tick-equivalent rate cap, and
-// brakes into the deadzone instead of stopping dead. Reset the smoother
-// whenever the lock is dropped or the target changes, so velocity
-// toward a stale target never leaks into the next pull.
+// Both limits grow with Strength (accel quadratically, and the time
+// the acceleration is allowed to take to ramp up grows linearly), so
+// the smoothing is barely felt at gentle settings (the exponential
+// pull is already smooth there) and takes over exactly where the
+// plain step would snap: high Strength now eases the turn velocity
+// up over several frames, cruises at the same 20deg/tick-equivalent
+// rate cap, and brakes into the deadzone instead of stopping dead.
+// Reset the smoother whenever the lock is dropped or the target
+// changes, so velocity toward a stale target never leaks into the
+// next pull.
 inline constexpr float maxTurnRateDegPerSec = maxTurnDegPerTick / 0.05f;
-inline constexpr float minAccelDegPerSec2 = 2500.0f;
-inline constexpr float maxAccelDegPerSec2 = 12000.0f;
+inline constexpr float minAccelDegPerSec2 = 1800.0f;
+inline constexpr float maxAccelDegPerSec2 = 7000.0f;
 
 // Exponential approach rate (1/sec) for a Strength setting: the rate the
 // stateless step's per-tick factor implies, capped so Strength = 1.0
 // stays a fast-but-finite pull instead of an instant jump to the target.
 inline float turnRateForStrength(float strength) {
-    const float s = std::min(safeStrength(strength), 0.85f);
-    return std::clamp(-std::log(1.0f - s) / 0.05f, 1.0f, 38.0f);
+    const float s = std::min(safeStrength(strength), 0.80f);
+    return std::clamp(-std::log(1.0f - s) / 0.05f, 1.0f, 32.5f);
 }
 
 // Turn acceleration limit (deg/sec^2) for a Strength setting. Quadratic
@@ -348,12 +358,31 @@ inline float maxAccelForStrength(float strength) {
     return minAccelDegPerSec2 + (maxAccelDegPerSec2 - minAccelDegPerSec2) * s * s;
 }
 
+// Jerk limit (deg/sec^3): how fast the acceleration itself may change.
+// Defined through the time the acceleration is allowed to take to ramp
+// from zero to its limit, which grows linearly with Strength (30ms at
+// the weakest setting, 80ms at Strength = 1.0) -- so stronger pulls
+// not only accelerate harder, they also ease into that acceleration
+// more gradually. This is what turns the velocity profile from a
+// trapezoid into an S-curve.
+inline float maxJerkForStrength(float strength) {
+    const float s = safeStrength(strength);
+    const float rampSeconds = 0.030f + 0.050f * s;
+    return maxAccelForStrength(s) / rampSeconds;
+}
+
 struct AssistSmoother {
     // Current turn velocity in ActorRotation space {pitchDeg, yawDeg}/sec:
     // positive pitch velocity looks down, positive yaw turns right.
     bedrocktools::sdk::Vec2 velocityDegPerSec{0.0f, 0.0f};
+    // Current turn acceleration in the same space, deg/sec^2. Jerk
+    // limiting keeps this continuous between frames.
+    bedrocktools::sdk::Vec2 accelDegPerSec2{0.0f, 0.0f};
 
-    void reset() { velocityDegPerSec = {0.0f, 0.0f}; }
+    void reset() {
+        velocityDegPerSec = {0.0f, 0.0f};
+        accelDegPerSec2 = {0.0f, 0.0f};
+    }
 
     autobow::TurnStep step(const bedrocktools::sdk::Vec2& currentRot,
                            const bedrocktools::sdk::Vec2& desiredRot,
@@ -381,6 +410,7 @@ struct AssistSmoother {
         const float dt = std::isfinite(dtSeconds) ? std::clamp(dtSeconds, 0.001f, 0.10f) : 0.05f;
         const float rate = turnRateForStrength(strength);
         const float accel = maxAccelForStrength(strength);
+        const float jerk = maxJerkForStrength(strength);
 
         // Desired velocity per axis: proportional to the remaining angle,
         // braked so the turn can still stop before the deadzone edge.
@@ -395,19 +425,30 @@ struct AssistSmoother {
             desiredVelYaw = std::clamp(rate * errorYaw, -brake, brake);
         }
 
-        // Accelerate toward the desired velocity, then cap the speed at
-        // the same rate the stateless step's per-tick cap implies.
-        const float maxDeltaV = accel * dt;
-        float newVelPitch = velocityDegPerSec.x +
-            std::clamp(desiredVelPitch - velocityDegPerSec.x, -maxDeltaV, maxDeltaV);
-        float newVelYaw = velocityDegPerSec.y +
-            std::clamp(desiredVelYaw - velocityDegPerSec.y, -maxDeltaV, maxDeltaV);
-        if (!assistPitch) newVelPitch = 0.0f;
+        // Jerk-limited acceleration: each axis' acceleration moves
+        // toward the value that would reach the desired velocity this
+        // frame (clamped to the accel limit), but by at most jerk*dt --
+        // the acceleration itself ramps smoothly instead of jumping.
+        // Velocity then integrates that acceleration, and the speed is
+        // capped at the same rate the stateless step's per-tick cap
+        // implies (scaling the acceleration along with the velocity so
+        // the two stay consistent).
+        auto axisAccel = [&](float vel, float acc, float desiredVel) {
+            const float needed = std::clamp((desiredVel - vel) / dt, -accel, accel);
+            return acc + std::clamp(needed - acc, -jerk * dt, jerk * dt);
+        };
+        float newAccelPitch = axisAccel(velocityDegPerSec.x, accelDegPerSec2.x, desiredVelPitch);
+        float newAccelYaw = axisAccel(velocityDegPerSec.y, accelDegPerSec2.y, desiredVelYaw);
+        if (!assistPitch) newAccelPitch = 0.0f;
+        float newVelPitch = velocityDegPerSec.x + newAccelPitch * dt;
+        float newVelYaw = velocityDegPerSec.y + newAccelYaw * dt;
         const float speed = std::hypot(newVelPitch, newVelYaw);
         if (speed > maxTurnRateDegPerSec && speed > 1e-6f) {
             const float scale = maxTurnRateDegPerSec / speed;
             newVelPitch *= scale;
             newVelYaw *= scale;
+            newAccelPitch *= scale;
+            newAccelYaw *= scale;
         }
 
         // Trapezoid integration: the step is the average of the velocity
@@ -434,9 +475,11 @@ struct AssistSmoother {
         if (clampedPitch != steppedPitch) {
             stepPitch = clampedPitch - curPitch;
             newVelPitch = 0.0f;
+            newAccelPitch = 0.0f;
         }
 
         velocityDegPerSec = {newVelPitch, newVelYaw};
+        accelDegPerSec2 = {newAccelPitch, newAccelYaw};
 
         if (!std::isfinite(stepPitch) || !std::isfinite(stepYaw)) return out;
         if (std::fabs(stepPitch) < 1e-4f && std::fabs(stepYaw) < 1e-4f) return out;

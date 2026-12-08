@@ -255,7 +255,7 @@ void applyAssistStep(void* localPlayer,
 } // namespace
 
 AimAssistModule::AimAssistModule()
-    : Module("AimAssist", "Gently pulls the crosshair toward a nearby player or mob inside a small cone around where you are already looking.") {
+    : Module("AimAssist", "Gently pulls the crosshair toward a nearby player or mob inside a cone around where you are already looking (widenable to a full 360-degree circle).") {
     showInMenu = true;
     hideInHudEditor = true;
     g_module = this;

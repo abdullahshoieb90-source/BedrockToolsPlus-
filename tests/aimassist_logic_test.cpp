@@ -67,7 +67,9 @@ int main() {
     assert(near(aimassist::safeRange(6.0f), 6.0f));
     assert(near(aimassist::safeRange(std::numeric_limits<float>::quiet_NaN()), aimassist::defaultRange));
     assert(near(aimassist::safeFovAngle(1.0f), aimassist::minFovAngle));
-    assert(near(aimassist::safeFovAngle(180.0f), aimassist::maxFovAngle));
+    assert(near(aimassist::safeFovAngle(180.0f), 180.0f)); // inside the 360 max
+    assert(near(aimassist::safeFovAngle(720.0f), aimassist::maxFovAngle));
+    assert(near(aimassist::maxFovAngle, 360.0f));
     assert(near(aimassist::safeStrength(0.0f), aimassist::minStrength));
     assert(near(aimassist::safeStrength(2.0f), aimassist::maxStrength));
     assert(near(aimassist::safeStrength(std::numeric_limits<float>::quiet_NaN()), aimassist::defaultStrength));
@@ -152,10 +154,10 @@ int main() {
         cfg.maxRange = 6.0f;
     }
 
-    // Outside the cone: target behind the player is rejected at 30 deg FOV,
-    // accepted when the cone is widened to the 90 deg maximum... behind is
-    // 180 deg, so even 90 rejects it. Use a 60-degree-off-axis target:
-    // (sin60, cos60) direction at 4 blocks.
+    // Outside the cone: a 60-degree-off-axis target needs a cone wider
+    // than 60; a target behind the player (~180deg) needs the cone
+    // widened past 180 -- the 360 maximum is a full circle and admits
+    // targets in every direction. (sin60, cos60) direction at 4 blocks.
     {
         const float off60x = 4.0f * 0.866f;
         const float off60z = 4.0f * 0.5f;
@@ -167,11 +169,22 @@ int main() {
         assert(aimassist::selectBestTarget(side, eye, lookingSouth, cfg).found);
         cfg.fovAngle = 30.0f;
 
+        // 120 degrees off-axis: rejected at 90, admitted at 180.
+        std::vector<autobow::TargetCandidate> backSide = {
+            candidateAt(&mobA, 4.0f * 0.866f, 64.0f, -4.0f * 0.5f, false, true),
+        };
+        cfg.fovAngle = 90.0f;
+        assert(!aimassist::selectBestTarget(backSide, eye, lookingSouth, cfg).found);
+        cfg.fovAngle = 180.0f;
+        assert(aimassist::selectBestTarget(backSide, eye, lookingSouth, cfg).found);
+
         std::vector<autobow::TargetCandidate> behind = {
             candidateAt(&mobA, 0.0f, 64.0f, -4.0f, false, true),
         };
         cfg.fovAngle = 90.0f;
         assert(!aimassist::selectBestTarget(behind, eye, lookingSouth, cfg).found);
+        cfg.fovAngle = 360.0f; // full circle
+        assert(aimassist::selectBestTarget(behind, eye, lookingSouth, cfg).found);
         cfg.fovAngle = 30.0f;
     }
 
@@ -364,11 +377,14 @@ int main() {
         // Strength so the smoothing engages hardest exactly there.
         assert(aimassist::turnRateForStrength(0.05f) < aimassist::turnRateForStrength(0.35f));
         assert(aimassist::turnRateForStrength(0.35f) < aimassist::turnRateForStrength(1.0f));
-        assert(aimassist::turnRateForStrength(1.0f) <= 38.0f + 1e-3f);
-        assert(near(aimassist::turnRateForStrength(1.0f), aimassist::turnRateForStrength(0.85f), 1e-3f));
+        assert(aimassist::turnRateForStrength(1.0f) <= 32.5f + 1e-3f);
+        assert(near(aimassist::turnRateForStrength(1.0f), aimassist::turnRateForStrength(0.80f), 1e-3f));
         assert(aimassist::maxAccelForStrength(0.05f) < aimassist::maxAccelForStrength(0.35f));
         assert(aimassist::maxAccelForStrength(0.35f) < aimassist::maxAccelForStrength(1.0f));
         assert(near(aimassist::maxAccelForStrength(1.0f), aimassist::maxAccelDegPerSec2, 1e-3f));
+        // Jerk: strongest setting eases into its acceleration the most
+        // gradually (longest accel ramp time).
+        assert(aimassist::maxJerkForStrength(1.0f) > aimassist::maxJerkForStrength(0.35f));
 
         // Ramp-up at Strength 1.0, 60 fps: the first frame moves far less
         // than the rate cap (the stateless step would jump straight to
@@ -386,13 +402,19 @@ int main() {
                 if (!step.shouldApply) break;
                 assert(step.rotationDelta.y >= -1e-6f); // never reverses
                 assert(step.rotationDelta.y <= aimassist::maxTurnRateDegPerSec * dt + 1e-3f);
-                if (i == 0) firstStep = step.rotationDelta.y;
+                if (i == 0) {
+                    firstStep = step.rotationDelta.y;
+                    // Jerk-limited: after one frame the acceleration is
+                    // still well below its limit (S-curve ramp-up).
+                    assert(smoother.accelDegPerSec2.y > 0.0f);
+                    assert(smoother.accelDegPerSec2.y < aimassist::maxAccelForStrength(1.0f) * 0.5f);
+                }
                 if (i == 1) secondStep = step.rotationDelta.y;
                 peakStep = std::max(peakStep, step.rotationDelta.y);
                 pos = applyStep(pos, step);
                 assert(pos.y <= target.y + 1e-3f); // never overshoots
             }
-            assert(firstStep > 0.0f && firstStep < 3.0f);
+            assert(firstStep > 0.0f && firstStep < 1.0f); // jerk ramp: ~0.2deg
             assert(secondStep > firstStep * 2.0f); // velocity still ramping
             assert(peakStep <= aimassist::maxTurnRateDegPerSec * dt + 1e-3f);
             assert(std::fabs(target.y - pos.y) < 0.3f); // settled in the deadzone
@@ -472,6 +494,7 @@ int main() {
             const auto settled = smoother.step(pos, pos, 0.5f, true, 0.05f);
             assert(!settled.shouldApply);
             assert(near(smoother.velocityDegPerSec.y, 0.0f));
+            assert(near(smoother.accelDegPerSec2.y, 0.0f));
         }
 
         // Target reversal: leftover velocity toward the old side must
@@ -482,7 +505,9 @@ int main() {
             const float dt = 1.0f / 60.0f;
             Vec2 pos{0.0f, 0.0f};
             const Vec2 right{0.0f, 30.0f};
-            for (int i = 0; i < 3; ++i) {
+            // Six frames at 60fps: enough for the jerk-limited ramp to
+            // bring the turn velocity up to speed toward the right.
+            for (int i = 0; i < 6; ++i) {
                 pos = applyStep(pos, smoother.step(pos, right, 1.0f, true, dt));
             }
             const float reversalY = pos.y;
