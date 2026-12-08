@@ -125,7 +125,7 @@ TAG_NAMES = {0: "RequestAmount", 1: "TakeType", 2: "PlaceType"}
 
 # Bumped whenever the analysis changes in a way that alters a verdict, so a
 # notebook that silently runs a stale copy can be detected instead of believed.
-TOOL_VERSION = "7"
+TOOL_VERSION = "8"
 
 RTTI_PREFIX = "_ZTVN22ContainerManagerControllerE"
 RTTI_TYPEINFO = "_ZTIN22ContainerManagerControllerE"
@@ -1181,6 +1181,7 @@ def build_report(elf: Elf, path: Path, slot: int) -> dict:
                 )
 
     return {
+        "tool_version": TOOL_VERSION,
         "library": {
             "path": str(path),
             "size": len(elf.data),
@@ -1418,7 +1419,24 @@ def main(argv: list[str]) -> int:
         elf = Elf(path)
         report = build_report(elf, path, args.slot)
     except Failure as error:
+        # A lookup that fails is still a result. Writing it out means the saved
+        # archive always explains itself, instead of a caller later reporting
+        # "no report" when the real cause is printed here.
         print(f"error: {error}", file=sys.stderr)
+        failure_report = {
+            "library": {
+                "path": str(path),
+                "size": path.stat().st_size if path.is_file() else None,
+                "sha256": sha256_file(path) if path.is_file() else None,
+            },
+            "tool_version": TOOL_VERSION,
+            "abi_under_test": {"slot": args.slot, "slot_name": SLOT_NAMES.get(args.slot, "?")},
+            "verdict": "missing",
+            "reasons": [f"the analysis could not run: {error}"],
+        }
+        if args.json:
+            args.json.write_text(json.dumps(failure_report, indent=2) + "\n", encoding="utf-8")
+            print(f"report written to {args.json} (verdict: missing)", file=sys.stderr)
         return 2
 
     print_report(report, args.verbose)
