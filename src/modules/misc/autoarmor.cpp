@@ -268,6 +268,7 @@ enum class DropGate {
     ArmorSlotsUnreadable, // no armor_items stack answered at all
     InventoryScanFailed,  // no inventory collection answered
     OnlyWornPieces,       // every candidate matches a piece being worn
+    UnclassifiedInventory,// nothing in the inventory was recognised as armour
     DropRefused,          // the transfer itself was refused
 };
 
@@ -283,6 +284,7 @@ inline const char* describeDropGate(DropGate gate) noexcept {
         case DropGate::ArmorSlotsUnreadable: return "armor_items answered no stack";
         case DropGate::InventoryScanFailed:  return "no inventory collection answered";
         case DropGate::OnlyWornPieces:       return "every candidate is a piece being worn";
+        case DropGate::UnclassifiedInventory:return "no inventory piece was recognised as armour";
         case DropGate::DropRefused:          return "the transfer was refused";
     }
     return "unknown";
@@ -1746,7 +1748,9 @@ bool runDisposalOnOwnInventory(
     const ManagerCollectionInfo& collections,
     const aa::Config& cfg,
     std::uint64_t nowMs,
-    DropGate& gate) {
+    DropGate& gate,
+    int& gateSlots,
+    int& gateArmor) {
     if (!cfg.dropArmorOnGround) { gate = DropGate::FeatureOff; return false; }
     if (!collections.inspectedMap) { gate = DropGate::MapUnreadable; return false; }
     if (!collections.hasArmor) { gate = DropGate::OnlyWornPieces; return false; }
@@ -1783,11 +1787,21 @@ bool runDisposalOnOwnInventory(
     // The worn set, read from the screen where it is available so the pieces
     // that are actually worn here are the ones this manager shows.
     std::array<aa::ArmorPiece, aa::kArmorSlotCount> equipped{};
+    // Which armor slots hold SOMETHING, whether or not that something is armour
+    // this build can name. A mob head on the head, an elytra on the back or a
+    // piece whose name did not come back readable all occupy the slot, and a
+    // spare for that slot is genuinely spare. Requiring a *wearable* worn piece
+    // instead threw those spares away from the drop: the whole "throw
+    // everything that is not worn" feature skipped slot after slot and looked
+    // like it did nothing at all.
+    std::array<bool, aa::kArmorSlotCount> slotOccupied{};
     bool sawArmorStack = false;
     for (std::size_t i = 0; i < aa::kArmorSlotCount; ++i) {
         const void* stack = getTakeable(manager, BedrockSlotData{"armor_items", static_cast<int>(i)});
         if (!isValidPtr(stack) || stack == missingSentinel) continue;
         sawArmorStack = true;
+        void* wornItem = nullptr;
+        slotOccupied[i] = isStackNonEmpty(stack, wornItem);
         equipped[i] = inspectItemStack(stack);
     }
     if (!sawArmorStack) { gate = DropGate::ArmorSlotsUnreadable; return false; }
@@ -1810,16 +1824,22 @@ bool runDisposalOnOwnInventory(
     // verified vtable before any drop is made.
     aa::DisposalAction action{};
     double worstScore = 0.0;
+    int armorPiecesSeen = 0;
+    int filledInventorySlots = 0;
     for (std::size_t invIdx = 0; invIdx < aa::kTotalInventorySlots; ++invIdx) {
         const aa::ArmorPiece& candidate = inventory[invIdx];
+        if (!candidate.rawNameId.empty()) ++filledInventorySlots;
         if (!candidate.isWearableArmor()) continue;
+        ++armorPiecesSeen;
         const std::size_t slotIdx = static_cast<std::size_t>(candidate.slot);
         if (slotIdx >= aa::kArmorSlotCount) continue;
-        // An empty armor slot means this piece is the best thing available for
+        // An EMPTY armor slot means this piece is the best thing available for
         // it: it is about to be worn, not thrown away. This branch returns
         // before the equip path, so skipping it here is what keeps the module
-        // from dropping the very piece it would have put on.
-        if (!equipped[slotIdx].isWearableArmor()) continue;
+        // from dropping the very piece it would have put on. "Empty" is about
+        // the slot holding nothing at all - not about holding armour this build
+        // recognises, which is the distinction that used to hide the feature.
+        if (!slotOccupied[slotIdx]) continue;
         const double candScore = aa::scoreArmorPiece(candidate, cfg);
         if (!action.valid || candScore < worstScore - 1e-6) {
             worstScore = candScore;
@@ -1832,7 +1852,18 @@ bool runDisposalOnOwnInventory(
             action.expectedDamage = candidate.damage;
         }
     }
-    if (!action.valid) { gate = DropGate::NothingNotWorn; return false; }
+    if (!action.valid) {
+        // Two different situations, two different answers: a screen whose
+        // pieces are all worn, and a screen where nothing could be identified
+        // as armour at all (the name read failed). Reporting both as "nothing
+        // spare" is what made the device report impossible to act on.
+        gate = (armorPiecesSeen == 0 && filledInventorySlots > 0)
+                   ? DropGate::UnclassifiedInventory
+                   : DropGate::NothingNotWorn;
+        gateSlots = filledInventorySlots;
+        gateArmor = armorPiecesSeen;
+        return false;
+    }
 
     const BedrockSlotData srcSlot = inventorySlotData(useCombined, action.sourceInventorySlot);
 
@@ -1846,14 +1877,19 @@ bool runDisposalOnOwnInventory(
 namespace {
 // Records and reports a ground-drop refusal. Called from the screen tick, so it
 // only logs when the answer changes for this manager.
-void noteDropGate(void* manager, DropGate gate) {
+void noteDropGate(void* manager, DropGate gate, int filledSlots, int armorPieces) {
     {
         std::lock_guard lock(s_stateMutex);
         if (s_state.lastDropGateManager == manager && s_state.lastDropGate == gate) return;
         s_state.lastDropGateManager = manager;
         s_state.lastDropGate = gate;
     }
-    AUTOARMOR_LOG("ground drop on this screen: %s (manager=%p)", describeDropGate(gate), manager);
+    // The two counts are what separate "you are wearing everything you own" from
+    // "the module could not read the item names", which are the same refusal to
+    // the player and completely different bugs.
+    AUTOARMOR_LOG("ground drop on this screen: %s (filled inventory slots=%d, "
+                  "armour pieces=%d, manager=%p)",
+                  describeDropGate(gate), filledSlots, armorPieces, manager);
 }
 } // namespace
 
@@ -1944,9 +1980,11 @@ void AutoArmorModule::onContainerTick(void* screenController) {
     // pieces, and Clean Up should not silently start throwing things away.
     if (collections.inspectedMap && collections.hasArmor && cfg.dropArmorOnGround) {
         DropGate gate = DropGate::None;
-        if (runDisposalOnOwnInventory(manager, collections, cfg, nowMs, gate)) {
+        int gateSlots = 0;
+        int gateArmor = 0;
+        if (runDisposalOnOwnInventory(manager, collections, cfg, nowMs, gate, gateSlots, gateArmor)) {
             m_disposeCount.fetch_add(1, std::memory_order_relaxed);
-            noteDropGate(manager, gate);
+            noteDropGate(manager, gate, gateSlots, gateArmor);
             return;
         }
         // Say why this screen was left alone, once per manager instead of every
@@ -1955,7 +1993,7 @@ void AutoArmorModule::onContainerTick(void* screenController) {
         // can be observed by the player when it refuses, which is exactly why
         // the last two reports looked identical.
         if (gate != DropGate::NothingNotWorn || cfg.dropArmorOnGround) {
-            noteDropGate(manager, gate);
+            noteDropGate(manager, gate, gateSlots, gateArmor);
         }
     }
 

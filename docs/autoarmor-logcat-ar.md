@@ -4,7 +4,9 @@
 هذا هو الشيء الوحيد الذي لا تستطيع الاختبارات المحلية أن تعرفه، لأن الشاشات
 الحقيقية تختلف عن الشاشات الوهمية في الاختبارات.
 
-الوسم الذي تبحث عنه في logcat هو `AutoArmor`.
+الوسم الذي تبحث عنه في logcat هو `AutoArmor`. كل سطر يحمل أيضًا **عدد فتحات
+الجرد الممتلئة** و**عدد قطع الدرع التي تعرّف عليها المود**، وهو ما يفرّق بين
+"كل دروعك ملبوسة" و"المود لا يقرأ أسماء القطع".
 
 ## الخطوات
 
@@ -30,7 +32,8 @@ adb logcat -c && adb logcat | grep AutoArmor
 | `... the local player has not been seen` | المود لم يرصد اللاعب بعد؛ انتظر ثانية على الشاشة. |
 | `... armor_items answered no stack` | فتحة الدرع لم تُقرأ. |
 | `... no inventory collection answered` | لا `combined_hotbar_and_inventory_items` ولا `hotbar_items`/`inventory_items`. |
-| `... every candidate is a piece being worn` | لا يوجد شيء غير ملبوس. **هذه ليست عطلًا.** |
+| `... every candidate is a piece being worn` | كل قطعة في الجرد تلبس فعلًا (أو لا يوجد بديل لفتحة غير ملبوسة). **هذه ليست عطلًا.** |
+| `... no inventory piece was recognised as armour` | المود قرأ الجرد لكن لم يتعرّف على أي قطعة كدرع (فشل قراءة الاسم). **هذا عطل** — أرسل السطر، فيه عدد الفتحات الممتلئة. |
 | `... the transfer was refused` | الحمولة أو حارس الـvtable رفض الاستدعاء. أرسل السطر كاملًا. |
 
 ## ملاحظة مهمة عن "لا يوجد شيء غير ملبوس"

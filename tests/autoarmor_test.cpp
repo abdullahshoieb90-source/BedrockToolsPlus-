@@ -2055,6 +2055,64 @@ void testGroundDropAcceptsASubclassManager() {
     std::cout << "[PASS] A subclass manager drops exactly like the base class\n";
 }
 
+// A spare for a slot that holds something other than armour still goes.
+//
+// This is the device case: wearing a mob head with a helmet in the inventory.
+// The slot IS filled, so the helmet is a genuine spare and the feature is
+// supposed to put it on the ground. The drop used to require the worn piece to
+// be armour the build recognised, so every such slot was skipped and the whole
+// feature looked dead - no drop, no error, nothing at all.
+void testOwnInventoryDropTakesASpareWhenTheSlotHoldsANonArmorPiece() {
+    registerFakeManagerVtable();
+
+    FakeItemDef skeletonSkull("skeleton_skull", 0);
+    FakeItemDef ironHelmet("iron_helmet", 165);
+    FakeItemDef netheriteChest("netherite_chestplate", 592);
+
+    AutoArmorModule::resetRuntimeForTest();
+    AutoArmorModule::setClockOverrideForTest(&fakeClockMs);
+    AutoArmorModule::setArmorContainerOverrideForTest(&fakeArmorContainerOverride);
+    g_nbtTrees.clear();
+    g_stackRawNames.clear();
+    bedrocktools::sdk::armorledger::clearSession();
+
+    FakePlayer player{};
+    g_activeFakePlayer = &player;
+    FakeContainerManager mgr{};
+    mgr.armor = &player.armor;
+    mgr.inv = &player.inv;
+    mgr.pocketUi = true;
+    mgr.populateContainersMap({
+        "armor_items",
+        "combined_hotbar_and_inventory_items",
+        "cursor_items",
+    });
+    FakeContainerScreenController screen(&mgr);
+
+    // The head holds a skull; the chest holds real armour. The helmet and the
+    // spare chestplate in the inventory are both leftovers.
+    setFakeStack(player.armor.slots[0], &skeletonSkull, "skeleton_skull");
+    setFakeStack(player.armor.slots[1], &netheriteChest, "netherite_chestplate");
+    setFakeStack(player.inv.slots[20], &ironHelmet, "iron_helmet");
+
+    AutoArmorModule mod;
+    mod.enabled = true;
+    mod.onMenuConfigChanged("equipDelayMs", "0");
+    mod.onMenuConfigChanged("dropArmorOnGround", "true");
+    mod.onLocalPlayerTick(player.ptr());
+
+    mod.onContainerTick(screen.ptr());
+    assert(mod.disposeCount() == 1);
+    assert(mgr.dropCalls == 1);
+    assert(mgr.lastDroppedIndex == 20);
+    assert(fakeGetRawNameId(player.inv.slots[20].bytes.data()).empty());
+    // The skull is never touched: the drop only ever takes from the inventory.
+    assert(fakeGetRawNameId(player.armor.slots[0].bytes.data()) == "skeleton_skull");
+
+    g_activeFakePlayer = nullptr;
+    std::cout << "[PASS] A spare for a slot holding a non-armor piece is still dropped\n";
+}
+
 // The player's own inventory screen: All Spare Armor + Drop puts every piece
 // that is not worn on the ground, using the same drop transfer.
 void testGroundDropFromOwnInventoryScreen() {
@@ -2317,6 +2375,7 @@ int main() {
     testGroundDropRefusesAnUnverifiedVtable();
     testGroundDropAcceptsASubclassManager();
     testGroundDropFromOwnInventoryScreen();
+    testOwnInventoryDropTakesASpareWhenTheSlotHoldsANonArmorPiece();
     testOwnInventoryDropSparesAPieceItWouldWear();
     testOwnInventoryScreenIsOptIn();
     std::cout << "ALL AUTO ARMOR TESTS PASSED\n";
