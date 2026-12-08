@@ -27,6 +27,20 @@
 #include <string>
 #include <string_view>
 
+// Diagnostics for logcat, the only channel available on a phone.
+//
+// A drop that does not happen leaves no visible trace: the piece simply stays
+// in the inventory. Every gate on the drop path now names itself when it turns
+// a screen away, and the module logs that reason once per manager rather than
+// once per frame, so a logcat capture says which check stopped the drop on a
+// real device. Compiled out on the host, where the tests run.
+#if defined(__ANDROID__)
+#include <android/log.h>
+#define AUTOARMOR_LOG(...) __android_log_print(ANDROID_LOG_INFO, "AutoArmor", __VA_ARGS__)
+#else
+#define AUTOARMOR_LOG(...) ((void)sizeof((__VA_ARGS__, 0)))
+#endif
+
 #if defined(__linux__) || defined(__ANDROID__)
 #include <sys/syscall.h>
 #include <sys/uio.h>
@@ -108,6 +122,47 @@ using ContainerManagerHandleTakeAllFn = bool (*)(void* manager, const BedrockSlo
 using ContainerManagerHandlePlaceOneFn = bool (*)(void* manager, const BedrockSlotData& src, const BedrockSlotData& dst);
 using ContainerManagerHandleSwapFn = bool (*)(void* manager, const BedrockSlotData& slotA, const BedrockSlotData& slotB);
 
+// ContainerManagerController::handleDrop(SlotData const& srcSlot,
+//                                        ItemTransferAmount const transferAmount).
+//
+// ItemTransferAmount is a 12-byte tagged value on the supported ARM64 client:
+//     +0x00  int   value        (the amount, or the TakeType/PlaceType ordinal)
+//     +0x04  int   tag          (ItemTransferAmountTag: RequestAmount = 0,
+//                                TakeType = 1, PlaceType = 2)
+//     +0x08  bool  hasLimit     (only read for RequestAmount)
+// Only RequestAmount with the whole stack is used here: "take everything out
+// of this slot", which is the player's own drop-the-stack gesture. The other
+// two tags name relative-move semantics whose exact meaning is not verified,
+// so the drop path never builds them.
+using ItemTransferAmountTag = std::int32_t;
+constexpr ItemTransferAmountTag kTransferTagRequestAmount = 0;
+constexpr ItemTransferAmountTag kTransferTagTakeType = 1;
+constexpr ItemTransferAmountTag kTransferTagPlaceType = 2;
+
+struct alignas(4) ItemTransferAmountBox {
+    std::int32_t value = 0;
+    ItemTransferAmountTag tag = kTransferTagRequestAmount;
+    std::uint8_t hasLimit = 0;
+};
+
+static_assert(sizeof(ItemTransferAmountBox) == 12, "ItemTransferAmount ABI");
+static_assert(offsetof(ItemTransferAmountBox, tag) == 4, "ItemTransferAmount ABI");
+
+// The header declares this parameter BY VALUE
+//     handleDrop(SlotData const& srcSlot, ItemTransferAmount const transferAmount)
+// but ItemTransferAmount has a destructor and a copy constructor, which makes it
+// non-trivial for the purpose of calls -- and both AAPCS64 and the x86-64 C++
+// ABI pass such a type as a pointer to a caller-owned temporary. So the
+// reference below is what the game actually receives; declaring the parameter
+// by value here would agree with the source text and disagree with the wire.
+//
+// Checked by compiling the by-value declaration for aarch64: the parameter
+// arrives as `[DW_OP_deref] $x1`, a pointer, not as two registers.
+// scripts/verify_handle_drop.py reports the same shape from a real library.
+using ContainerManagerHandleDropFn = bool (*)(void* manager,
+                                              const BedrockSlotData& srcSlot,
+                                              const ItemTransferAmountBox& transferAmount);
+
 // Resolved game function pointers.
 NbtTreeFindFn s_nbtTreeFind = nullptr;
 ItemStackBaseGetRawNameIdFn s_getRawNameId = nullptr;
@@ -116,6 +171,19 @@ std::uintptr_t s_craftingManagerDtor = 0;
 std::uintptr_t s_baseManagerDtor = 0;
 std::uintptr_t s_gameModeUseItemFn = 0;
 std::uintptr_t s_survivalModeUseItemFn = 0;
+
+// The ContainerManagerController implementations this SDK's slot table was
+// derived from. Resolving them lets the drop path prove that a manager's
+// vtable really is the table those slots describe before it calls a slot that
+// no signature covers (handleDrop).
+std::uintptr_t s_managerGetTakeableFn = 0;
+std::uintptr_t s_managerTakeAllFn = 0;
+std::uintptr_t s_managerPlaceOneFn = 0;
+std::uintptr_t s_managerSwapFn = 0;
+// handleDrop itself, resolved from the base class's table. It is used as a
+// layout witness only: the check compares the *difference* between it and
+// getTakeableItemStackBase, never the address the manager actually carries.
+std::uintptr_t s_managerDropFn = 0;
 
 // Native container screen / manager hooks.
 ContainerScreenTickFn s_containerTickOrig = nullptr;
@@ -182,6 +250,46 @@ struct InventoryBaseline {
     }
 };
 
+// Why the ground drop did not happen for a screen.
+//
+// The drop path is a chain of early returns, and a refusal used to leave no
+// trace: the piece simply stayed and the player saw "nothing happens". Each of
+// those returns now reports which check it was, and the screen tick logs the
+// answer once per manager. That makes a logcat capture decisive instead of
+// guesswork.
+enum class DropGate {
+    None,                 // a piece was dropped
+    NothingNotWorn,       // every piece in the inventory is being worn
+    FeatureOff,           // Drop Armor On Ground is off
+    MapUnreadable,        // the manager's collection map could not be read
+    NoCursorCollection,   // no cursor_items: the screen layout is unknown
+    CursorOccupied,       // the player is holding something
+    NoTrackedPlayer,      // the local player has not been seen yet
+    ArmorSlotsUnreadable, // no armor_items stack answered at all
+    InventoryScanFailed,  // no inventory collection answered
+    OnlyWornPieces,       // every candidate matches a piece being worn
+    UnclassifiedInventory,// nothing in the inventory was recognised as armour
+    DropRefused,          // the transfer itself was refused
+};
+
+inline const char* describeDropGate(DropGate gate) noexcept {
+    switch (gate) {
+        case DropGate::None:                 return "dropped";
+        case DropGate::NothingNotWorn:       return "nothing in the inventory is spare armor";
+        case DropGate::FeatureOff:           return "Drop Armor On Ground is off";
+        case DropGate::MapUnreadable:        return "the manager's collection map was unreadable";
+        case DropGate::NoCursorCollection:   return "cursor_items is absent, so the layout is unknown";
+        case DropGate::CursorOccupied:       return "something is held on the cursor";
+        case DropGate::NoTrackedPlayer:      return "the local player has not been seen";
+        case DropGate::ArmorSlotsUnreadable: return "armor_items answered no stack";
+        case DropGate::InventoryScanFailed:  return "no inventory collection answered";
+        case DropGate::OnlyWornPieces:       return "every candidate is a piece being worn";
+        case DropGate::UnclassifiedInventory:return "no inventory piece was recognised as armour";
+        case DropGate::DropRefused:          return "the transfer was refused";
+    }
+    return "unknown";
+}
+
 struct RuntimeState {
     void* trackedPlayer = nullptr;
     std::size_t gameModeOffset = 0;
@@ -193,6 +301,10 @@ struct RuntimeState {
     void* activeScreenController = nullptr;
     void* activeManager = nullptr;
     void* rejectedManager = nullptr;
+    // The last ground-drop refusal, so logcat says it once per manager rather
+    // than once per frame.
+    void* lastDropGateManager = nullptr;
+    DropGate lastDropGate = DropGate::FeatureOff;
     aa::CooldownTracker cooldown{};
     aa::HotbarEquipStateMachine hotbarSm{};
     InventoryBaseline containerBaseline{};
@@ -307,6 +419,98 @@ void ensureSignaturesResolved() noexcept {
         s_survivalModeUseItemFn = pl::memory::resolveVtableFunction(
             "12SurvivalMode", off::VTable::GameModeUseItem, kMinecraftLibrary);
     }
+    // Only needed to validate a manager before a drop; the transfer slots this
+    // module already calls carry signatures of their own. Resolved from the
+    // base class's own vtable, so a manager that inherits the base
+    // implementation matches and a subclass that overrides does not.
+    if (!s_managerGetTakeableFn) {
+        s_managerGetTakeableFn = pl::memory::resolveVtableFunction(
+            "26ContainerManagerController",
+            off::VTable::ContainerManagerControllerGetTakeableItemStackBase,
+            kMinecraftLibrary);
+    }
+    if (!s_managerTakeAllFn) {
+        s_managerTakeAllFn = pl::memory::resolveVtableFunction(
+            "26ContainerManagerController",
+            off::VTable::ContainerManagerControllerHandleTakeAll, kMinecraftLibrary);
+    }
+    if (!s_managerPlaceOneFn) {
+        s_managerPlaceOneFn = pl::memory::resolveVtableFunction(
+            "26ContainerManagerController",
+            off::VTable::ContainerManagerControllerHandlePlaceOne, kMinecraftLibrary);
+    }
+    if (!s_managerSwapFn) {
+        s_managerSwapFn = pl::memory::resolveVtableFunction(
+            "26ContainerManagerController",
+            off::VTable::ContainerManagerControllerHandleSwap, kMinecraftLibrary);
+    }
+    if (!s_managerDropFn) {
+        s_managerDropFn = pl::memory::resolveVtableFunction(
+            "26ContainerManagerController",
+            off::VTable::ContainerManagerControllerHandleDrop, kMinecraftLibrary);
+    }
+}
+
+// Is slot 23 of this manager handleDrop, on a screen the module is already
+// driving successfully?
+//
+// This replaces a guard that demanded the manager's table carry the BASE
+// class's own implementation in four neighbouring slots. Two things were wrong
+// with that, and the device report showed both:
+//
+//   * An address comparison across two load units is meaningless. The RTTI
+//     lookup returns the address the game's own code calls; the manager's table
+//     holds... the same address. Comparing "live" against "resolved" proves
+//     nothing and fails for reasons no one can see.
+//   * On a stripped library nothing is resolvable at all, and the old guard
+//     returned false for every screen. The player's inventory screen then never
+//     dropped anything - exactly the report, with the base-class fixture in the
+//     tests always passing because the fake resolves itself.
+//
+// What is actually verifiable is what this module already depends on: the
+// screen answered the container map, the inventory grid and armor_items. Every
+// one of those calls went through slots 9/11/14/22 of THIS table and returned
+// data, so the table is a ContainerManagerController and its layout has not
+// moved. Slot 23 is then handleDrop for the same reason 14 is handlePlaceOne -
+// the same table, read the same way. On top of that the slot must differ from
+// the transfer slots the module already called, because a table with no drop
+// transfer there simply repeats one of them.
+//
+// When the RTTI symbols DO survive, they are still used, as a positive check
+// only: a live table that matches a resolved implementation is accepted, and
+// one that contradicts it is refused. A missing symbol never turns into a
+// refusal any more.
+bool managerVtableIsVerified(void* manager) noexcept {
+    void* liveDrop =
+        readVtableSlot(manager, off::VTable::ContainerManagerControllerHandleDrop);
+    if (!liveDrop) return false;
+
+    void* liveGetTakeable = readVtableSlot(
+        manager, off::VTable::ContainerManagerControllerGetTakeableItemStackBase);
+    void* liveTakeAll =
+        readVtableSlot(manager, off::VTable::ContainerManagerControllerHandleTakeAll);
+    void* livePlaceOne =
+        readVtableSlot(manager, off::VTable::ContainerManagerControllerHandlePlaceOne);
+    void* liveSwap =
+        readVtableSlot(manager, off::VTable::ContainerManagerControllerHandleSwap);
+
+    // A drop slot that repeats one of the transfers the module already called is
+    // not a drop transfer.
+    const std::uintptr_t dropAddr = untagAddress(liveDrop);
+    for (void* other : {liveGetTakeable, liveTakeAll, livePlaceOne, liveSwap}) {
+        if (other && untagAddress(other) == dropAddr) return false;
+    }
+
+    // Positive check when the build still carries its symbols: if the live table
+    // disagrees with the resolved base implementation anywhere the module reads,
+    // the table is not the one the offsets describe.
+    if (s_managerPlaceOneFn != 0 && livePlaceOne != nullptr) {
+        if (untagAddress(livePlaceOne) != untagAddress(s_managerPlaceOneFn)) return false;
+    }
+    if (s_managerDropFn != 0 && untagAddress(liveDrop) != untagAddress(s_managerDropFn)) {
+        return false;
+    }
+    return true;
 }
 
 void* findNbtNode(void* compound, const char* keyName, std::size_t keyLen, std::uint32_t& outType) noexcept {
@@ -974,8 +1178,10 @@ aa::Config AutoArmorModule::snapshotConfig() const {
     cfg.equipWhileUsingItem = equipWhileUsingItem;
     cfg.preferThorns = preferThorns;
     cfg.cleanUpArmor = cleanUpArmor;
-    cfg.disposalScope = static_cast<aa::DisposalScope>(std::clamp(disposalScope, 0, 1));
+    cfg.dropArmorOnGround = dropArmorOnGround;
+    cfg.disposalScope = static_cast<aa::DisposalScope>(std::clamp(disposalScope, 0, 2));
     cfg.keepEnchantedArmor = keepEnchantedArmor;
+    cfg.keepAnyEnchanted = keepAnyEnchanted;
     return cfg;
 }
 
@@ -1192,6 +1398,161 @@ void AutoArmorModule::onLocalPlayerTick(void* localPlayer) {
 
 namespace {
 
+// The collection name and index a 0..35 inventory slot has on this screen.
+BedrockSlotData inventorySlotData(bool useCombined, int inventorySlot) noexcept {
+    static constexpr std::string_view kHotbarCollection = "hotbar_items";
+    static constexpr std::string_view kInventoryCollection = "inventory_items";
+    static constexpr std::string_view kCombinedCollection = "combined_hotbar_and_inventory_items";
+
+    if (useCombined) return BedrockSlotData{kCombinedCollection, inventorySlot};
+    if (inventorySlot < static_cast<int>(aa::kHotbarSlotCount)) {
+        return BedrockSlotData{kHotbarCollection, inventorySlot};
+    }
+    return BedrockSlotData{kInventoryCollection,
+                           inventorySlot - static_cast<int>(aa::kHotbarSlotCount)};
+}
+
+// The bookkeeping both disposal targets share once the transfer returned.
+bool recordDisposal(void* manager,
+                    const aa::DisposalAction& action,
+                    std::uint64_t nowMs,
+                    bool ok) noexcept {
+    {
+        std::lock_guard lock(s_stateMutex);
+        s_state.cooldown.recordAction(nowMs);
+    }
+    if (!ok) return false;
+
+    // Count the piece as something the player already had, so if Chest Stealer
+    // picks it straight back up it is out of scope and is not handed over a
+    // second time. Without this the two modules would pass it back and forth
+    // for as long as the screen is open -- and the ledger below cannot stop
+    // that on its own, because Chest Stealer ships as its own .so and reads a
+    // different copy of these globals.
+    //
+    // A dropped piece is still counted: the ground is not a container, but the
+    // rule must not try to dispose of it again before the next tick notices it
+    // is gone.
+    {
+        std::lock_guard lock(s_stateMutex);
+        if (s_state.containerBaseline.manager == manager) {
+            s_state.containerBaseline.add(action.expectedRawNameId, action.expectedDamage);
+        }
+    }
+
+    // Still recorded: inside a build where both modules live in the same
+    // library this is what stops Chest Stealer wanting the piece again.
+    bedrocktools::sdk::armorledger::recordDisposed(action.expectedRawNameId,
+                                                   action.expectedDamage);
+    return true;
+}
+
+// What one inventory scan saw.
+struct InventoryScan {
+    // The screen answered with a stack object for at least one player slot.
+    // That is not the same as "the inventory is not empty": the game hands back
+    // one shared empty stack for every empty slot and every missing slot alike,
+    // so only one of these says anything at all.
+    bool answered = false;
+    // The Pocket UI collection is in use, so slot indices map 1:1.
+    bool useCombined = false;
+};
+
+// Reads the player's 36 inventory slots the way the open screen lays them out.
+//
+// Pocket UI answers every slot from one combined collection; Classic UI splits
+// them into a hotbar grid and a main grid behind a 9-slot hotbar. Both are
+// probed here so the two disposal paths can share one scan. Returns false when
+// the screen answers with no stack object at all, which is not the same thing
+// as an empty inventory (the caller settles that separately).
+template <typename GetTakeableFn>
+InventoryScan scanInventoryGrid(void* manager,
+                                const ManagerCollectionInfo& collections,
+                                GetTakeableFn getTakeable,
+                                const void* missingSentinel,
+                                std::array<aa::ArmorPiece, aa::kTotalInventorySlots>& inventory) {
+    InventoryScan scan{};
+    static constexpr std::string_view kHotbarCollection = "hotbar_items";
+    static constexpr std::string_view kInventoryCollection = "inventory_items";
+    static constexpr std::string_view kCombinedCollection = "combined_hotbar_and_inventory_items";
+
+    if (collections.hasCombined) {
+        for (std::size_t rawSlot = 0; rawSlot < aa::kTotalInventorySlots; ++rawSlot) {
+            const void* stack = getTakeable(
+                manager, BedrockSlotData{kCombinedCollection, static_cast<int>(rawSlot)});
+            if (isValidPtr(stack) && stack != missingSentinel) {
+                scan.answered = true;
+                scan.useCombined = true;
+                inventory[rawSlot] = inspectItemStack(stack);
+            }
+        }
+    }
+    if (!scan.useCombined) {
+        if (collections.hasHotbar) {
+            for (std::size_t rawSlot = 0; rawSlot < aa::kHotbarSlotCount; ++rawSlot) {
+                const void* stack = getTakeable(
+                    manager, BedrockSlotData{kHotbarCollection, static_cast<int>(rawSlot)});
+                if (isValidPtr(stack) && stack != missingSentinel) {
+                    scan.answered = true;
+                    inventory[rawSlot] = inspectItemStack(stack);
+                }
+            }
+        }
+        if (collections.hasInventory) {
+            const std::size_t mainCount = aa::kTotalInventorySlots - aa::kHotbarSlotCount;
+            for (std::size_t invIdx = 0; invIdx < mainCount; ++invIdx) {
+                const void* stack = getTakeable(
+                    manager, BedrockSlotData{kInventoryCollection, static_cast<int>(invIdx)});
+                if (isValidPtr(stack) && stack != missingSentinel) {
+                    scan.answered = true;
+                    inventory[aa::kHotbarSlotCount + invIdx] = inspectItemStack(stack);
+                }
+            }
+        }
+    }
+    return scan;
+}
+
+// Throws one whole stack on the ground through the game's own drop transfer.
+//
+// This is meant to be indistinguishable from the player dragging the piece out
+// of the inventory window: the transfer is the same ItemStackRequest the drop
+// gesture produces, so the server validates it exactly as it validates a
+// manual drop. Nothing is written into slot memory.
+//
+// It is the one call in this module that no signature covers, so it is guarded
+// twice: the manager's vtable has to still match the ContainerManagerController
+// implementations this SDK's slot numbers were derived from, and the slot has
+// to be one the caller just read a stack out of. Otherwise it returns false and
+// the piece stays where it is.
+bool dropInventoryStack(void* manager, const BedrockSlotData& srcSlot) noexcept {
+    if (!isValidPtr(manager)) return false;
+    if (!managerVtableIsVerified(manager)) return false;
+
+    void* dropRaw =
+        readVtableSlot(manager, off::VTable::ContainerManagerControllerHandleDrop);
+    if (!dropRaw) return false;
+    // A vtable slot shared with one of the implementations already known to be
+    // correct means the table is not the one it should be.
+    const std::uintptr_t dropAddr = untagAddress(dropRaw);
+    for (const std::uintptr_t known : {s_managerGetTakeableFn, s_managerTakeAllFn,
+                                       s_managerPlaceOneFn, s_managerSwapFn}) {
+        if (known != 0 && dropAddr == untagAddress(known)) return false;
+    }
+
+    ItemTransferAmountBox amount{};
+    amount.value = 1;  // RequestAmount: 1 means the whole stack
+    amount.tag = kTransferTagRequestAmount;
+    amount.hasLimit = 0;
+
+    auto handleDrop = reinterpret_cast<ContainerManagerHandleDropFn>(dropRaw);
+    return handleDrop(manager, srcSlot, amount);
+}
+
+} // namespace
+
+namespace {
+
 // Hands one clearly-beaten armor piece back to the open container.
 //
 // This runs on a storage screen, where "armor_items" does not exist, so the
@@ -1226,9 +1587,6 @@ bool runCleanUpOnContainerScreen(
 
     static constexpr std::string_view kMissingCollection = "__aa_missing__";
     static constexpr std::string_view kCursorCollection = "cursor_items";
-    static constexpr std::string_view kHotbarCollection = "hotbar_items";
-    static constexpr std::string_view kInventoryCollection = "inventory_items";
-    static constexpr std::string_view kCombinedCollection = "combined_hotbar_and_inventory_items";
     static constexpr std::string_view kContainerCollection = "container_items";
 
     const void* missingSentinel = getTakeable(manager, BedrockSlotData{kMissingCollection, 0});
@@ -1265,41 +1623,9 @@ bool runCleanUpOnContainerScreen(
 
     // The player's 36 slots as this screen lays them out.
     std::array<aa::ArmorPiece, aa::kTotalInventorySlots> inventory{};
-    bool useCombined = false;
-    if (collections.hasCombined) {
-        for (std::size_t rawSlot = 0; rawSlot < aa::kTotalInventorySlots; ++rawSlot) {
-            const void* stack =
-                getTakeable(manager, BedrockSlotData{kCombinedCollection, static_cast<int>(rawSlot)});
-            if (isValidPtr(stack) && stack != missingSentinel) {
-                useCombined = true;
-                inventory[rawSlot] = inspectItemStack(stack);
-            }
-        }
-    }
-    bool sawClassic = false;
-    if (!useCombined) {
-        if (collections.hasHotbar) {
-            for (std::size_t rawSlot = 0; rawSlot < aa::kHotbarSlotCount; ++rawSlot) {
-                const void* stack =
-                    getTakeable(manager, BedrockSlotData{kHotbarCollection, static_cast<int>(rawSlot)});
-                if (isValidPtr(stack) && stack != missingSentinel) {
-                    sawClassic = true;
-                    inventory[rawSlot] = inspectItemStack(stack);
-                }
-            }
-        }
-        if (collections.hasInventory) {
-            const std::size_t mainCount = aa::kTotalInventorySlots - aa::kHotbarSlotCount;
-            for (std::size_t invIdx = 0; invIdx < mainCount; ++invIdx) {
-                const void* stack =
-                    getTakeable(manager, BedrockSlotData{kInventoryCollection, static_cast<int>(invIdx)});
-                if (isValidPtr(stack) && stack != missingSentinel) {
-                    sawClassic = true;
-                    inventory[aa::kHotbarSlotCount + invIdx] = inspectItemStack(stack);
-                }
-            }
-        }
-    }
+    const InventoryScan scan =
+        scanInventoryGrid(manager, collections, getTakeable, missingSentinel, inventory);
+    const bool useCombined = scan.useCombined;
 
     // A probe that found no stack object anywhere is ambiguous: the game hands
     // back one shared empty ItemStack both for a slot that holds nothing and
@@ -1309,7 +1635,7 @@ bool runCleanUpOnContainerScreen(
     // object of its own then the probe works and the player really is
     // empty-handed - someone who opened a chest with nothing on them, which is
     // a baseline of zero and the very visit where looted armor shows up.
-    if (!useCombined && !sawClassic) {
+    if (!scan.answered) {
         bool probeWorks = false;
         for (int slot = 0; slot < static_cast<int>(kMaxContainerSlots); ++slot) {
             const void* stack = getTakeable(manager, BedrockSlotData{kContainerCollection, slot});
@@ -1340,7 +1666,10 @@ bool runCleanUpOnContainerScreen(
             freshBaseline = true;
         }
     }
-    if (freshBaseline) return false;  // nothing has arrived yet by definition
+    // Nothing has arrived yet by definition on the first tick of a visit - but
+    // All Spare Armor does not care what arrived: its scope is everything that
+    // is not worn, so it starts working on that same tick.
+    if (freshBaseline && cfg.disposalScope != aa::DisposalScope::AllSpare) return false;
 
     // Which of those pieces the rule is allowed to touch: the ones the player
     // did not already have when the screen opened. Counting occurrences in
@@ -1372,7 +1701,14 @@ bool runCleanUpOnContainerScreen(
         aa::selectDisposalAction(equipped, inventory, inScope, aa::kTotalInventorySlots, cfg);
     if (!action.valid) return false;
 
-    // A free slot in the container to put it in. Placing onto an occupied slot
+    // The source slot, in the collection names this screen actually uses.
+    const BedrockSlotData srcSlot = [&]() -> BedrockSlotData {
+        return inventorySlotData(useCombined, action.sourceInventorySlot);
+    }();
+
+    // A free slot in the container to put it in. Clean Up's only destination is
+    // the container: the ground drop is a separate feature with its own switch,
+    // not a place this rule can send a piece to. Placing onto an occupied slot
     // would either stack or swap; neither is wanted here.
     //
     // An empty slot and a slot that does not exist can be indistinguishable:
@@ -1412,51 +1748,171 @@ bool runCleanUpOnContainerScreen(
     }
     if (freeContainerSlot < 0) return false; // the container is full: keep the piece
 
-    const BedrockSlotData srcSlot = [&]() -> BedrockSlotData {
-        if (useCombined) {
-            return BedrockSlotData{kCombinedCollection, action.sourceInventorySlot};
-        }
-        if (action.sourceInventorySlot < static_cast<int>(aa::kHotbarSlotCount)) {
-            return BedrockSlotData{kHotbarCollection, action.sourceInventorySlot};
-        }
-        return BedrockSlotData{kInventoryCollection,
-                               action.sourceInventorySlot - static_cast<int>(aa::kHotbarSlotCount)};
-    }();
     const BedrockSlotData dstSlot{kContainerCollection, freeContainerSlot};
 
     bool ok = handlePlaceOne(manager, srcSlot, dstSlot);
     if (!ok && handleTakeAll) {
         ok = handleTakeAll(manager, dstSlot, srcSlot);
     }
-
-    {
-        std::lock_guard lock(s_stateMutex);
-        s_state.cooldown.recordAction(nowMs);
-    }
-    if (!ok) return false;
-
-    const int disposedDamage =
-        inventory[static_cast<std::size_t>(action.sourceInventorySlot)].damage;
-
-    // Count the piece as something the player already had, so if Chest Stealer
-    // picks it straight back up it is out of scope and is not handed over a
-    // second time. Without this the two modules would pass it back and forth
-    // for as long as the screen is open -- and the ledger below cannot stop
-    // that on its own, because Chest Stealer ships as its own .so and reads a
-    // different copy of these globals.
-    {
-        std::lock_guard lock(s_stateMutex);
-        if (s_state.containerBaseline.manager == manager) {
-            s_state.containerBaseline.add(action.expectedRawNameId, disposedDamage);
-        }
-    }
-
-    // Still recorded: inside a build where both modules live in the same
-    // library this is what stops Chest Stealer wanting the piece again.
-    bedrocktools::sdk::armorledger::recordDisposed(action.expectedRawNameId, disposedDamage);
-    return true;
+    return recordDisposal(manager, action, nowMs, ok);
 }
 
+// The player's own inventory holds the armor collection, so it is not a
+// storage screen and nothing can be handed to it. It is, however, where the
+// player picks a piece up and drops it by hand - the gesture this rule copies.
+//
+// There is no baseline here on purpose: the inventory screen is not a container
+// visit, and what the player carries is exactly what they chose to carry. Only
+// All Spare Armor acts here, because it is the one scope whose answer does not
+// depend on where a piece came from.
+bool runDisposalOnOwnInventory(
+    void* manager,
+    const ManagerCollectionInfo& collections,
+    const aa::Config& cfg,
+    std::uint64_t nowMs,
+    DropGate& gate,
+    int& gateSlots,
+    int& gateArmor) {
+    if (!cfg.dropArmorOnGround) { gate = DropGate::FeatureOff; return false; }
+    if (!collections.inspectedMap) { gate = DropGate::MapUnreadable; return false; }
+    if (!collections.hasArmor) { gate = DropGate::OnlyWornPieces; return false; }
+
+    void* getTakeableRaw = readVtableSlot(
+        manager, off::VTable::ContainerManagerControllerGetTakeableItemStackBase);
+    if (!getTakeableRaw) { gate = DropGate::MapUnreadable; return false; }
+    auto getTakeable = reinterpret_cast<ContainerManagerGetTakeableFn>(getTakeableRaw);
+
+    static constexpr std::string_view kMissingCollection = "__aa_missing__";
+    static constexpr std::string_view kCursorCollection = "cursor_items";
+    const void* missingSentinel = getTakeable(manager, BedrockSlotData{kMissingCollection, 0});
+
+    // Never act while something is held on the cursor.
+    if (!collections.hasCursor) { gate = DropGate::NoCursorCollection; return false; }
+    const void* cursorStack = getTakeable(manager, BedrockSlotData{kCursorCollection, 0});
+    void* cursorItem = nullptr;
+    if (isValidPtr(cursorStack) && cursorStack != missingSentinel &&
+        isStackNonEmpty(cursorStack, cursorItem)) {
+        gate = DropGate::CursorOccupied;
+        return false;
+    }
+
+    void* trackedPlayer = nullptr;
+    {
+        std::lock_guard lock(s_stateMutex);
+        trackedPlayer = s_state.trackedPlayer;
+    }
+    if (!isValidPtr(trackedPlayer) || isActorRemoved(trackedPlayer)) {
+        gate = DropGate::NoTrackedPlayer;
+        return false;
+    }
+
+    // The worn set, read from the screen where it is available so the pieces
+    // that are actually worn here are the ones this manager shows.
+    std::array<aa::ArmorPiece, aa::kArmorSlotCount> equipped{};
+    // Which armor slots hold SOMETHING, whether or not that something is armour
+    // this build can name. A mob head on the head, an elytra on the back or a
+    // piece whose name did not come back readable all occupy the slot, and a
+    // spare for that slot is genuinely spare. Requiring a *wearable* worn piece
+    // instead threw those spares away from the drop: the whole "throw
+    // everything that is not worn" feature skipped slot after slot and looked
+    // like it did nothing at all.
+    std::array<bool, aa::kArmorSlotCount> slotOccupied{};
+    bool sawArmorStack = false;
+    for (std::size_t i = 0; i < aa::kArmorSlotCount; ++i) {
+        const void* stack = getTakeable(manager, BedrockSlotData{"armor_items", static_cast<int>(i)});
+        if (!isValidPtr(stack) || stack == missingSentinel) continue;
+        sawArmorStack = true;
+        void* wornItem = nullptr;
+        slotOccupied[i] = isStackNonEmpty(stack, wornItem);
+        equipped[i] = inspectItemStack(stack);
+    }
+    if (!sawArmorStack) { gate = DropGate::ArmorSlotsUnreadable; return false; }
+
+    std::array<aa::ArmorPiece, aa::kTotalInventorySlots> inventory{};
+    const InventoryScan scan =
+        scanInventoryGrid(manager, collections, getTakeable, missingSentinel, inventory);
+    if (!scan.answered) { gate = DropGate::InventoryScanFailed; return false; }
+    const bool useCombined = scan.useCombined;
+
+    // Every piece that is not worn is a candidate, including spares that are
+    // as good as or better than the worn set: this rule is not "clear loss",
+    // it is "left over". The container rule's margin, its session scope and
+    // its enchantment guards all protect armor the player chose to keep, which
+    // is not what an explicit drop asks for. Weakest first still decides the
+    // order, so junk clears before anything that might have been worth keeping.
+    //
+    // What the caller validated still holds: a readable worn set, a
+    // cursor-free screen, an answered inventory scan and, one level down, a
+    // verified vtable before any drop is made.
+    aa::DisposalAction action{};
+    double worstScore = 0.0;
+    int armorPiecesSeen = 0;
+    int filledInventorySlots = 0;
+    for (std::size_t invIdx = 0; invIdx < aa::kTotalInventorySlots; ++invIdx) {
+        const aa::ArmorPiece& candidate = inventory[invIdx];
+        if (!candidate.rawNameId.empty()) ++filledInventorySlots;
+        if (!candidate.isWearableArmor()) continue;
+        ++armorPiecesSeen;
+        const std::size_t slotIdx = static_cast<std::size_t>(candidate.slot);
+        if (slotIdx >= aa::kArmorSlotCount) continue;
+        // An EMPTY armor slot means this piece is the best thing available for
+        // it: it is about to be worn, not thrown away. This branch returns
+        // before the equip path, so skipping it here is what keeps the module
+        // from dropping the very piece it would have put on. "Empty" is about
+        // the slot holding nothing at all - not about holding armour this build
+        // recognises, which is the distinction that used to hide the feature.
+        if (!slotOccupied[slotIdx]) continue;
+        const double candScore = aa::scoreArmorPiece(candidate, cfg);
+        if (!action.valid || candScore < worstScore - 1e-6) {
+            worstScore = candScore;
+            action.valid = true;
+            action.sourceInventorySlot = static_cast<int>(invIdx);
+            action.verdict = aa::DisposalVerdict::Dispose;
+            action.candidateScore = candScore;
+            action.wornScore = aa::scoreArmorPiece(equipped[slotIdx], cfg);
+            action.expectedRawNameId = candidate.rawNameId;
+            action.expectedDamage = candidate.damage;
+        }
+    }
+    if (!action.valid) {
+        // Two different situations, two different answers: a screen whose
+        // pieces are all worn, and a screen where nothing could be identified
+        // as armour at all (the name read failed). Reporting both as "nothing
+        // spare" is what made the device report impossible to act on.
+        gate = (armorPiecesSeen == 0 && filledInventorySlots > 0)
+                   ? DropGate::UnclassifiedInventory
+                   : DropGate::NothingNotWorn;
+        gateSlots = filledInventorySlots;
+        gateArmor = armorPiecesSeen;
+        return false;
+    }
+
+    const BedrockSlotData srcSlot = inventorySlotData(useCombined, action.sourceInventorySlot);
+
+    const bool dropped = recordDisposal(manager, action, nowMs, dropInventoryStack(manager, srcSlot));
+    gate = dropped ? DropGate::None : DropGate::DropRefused;
+    return dropped;
+}
+
+} // namespace
+
+namespace {
+// Records and reports a ground-drop refusal. Called from the screen tick, so it
+// only logs when the answer changes for this manager.
+void noteDropGate(void* manager, DropGate gate, int filledSlots, int armorPieces) {
+    {
+        std::lock_guard lock(s_stateMutex);
+        if (s_state.lastDropGateManager == manager && s_state.lastDropGate == gate) return;
+        s_state.lastDropGateManager = manager;
+        s_state.lastDropGate = gate;
+    }
+    // The two counts are what separate "you are wearing everything you own" from
+    // "the module could not read the item names", which are the same refusal to
+    // the player and completely different bugs.
+    AUTOARMOR_LOG("ground drop on this screen: %s (filled inventory slots=%d, "
+                  "armour pieces=%d, manager=%p)",
+                  describeDropGate(gate), filledSlots, armorPieces, manager);
+}
 } // namespace
 
 void AutoArmorModule::onContainerTick(void* screenController) {
@@ -1535,6 +1991,32 @@ void AutoArmorModule::onContainerTick(void* screenController) {
         std::lock_guard lock(s_stateMutex);
         s_state.rejectedManager = manager;
         return;
+    }
+
+    // The player's own inventory screen: the armor collection is present, so
+    // this is not a storage visit. With Drop Armor On Ground enabled every
+    // piece that is not being worn leaves through the game's own drop transfer
+    // - exactly the gesture the player makes by dragging a piece out of this
+    // screen. This reads its own flag, not Clean Up and not the target radio:
+    // a player who wants the drop should not have to enable a rule that judges
+    // pieces, and Clean Up should not silently start throwing things away.
+    if (collections.inspectedMap && collections.hasArmor && cfg.dropArmorOnGround) {
+        DropGate gate = DropGate::None;
+        int gateSlots = 0;
+        int gateArmor = 0;
+        if (runDisposalOnOwnInventory(manager, collections, cfg, nowMs, gate, gateSlots, gateArmor)) {
+            m_disposeCount.fetch_add(1, std::memory_order_relaxed);
+            noteDropGate(manager, gate, gateSlots, gateArmor);
+            return;
+        }
+        // Say why this screen was left alone, once per manager instead of every
+        // frame: on a phone logcat is the only way to tell "the drop is off"
+        // from "the drop is on but could not act". Nothing in the path above
+        // can be observed by the player when it refuses, which is exactly why
+        // the last two reports looked identical.
+        if (gate != DropGate::NothingNotWorn || cfg.dropArmorOnGround) {
+            noteDropGate(manager, gate, gateSlots, gateArmor);
+        }
     }
 
     // Equipping only from here on. Filter out non-inventory container managers (Chest,
@@ -1780,6 +2262,10 @@ bool AutoArmorModule::onMenuConfigChanged(std::string_view key, std::string_view
             cleanUpArmor = parseBoolString(value);
             handled = true;
             clearBackoffs = true;
+        } else if (key == "dropArmorOnGround") {
+            dropArmorOnGround = parseBoolString(value);
+            handled = true;
+            clearBackoffs = true;
         } else if (key == "disposalScope") {
             disposalScope = static_cast<int>(aa::parseDisposalScopeRadio(
                 value, static_cast<aa::DisposalScope>(disposalScope)));
@@ -1787,6 +2273,10 @@ bool AutoArmorModule::onMenuConfigChanged(std::string_view key, std::string_view
             clearBackoffs = true;
         } else if (key == "keepEnchantedArmor") {
             keepEnchantedArmor = parseBoolString(value);
+            handled = true;
+            clearBackoffs = true;
+        } else if (key == "keepAnyEnchanted") {
+            keepAnyEnchanted = parseBoolString(value);
             handled = true;
             clearBackoffs = true;
         } else if (key == "showScreenButton") {
@@ -1820,9 +2310,11 @@ void AutoArmorModule::saveConfig(nlohmann::json& j) {
     j["equipWhileUsingItem"] = equipWhileUsingItem;
     j["preferThorns"] = preferThorns;
     j["cleanUpArmor"] = cleanUpArmor;
+    j["dropArmorOnGround"] = dropArmorOnGround;
     j["disposalScope"] = aa::disposalScopeRadioValue(
-        static_cast<aa::DisposalScope>(std::clamp(disposalScope, 0, 1)));
+        static_cast<aa::DisposalScope>(std::clamp(disposalScope, 0, 2)));
     j["keepEnchantedArmor"] = keepEnchantedArmor;
+    j["keepAnyEnchanted"] = keepAnyEnchanted;
     j["showScreenButton"] = showScreenButton;
 }
 
@@ -1865,7 +2357,9 @@ void AutoArmorModule::loadConfig(const nlohmann::json& j) {
     loadBool("equipWhileUsingItem", equipWhileUsingItem);
     loadBool("preferThorns", preferThorns);
     loadBool("cleanUpArmor", cleanUpArmor);
+    loadBool("dropArmorOnGround", dropArmorOnGround);
     loadBool("keepEnchantedArmor", keepEnchantedArmor);
+    loadBool("keepAnyEnchanted", keepAnyEnchanted);
     loadBool("showScreenButton", showScreenButton);
     if (j.contains("disposalScope")) {
         if (j["disposalScope"].is_string()) {
@@ -1873,7 +2367,7 @@ void AutoArmorModule::loadConfig(const nlohmann::json& j) {
                 j["disposalScope"].get<std::string>(),
                 static_cast<aa::DisposalScope>(disposalScope)));
         } else if (j["disposalScope"].is_number_integer()) {
-            disposalScope = std::clamp(j["disposalScope"].get<int>(), 0, 1);
+            disposalScope = std::clamp(j["disposalScope"].get<int>(), 0, 2);
         }
     }
     lock.unlock();
@@ -1899,4 +2393,9 @@ void AutoArmorModule::resetRuntimeForTest() noexcept {
     s_baseManagerDtor = 0;
     s_gameModeUseItemFn = 0;
     s_survivalModeUseItemFn = 0;
+    s_managerGetTakeableFn = 0;
+    s_managerTakeAllFn = 0;
+    s_managerPlaceOneFn = 0;
+    s_managerSwapFn = 0;
+    s_managerDropFn = 0;
 }

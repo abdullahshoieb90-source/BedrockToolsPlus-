@@ -22,8 +22,13 @@ public:
     bool equipWhileUsingItem = false;
     bool preferThorns = true;
     bool cleanUpArmor = false;
+    // Its own switch, not a Clean Up mode: independent so either can be used
+    // without the other, and so enabling the drop never implies a rule that
+    // judges pieces and hands them to containers.
+    bool dropArmorOnGround = false;
     int disposalScope = static_cast<int>(bedrocktools::autoarmor::DisposalScope::SessionLoot);
     bool keepEnchantedArmor = true;
+    bool keepAnyEnchanted = true;
     bool showScreenButton = true;
 
     AutoArmorModule();
