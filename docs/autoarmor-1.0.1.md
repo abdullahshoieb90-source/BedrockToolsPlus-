@@ -1,9 +1,10 @@
 # Auto Armor 1.0.1 — release notes
 
 `AutoArmor.levipack`, entry `libAutoArmor.so`, Minecraft Bedrock 1.26.60.x.
-Everything below is new since 1.0.0. Settings carry over; the two new ones are
-off by default, so an existing install behaves exactly as before until they are
-switched on.
+Everything below is new since 1.0.0. Settings carry over: an existing config is
+read exactly as it was, and a config written before **Drop Armor On Ground**
+existed reads as "off", so nothing a player already owns starts being dropped on
+an upgrade.
 
 ---
 
@@ -15,8 +16,11 @@ The chest-raid companion. With a storage screen open, every armor piece that is
 clearly beaten by what you already wear is put **back into that open
 container** — a chest run now ends with the best set worn and nothing left
 filling the inventory. The piece an upgrade just took off goes the same way.
+Clean Up has one destination: the open container. It never drops anything —
+see [Drop Armor On Ground](#drop-armor-on-ground) for the separate feature that
+does.
 
-Off by default. Three settings come with it:
+Off by default. Four settings come with it:
 
 | Setting | Default | What it does |
 |---|---|---|
@@ -24,11 +28,49 @@ Off by default. Three settings come with it:
 | **Disposal Scope** | `This Chest Only` | `This Chest Only` touches only armor that arrived during this visit; `Any Weaker` considers the whole inventory |
 | **Keep Enchanted Armor** | on | Mending, Thorns and Protection III and above are kept whatever they score |
 
+### Drop Armor On Ground
+
+A feature of its own, with its own switch — **not** a mode of Clean Up Armor.
+Turn it on and clean up stays exactly the way you left it; turn Clean Up on and
+nothing gets dropped unless you also asked for it. Neither implies the other, and
+neither can switch the other on.
+
+With **Drop Armor On Ground** on, open your **own inventory screen**. Auto Armor
+first equips the strongest armor it can use. After all upgrades finish, inventory
+pieces that are **weaker than or equal to** the newly worn piece in their armor
+slot leave as real world items — the same `ItemStackRequest` the game builds when
+you drag a piece out of the inventory window, so the server validates it exactly
+as it validates your own drop. Nothing is written into slot memory and no item is
+deleted.
+
+Pieces leave weakest first. Equal duplicates are dropped, but a better piece that
+cannot be equipped is kept. A failed or temporarily blocked upgrade also keeps
+the drop waiting, and nothing is dropped while something sits on the cursor.
+
+**Off by default**, and it stays off on any config that predates it, so installing
+an update never starts throwing armor away. There is no "Disposal Target" radio
+any more: it was a drop option living inside Clean Up, which meant the drop could
+only be reached by first enabling a container rule. Clean Up now has exactly one
+destination and one switch.
+
 It hands items away, so every doubt resolves towards keeping them: nothing runs
-without a storage screen in front of you, the worn piece has to win by a real
-margin rather than a hair's breadth, an unreadable worn set stops the rule
-outright, a container with no free slot keeps the piece, and nothing is ever
-dropped on the ground.
+without a screen open in front of you, upgrades always finish before the first
+drop, an unreadable worn set stops the rule outright, and a piece stronger than
+the worn set is never discarded.
+
+The drop is the one call in this module that no signature covers, so it is
+guarded by a layout check: `ContainerManagerController::handleDrop` is vtable
+slot 23, and the manager must already have answered the collection map, inventory
+grid and armor-slot reads through the same table. If the game's table moved, the
+piece stays in the inventory.
+
+`scripts/verify_handle_drop.py` checks the concrete AArch64 library, not just the
+headers. The verified call passes `ItemTransferAmount` **by value in `x2/x3`**.
+Its 12-byte layout is `{tag, value, hasLimit}` at `+0/+4/+8`; the low word of `x2`
+is the tag and the high word is the requested value. The module requests the
+whole stack with `RequestAmount` and `INT32_MAX`, which the game clamps to the
+source stack count. The crafting-inventory override at slot 23 uses the same ABI
+and calls the same shared remove routine.
 
 ### On-screen button
 
@@ -79,11 +121,16 @@ Button** setting (on by default).
 Auto Armor 1.0.1
 
 • NEW — Clean Up Armor
-  With a chest open, armor that clearly loses to what you wear goes back
-  into that chest, so a raid ends with the best set worn and a clean
-  inventory. Off by default. Disposal Scope (This Chest Only / Any Weaker)
-  and Keep Enchanted Armor come with it. Nothing is ever dropped on the
-  ground, and a near-tie is kept as a spare.
+  Leftover armor is disposed of so a raid ends with the best set worn and a
+  clean inventory. Off by default. Disposal Scope (This Chest Only / Any
+  Weaker) and Keep Enchanted Armor come with it.
+
+• NEW — Drop Armor On Ground
+  A switch of its own, next to Clean Up Armor — not a mode inside it. Turn it
+  on alone and open your inventory: every armor piece you are not wearing goes
+  on the ground as a real item, exactly like dragging it out yourself. Spares
+  as good as your own included; a piece you would wear and anything on your
+  cursor are held back. Off by default, and Clean Up works with it off.
 
 • NEW — On-screen button
   A floating keycap toggles the module from the HUD: grey off, green on.

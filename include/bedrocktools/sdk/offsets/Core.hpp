@@ -43,6 +43,22 @@ inline constexpr std::size_t ContainerManagerControllerGetTakeableItemStackBase 
 inline constexpr std::size_t ContainerManagerControllerHandleTakeAll = 11;
 inline constexpr std::size_t ContainerManagerControllerHandlePlaceOne = 14;
 inline constexpr std::size_t ContainerManagerControllerHandleSwap = 22;
+// ContainerManagerController::handleDrop(SlotData const&, ItemTransferAmount).
+// Verified in the 1.26.60.x AArch64 library: slot 23 is the small wrapper at
+// 0x101327CC which sets the operation selector to Drop and tail-calls the shared
+// remove implementation at 0x101327D8. The sibling wrappers at slots 24/25/26
+// do the same for Destroy/Consume, and the shared body constructs
+// ItemStackRequestActionDrop at 0x10132BA8 before flushing the request scope.
+//
+// ItemTransferAmount is a 12-byte value passed in x2/x3 on AArch64:
+//   +0x00 int32 tag       (RequestAmount=0, TakeType=1, PlaceType=2)
+//   +0x04 int32 value     (requested count for RequestAmount)
+//   +0x08 uint8 hasLimit
+// The constructors at 0x10185B90/0x10185B9C/0x10185BAC write those exact
+// offsets, and the shared body reads the tag from the low word and the value
+// from the high word. It is therefore a register-passed value here, not an
+// invisible-reference pointer.
+inline constexpr std::size_t ContainerManagerControllerHandleDrop = 23;
 inline constexpr std::size_t ContainerManagerControllerCloseContainers = 28;
 inline constexpr std::size_t PlayerGetItemUseDuration = 148;
 inline constexpr std::size_t ItemGetMaxUseDuration = 6;

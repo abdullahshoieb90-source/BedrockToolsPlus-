@@ -1,0 +1,107 @@
+// A stand-in for ContainerManagerController, built for AArch64 so the
+// verification script can be tested without a 342 MB game library.
+//
+// The point is the layout, not the behaviour: 29 virtual members in the order
+// the LeviLamina header declares them, a doubly-decorated vtable (_ZTV +
+// typeinfo) like the one the game ships, and a handleDrop that receives its
+// 12-byte ItemTransferAmount in registers, matching the supported game binary.
+//
+// Build (any toolchain that targets AArch64 works):
+//   clang++ --target=aarch64-linux-gnu -shared -fPIC -O2 -o fake.so fake.cpp
+//   zig c++ -target aarch64-linux-gnu -shared -fPIC -O2 -o fake.so fake.cpp
+
+#include <cstdint>
+
+struct SlotData {
+    std::uint32_t collection;  // stand-in for the game's collection name + index
+    std::int32_t index;
+};
+
+// The supported game binary passes this 12-byte value in x2/x3. The low word
+// is the tag, the high word is the value, and the low byte of x3 is hasLimit.
+// Keep the type trivial for the purpose of calls: declaring copy/destructor
+// members would make Clang pass a pointer instead and describe a different ABI.
+struct ItemTransferAmount {
+    std::int32_t tag = 0;
+    std::int32_t value = 0;
+    std::uint8_t hasLimit = 0;
+};
+
+extern "C" std::uint8_t g_sink;  // keeps the reads from being optimised away
+
+class ContainerManagerController {
+public:
+    virtual ~ContainerManagerController();
+    virtual void postInit();
+    virtual void registerContainerCallbacks();
+    virtual void setPreviewItemName();
+    virtual void setItemName();
+    virtual const char* getPreviewItemName();
+    virtual const char* getItemName();
+    virtual void updatePreviewItem();
+    virtual const void* getTakeableItemStackBase(const SlotData& src) const;
+    virtual bool handleTakeAmount(const SlotData&, int amount, const SlotData&);
+    virtual bool handleTakeAll(const SlotData&, const SlotData&);
+    virtual bool handlePlaceAll(const SlotData&, const SlotData&);
+    virtual bool handleTakeHalf(const SlotData&, const SlotData&);
+    virtual bool handlePlaceOne(const SlotData&, const SlotData&);
+    virtual bool handlePlaceAmount(const SlotData&, int, const SlotData&);
+    virtual bool handleAutoPlace(const SlotData&);
+    virtual bool handleAutoPlaceStack(const SlotData&);
+    virtual bool handleSplitSingle(const SlotData&);
+    virtual bool handleSplitMultiple(const SlotData&);
+    virtual bool handleSplitMultiple(const SlotData&, int);
+    virtual bool handleCoalesce(const SlotData&);
+    virtual bool handleSwap(const SlotData&, const SlotData&);
+    // By value, as LeviLamina's generated header declares it:
+    //   handleDrop(SlotData const& srcSlot, ItemTransferAmount const transferAmount)
+    virtual bool handleDrop(const SlotData& src, ItemTransferAmount amount);
+    virtual bool handleDestroy(const SlotData&, ItemTransferAmount);
+    virtual bool handleDestroy(const SlotData&);
+    virtual bool handleConsume(const SlotData&, ItemTransferAmount);
+    virtual bool handleAddToStack(const SlotData&);
+    virtual void closeContainers();
+};
+
+ContainerManagerController::~ContainerManagerController() = default;
+void ContainerManagerController::postInit() {}
+void ContainerManagerController::registerContainerCallbacks() {}
+void ContainerManagerController::setPreviewItemName() {}
+void ContainerManagerController::setItemName() {}
+const char* ContainerManagerController::getPreviewItemName() { return nullptr; }
+const char* ContainerManagerController::getItemName() { return nullptr; }
+void ContainerManagerController::updatePreviewItem() {}
+const void* ContainerManagerController::getTakeableItemStackBase(const SlotData&) const { return nullptr; }
+
+bool ContainerManagerController::handleTakeAmount(const SlotData&, int, const SlotData&) { return true; }
+bool ContainerManagerController::handleTakeAll(const SlotData&, const SlotData&) { return true; }
+bool ContainerManagerController::handlePlaceAll(const SlotData&, const SlotData&) {
+    return true;
+}
+bool ContainerManagerController::handleTakeHalf(const SlotData&, const SlotData&) { return true; }
+bool ContainerManagerController::handlePlaceOne(const SlotData&, const SlotData&) { return true; }
+bool ContainerManagerController::handlePlaceAmount(const SlotData&, int, const SlotData&) { return true; }
+bool ContainerManagerController::handleAutoPlace(const SlotData&) { return true; }
+bool ContainerManagerController::handleAutoPlaceStack(const SlotData&) { return true; }
+bool ContainerManagerController::handleSplitSingle(const SlotData&) { return true; }
+bool ContainerManagerController::handleSplitMultiple(const SlotData&) { return true; }
+bool ContainerManagerController::handleSplitMultiple(const SlotData&, int) { return true; }
+bool ContainerManagerController::handleCoalesce(const SlotData&) { return true; }
+bool ContainerManagerController::handleSwap(const SlotData&, const SlotData&) { return true; }
+
+// The function under test: reads the request amount and, crucially, the tag.
+bool ContainerManagerController::handleDrop(const SlotData& src, ItemTransferAmount amount) {
+    g_sink = static_cast<std::uint8_t>(amount.tag == 0 ? 1 : 0);
+    return src.index >= 0 && amount.value > 0;
+}
+
+bool ContainerManagerController::handleDestroy(const SlotData&, ItemTransferAmount) { return true; }
+bool ContainerManagerController::handleDestroy(const SlotData&) { return true; }
+bool ContainerManagerController::handleConsume(const SlotData&, ItemTransferAmount amount) {
+    g_sink = static_cast<std::uint8_t>(amount.tag);
+    return true;
+}
+bool ContainerManagerController::handleAddToStack(const SlotData&) { return true; }
+void ContainerManagerController::closeContainers() {}
+
+std::uint8_t g_sink = 0;

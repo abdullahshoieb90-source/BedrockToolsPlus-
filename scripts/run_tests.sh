@@ -183,6 +183,48 @@ for source in "${root}"/tests/*_test.cpp; do
     fi
 done
 
+# Build the AArch64 fixture when a cross compiler is available. The verifier's
+# synthetic selftest still runs on hosts without one, but CI should exercise the
+# complete ELF/vtable walk whenever possible.
+fixture="${root}/tests/fixtures/fake_manager.so"
+if [ ! -f "${fixture}" ]; then
+    if command -v clang++ >/dev/null 2>&1; then
+        clang++ --target=aarch64-linux-gnu -shared -fPIC -O2 \
+            "${root}/tests/fixtures/fake_manager_controller.cpp" -o "${fixture}" || status=1
+    elif command -v zig >/dev/null 2>&1; then
+        zig c++ -target aarch64-linux-gnu -shared -fPIC -O2 \
+            "${root}/tests/fixtures/fake_manager_controller.cpp" -o "${fixture}" || status=1
+    elif command -v aarch64-linux-gnu-g++ >/dev/null 2>&1; then
+        aarch64-linux-gnu-g++ -shared -fPIC -O2 \
+            "${root}/tests/fixtures/fake_manager_controller.cpp" -o "${fixture}" || status=1
+    else
+        echo "  SKIP: no AArch64 C++ compiler for the verifier fixture"
+    fi
+fi
+
+# The native-ABI verifier checks itself against synthetic words and, when the
+# fixture above exists, the complete cross-compiled ELF.
+printf '\n=== verify_handle_drop.py --selftest ===\n'
+if command -v python3 >/dev/null 2>&1; then
+    if ! python3 "${root}/scripts/verify_handle_drop.py" --selftest; then
+        status=1
+    fi
+else
+    echo "  SKIP: python3 not available"
+fi
+
+# Every instruction boundary in the fixture's .text is used as the start of an
+# analysis window. This exists because the reader once crashed on the game
+# library on a path no hand-written case reached.
+printf '\n=== tests/verify_reader_robustness.py ===\n'
+if command -v python3 >/dev/null 2>&1; then
+    if ! python3 "${root}/tests/verify_reader_robustness.py"; then
+        status=1
+    fi
+else
+    echo "  SKIP: python3 not available"
+fi
+
 printf '\n'
 if [ "${status}" -eq 0 ]; then
     echo "all test binaries passed"
