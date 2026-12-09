@@ -113,8 +113,8 @@ class ModuleScopeTest(unittest.TestCase):
     def test_compatibility_metadata_is_retained(self):
         manifest = json.loads((ROOT / "levimod.json").read_text())
         self.assertEqual(manifest["id"], "bedrocktoolsplus")
-        self.assertEqual(manifest["version"], "1.5.9")
-        self.assertEqual(manifest["minecraft_versions"], ["1.26.60.X", "1.26.66.X"])
+        self.assertEqual(manifest["version"], "1.5.10")
+        self.assertEqual(manifest["minecraft_versions"], ["1.26.7x.X"])
         # Only builds whose layout was actually read may enable the
         # offset-derived container paths; the manifest listing a build is not
         # the same claim (see include/bedrocktools/sdk/GameBuild.hpp).
@@ -124,7 +124,7 @@ class ModuleScopeTest(unittest.TestCase):
         self.assertEqual(re.findall(r"\{\s*(\d+),\s*(\d+),\s*(\d+)\s*\}", verified.group(1)),
                          [("1", "26", "60")])
         version = (ROOT / "include/bedrocktools/Version.hpp").read_text()
-        self.assertIn('Version = "1.5.9"', version)
+        self.assertIn('Version = "1.5.10"', version)
 
     def test_betterf3_standalone_package_version(self):
         import subprocess
@@ -250,6 +250,42 @@ class ModuleScopeTest(unittest.TestCase):
             self.assertEqual(pkg_manifest["name"], "Chest Stealer")
             self.assertEqual(pkg_manifest["version"], "1.0.0")
             self.assertEqual(pkg_manifest["entry"], "libChestStealer.so")
+
+    def test_world_accessor_signature_scope(self):
+        """Standalone world modules must resolve the 26.70 accessor signatures."""
+        signatures = (ROOT / "src/core/memory/Signatures.cpp").read_text()
+        required_by_target = {
+            "BEDROCKTOOLS_BETTERF3_ONLY": {
+                "ClientInstanceGetRegion", "BlockSourceGetDimensionId",
+            },
+            "BEDROCKTOOLS_IMMERSIVEPORTALS_ONLY": {
+                "VersionString", "BlockSourceGetDimensionId",
+            },
+        }
+        for macro, required in required_by_target.items():
+            with self.subTest(target=macro):
+                arm = signatures.split(f"#elif defined({macro})", 1)[1]
+                arm = arm.split("#elif defined(", 1)[0]
+                resolved = set(re.findall(r"case SignatureId::(\w+):", arm))
+                self.assertTrue(required <= resolved, required - resolved)
+
+        # Both targets use the guarded vtable fallback when a signature is not
+        # found, so they must link the shared build detector as well.
+        xmake = (ROOT / "xmake.lua").read_text()
+        for target in ("BetterF3", "ImmersivePortals"):
+            with self.subTest(target=target):
+                block = xmake.split(f'target("{target}")', 1)[1].split("\ntarget(", 1)[0]
+                self.assertIn('"src/core/GameBuild.cpp"', block)
+                self.assertIn('"src/core/memory/Signatures.cpp"', block)
+
+        hooks = (ROOT / "src/core/GameHooks.cpp").read_text()
+        install = hooks.split("bool install() {", 1)[1].split("void uninstall() {", 1)[0]
+        immersive_install = install.split(
+            "#if defined(BEDROCKTOOLS_IMMERSIVEPORTALS_ONLY)", 1
+        )[1].split("#elif defined", 1)[0]
+        self.assertIn("SignatureId::VersionString", immersive_install)
+        version_accessor = hooks.split("std::string gameVersion() {", 1)[1].split("#else", 1)[0]
+        self.assertNotIn("BEDROCKTOOLS_IMMERSIVEPORTALS_ONLY", version_accessor)
 
     def test_cheststealer_target_signature_scope(self):
         """The standalone pack must resolve every signature its own code calls."""

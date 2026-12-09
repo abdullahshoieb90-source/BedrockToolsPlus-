@@ -192,6 +192,10 @@ std::uintptr_t resolve(SignatureId id) {
 }
 } // namespace bedrocktools::memory
 
+namespace bedrocktools::core::gamehooks {
+std::string gameVersion() { return "1.26.60"; }
+} // namespace bedrocktools::core::gamehooks
+
 // ---------------------------------------------------------------------------
 // Unit Tests
 // ---------------------------------------------------------------------------

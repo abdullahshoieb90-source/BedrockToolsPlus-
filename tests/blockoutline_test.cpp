@@ -324,7 +324,7 @@ int main() {
     {
         check(ScreenContext::mColorHolder == fake_render::kColorHolderOffset,
               "supported build uses the corrected shader-color pointer");
-        check(LevelRendererPlayer::mSelectionOverlayMaterial == 0x10A0,
+        check(LevelRendererPlayer::mSelectionOverlayMaterial == 0x1030,
               "supported build uses the corrected selection-material fallback");
 
         BlockOutlineModule module;

@@ -2,7 +2,7 @@
 
 ## Upstream synchronization
 
-Compatibility signatures, SDK offsets, and interaction-hook ABI are updated from [QYCottage/BedrockTools](https://github.com/QYCottage/BedrockTools) at `3de9a7d641c8222a9bf536d828449a27b58cd20a` (v1.5.8, Minecraft Bedrock `1.26.60.X`). The shader-color and selection-material offsets also incorporate the upstream 1.26.60 rendering fix from `c5bf5347fc8d`. Upstream modules and their overlay bridge are not included; Plus modules can be extended independently. Plus branding, resources, configuration migration, and build optimizations are retained. The upstream MIT notice is preserved in `LICENSE.upstream`; the Plus license remains in `LICENSE`.
+Signature patterns and the SDK offsets used by modules retained in Plus are synchronized with [QYCottage/BedrockTools](https://github.com/QYCottage/BedrockTools) at `6994a1f161b5b624ef55388ec1f782e0d5a1817b` (v1.5.15, Minecraft Bedrock `1.26.70.X`). These are upstream-published values, not independently verified against a local 26.70 game binary; offsets for upstream-only modules are not imported. Plus-specific layouts and interaction hooks remain independent. Container-manager offsets and vtable slots are verified only for `1.26.60.X`, so the 26.70 ABI gate stays closed. Upstream modules and their overlay bridge are not included; Plus branding, resources, configuration migration, and build optimizations are retained. The upstream MIT notice is preserved in `LICENSE.upstream`; the Plus license remains in `LICENSE`.
 
 Android builds are provided by the build workflow; host tests do not validate offsets or hooks against a running game.
 
@@ -189,9 +189,9 @@ Shipped as its own `ChestStealer.levipack` (entry `libChestStealer.so`); it is n
 
 Field offsets and vtable slot numbers are read out of one specific `libminecraftpe.so`. On another build the same number points at something else — and while *reading* a wrong offset only gives a wrong value, *calling* a wrong vtable slot jumps into whatever sits there and takes the game down. Chest Stealer therefore checks which build is running (`include/bedrocktools/sdk/GameBuild.hpp`) and only uses the layout-derived paths on a build whose layout was actually read, currently **1.26.60.x**. Every deduced code pointer is additionally required to be an executable address inside the game library before it is called.
 
-On any other build — including **1.26.66** — the module runs in a reduced mode instead of guessing:
+On any other build — including **1.26.66** and **1.26.70** — the module runs in a reduced mode instead of guessing:
 
-| | 1.26.60.x | other builds (e.g. 1.26.66) |
+| | 1.26.60.x | other builds (e.g. 1.26.66 or 1.26.70) |
 |---|---|---|
 | Container size from the game's manager/model | yes | not read (no manager, model or map access) |
 | Slot bound | game's size, intersected with the block you opened | the block you opened only |
@@ -287,7 +287,7 @@ The module is also built on its own as `Sodium.levipack` for players who only wa
 - Android 9 or newer
 - 64-bit ARM device (`arm64-v8a`)
 - [LeviLauncher](https://github.com/LiteLDev/LeviLaunchroid)
-- Minecraft Bedrock **1.26.60.x** — the build the offsets and signatures were derived from. `levimod.json` also declares **1.26.66.x**: the mod loads there, and Chest Stealer degrades to its reduced mode (see above) instead of calling into a layout nobody verified. Other modules still use 1.26.60 offsets on such a build and may misbehave
+- Minecraft Bedrock **1.26.70.x** — compatibility metadata and upstream signature/offset updates target this line. Plus-specific direct-memory accesses and Android runtime behavior still need in-game validation. Container-manager offsets are verified only for **1.26.60.x**: Chest Stealer uses its reduced, layout-independent mode on 1.26.70, and Auto Armor does not use unverified container-manager hooks.
 
 ## Installation
 

@@ -927,7 +927,7 @@ struct Config {
 
 struct DebugSnapshot {
     // Version
-    std::string minecraftVersion = "1.26.60";
+    std::string minecraftVersion = "1.26.70";
 
     // Performance
     int fps = 0;
@@ -1077,7 +1077,7 @@ inline std::vector<DebugLine> buildLeftLines(const DebugSnapshot& s, const Confi
     if (cfg.showMinecraft) {
         DebugLine line;
         line.add("Minecraft ", kColorMinecraftName);
-        std::string ver = s.minecraftVersion.empty() ? "1.26.60" : s.minecraftVersion;
+        std::string ver = s.minecraftVersion.empty() ? "1.26.70" : s.minecraftVersion;
         line.add(ver + " (Bedrock)", kColorMinecraftValue);
         lines.push_back(std::move(line));
     }

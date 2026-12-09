@@ -53,7 +53,7 @@ ClientInstanceUpdateFn clientUpdateOriginal = nullptr;
 ContainerSlotSelectedFn containerSlotSelectedOriginal = nullptr;
 #endif
 
-#if !defined(BEDROCKTOOLS_TRAJECTORY_ONLY) && !defined(BEDROCKTOOLS_ITEMHIGHLIGHTER_ONLY) && !defined(BEDROCKTOOLS_AUTOBOW_ONLY) && !defined(BEDROCKTOOLS_IMMERSIVEPORTALS_ONLY) && !defined(BEDROCKTOOLS_AUTOARMOR_ONLY)
+#if !defined(BEDROCKTOOLS_TRAJECTORY_ONLY) && !defined(BEDROCKTOOLS_ITEMHIGHLIGHTER_ONLY) && !defined(BEDROCKTOOLS_AUTOBOW_ONLY) && !defined(BEDROCKTOOLS_AUTOARMOR_ONLY)
 using VersionStringFn = std::string(*)(void*);
 VersionStringFn versionOriginal = nullptr;
 std::mutex gameVersionMutex;
@@ -65,8 +65,8 @@ std::string versionDetour(void* self) {
         std::lock_guard lock(gameVersionMutex);
         if (cachedGameVersion.empty()) cachedGameVersion = version;
     }
-#if defined(BEDROCKTOOLS_BETTERF3_ONLY) || defined(BEDROCKTOOLS_CHESTSTEALER_ONLY)
-    // Those packs only read the build number; they do not rebrand the string.
+#if defined(BEDROCKTOOLS_BETTERF3_ONLY) || defined(BEDROCKTOOLS_IMMERSIVEPORTALS_ONLY) || defined(BEDROCKTOOLS_CHESTSTEALER_ONLY)
+    // These standalone packs only read the build number; they do not rebrand the string.
     return version;
 #else
     return std::string("\xC2\xA7" "b") + std::string(bedrocktools::Name) + " v" + std::string(bedrocktools::Version) + " " + "\xC2\xA7" "fby " + "\xC2\xA7" "e" + std::string(bedrocktools::Author) + " " + "\xC2\xA7" "f- " + "\xC2\xA7" "r" + version;
@@ -346,7 +346,10 @@ bool install() {
     hookSignature(SignatureId::ContainerScreenControllerDtor, reinterpret_cast<void*>(containerCloseDetour), &containerCloseOriginal);
     hookSignature(SignatureId::ChatScreenOpen, reinterpret_cast<void*>(chatOpenDetour), &chatOpenOriginal);
     hookSignature(SignatureId::ChatScreenDtor, reinterpret_cast<void*>(chatCloseDetour), &chatCloseOriginal);
-#if defined(BEDROCKTOOLS_TRAJECTORY_ONLY) || defined(BEDROCKTOOLS_IMMERSIVEPORTALS_ONLY) || defined(BEDROCKTOOLS_AUTOARMOR_ONLY)
+#if defined(BEDROCKTOOLS_IMMERSIVEPORTALS_ONLY)
+    hookSignature(SignatureId::VersionString, reinterpret_cast<void*>(versionDetour), &versionOriginal);
+    installed = tickOriginal != nullptr;
+#elif defined(BEDROCKTOOLS_TRAJECTORY_ONLY) || defined(BEDROCKTOOLS_AUTOARMOR_ONLY)
     installed = tickOriginal != nullptr;
 #elif defined(BEDROCKTOOLS_CHESTSTEALER_ONLY)
     // Chest Stealer arms itself from a block interaction, reads the local
@@ -418,7 +421,7 @@ void* clientInstance() {
 }
 
 std::string gameVersion() {
-#if !defined(BEDROCKTOOLS_TRAJECTORY_ONLY) && !defined(BEDROCKTOOLS_ITEMHIGHLIGHTER_ONLY) && !defined(BEDROCKTOOLS_AUTOBOW_ONLY) && !defined(BEDROCKTOOLS_IMMERSIVEPORTALS_ONLY) && !defined(BEDROCKTOOLS_AUTOARMOR_ONLY)
+#if !defined(BEDROCKTOOLS_TRAJECTORY_ONLY) && !defined(BEDROCKTOOLS_ITEMHIGHLIGHTER_ONLY) && !defined(BEDROCKTOOLS_AUTOBOW_ONLY) && !defined(BEDROCKTOOLS_AUTOARMOR_ONLY)
     std::lock_guard lock(gameVersionMutex);
     return cachedGameVersion;
 #else

@@ -45,6 +45,10 @@ void testVersionParsing() {
           "a three-part version leaves the revision at zero");
 
     check(parseGameBuild("v1.26.60.4").patch == 60, "a leading 'v' is ignored");
+    const GameBuild latest = parseGameBuild("v1.26.70.1 (Android)");
+    check(latest.known && latest.major == 1 && latest.minor == 26 &&
+              latest.patch == 70 && latest.revision == 1,
+          "the upstream 1.26.70 build string parses with its revision and suffix");
     check(parseGameBuild("1.26.66.2 (Android)").patch == 66, "a trailing suffix is ignored");
     check(parseGameBuild("Minecraft 1.26.66.2").patch == 66, "a leading word is ignored");
 
@@ -66,6 +70,8 @@ void testTrustedBuilds() {
           "a hotfix revision of that build is trusted too");
     check(!containerAbiTrustedFor(parseGameBuild("1.26.66.2")),
           "1.26.66 is NOT trusted (its layout was never read)");
+    check(!containerAbiTrustedFor(parseGameBuild("1.26.70.1")),
+          "1.26.70 signature support does not imply verified container ABI");
     check(!containerAbiTrustedFor(parseGameBuild("1.26.50.4")),
           "an older patch line is not trusted either");
     check(!containerAbiTrustedFor(parseGameBuild("1.27.60.1")),

@@ -3,6 +3,7 @@
 #include <bedrocktools/Api.hpp>
 #include <bedrocktools/memory/Signatures.hpp>
 #include <bedrocktools/sdk/Functions.hpp>
+#include <bedrocktools/sdk/GameBuild.hpp>
 #include <bedrocktools/sdk/Memory.hpp>
 #include <bedrocktools/sdk/Offsets.hpp>
 #include <bedrocktools/sdk/render/LevelRenderer.hpp>
@@ -18,8 +19,24 @@ public:
         return api::compatible(runtime) && runtime->clientInstance ? runtime->clientInstance() : nullptr;
     }
 
-    BlockSource* region() { return virtualCall<BlockSource*>(this, offsets::VTable::ClientInstance_getRegion); }
-    void* minecraftGame() { return virtualCall<void*>(this, offsets::VTable::ClientInstanceGetMinecraftGame); }
+    BlockSource* region() {
+        using Function = BlockSource* (*)(ClientInstance*);
+        const auto address = memory::resolve(memory::SignatureId::ClientInstanceGetRegion);
+        if (address) return reinterpret_cast<Function>(address)(this);
+        return containerAbiTrusted()
+            ? virtualCall<BlockSource*>(this, offsets::VTable::ClientInstance_getRegion)
+            : nullptr;
+    }
+
+    void* minecraftGame() {
+        using Function = void* (*)(ClientInstance*);
+        const auto address = memory::resolve(memory::SignatureId::ClientInstanceGetMinecraftGame);
+        if (address) return reinterpret_cast<Function>(address)(this);
+        return containerAbiTrusted()
+            ? virtualCall<void*>(this, offsets::VTable::ClientInstanceGetMinecraftGame)
+            : nullptr;
+    }
+
     LevelRenderer* levelRenderer() { return field<LevelRenderer*>(this, offsets::ClientInstance::mLevelRenderer); }
 
     Player* localPlayer(const api::ApiV1* runtime = nullptr) {

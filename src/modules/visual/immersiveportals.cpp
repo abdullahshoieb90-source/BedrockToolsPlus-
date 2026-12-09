@@ -508,14 +508,6 @@ void** readVtable(const void* object) noexcept {
     return vtable;
 }
 
-void* readVtableSlot(const void* object, std::size_t slot) noexcept {
-    void** vtable = readVtable(object);
-    if (!vtable) return nullptr;
-    void* fn = nullptr;
-    if (!readValue(vtable + slot, fn) || !isValidPtr(fn)) return nullptr;
-    return fn;
-}
-
 std::uintptr_t resolveAdrp(std::uint32_t* instructions,
                            std::size_t count,
                            std::uint32_t targetRegister) {
@@ -784,7 +776,6 @@ void scanAndRebuildPortalsOnServerTick(void* serverPlayer) {
 
     void* srcRegion = nullptr;
     if (!readField(srcDimPtr, off::Dimension::mBlockSource, srcRegion) || !isAlignedPtr(srcRegion)) return;
-    if (!readVtableSlot(srcRegion, off::VTable::BlockSource_getDimensionId)) return;
 
     IP_SET_SERVER_STEP("tick_dim_id");
     auto* srcBlockSource = reinterpret_cast<bedrocktools::sdk::BlockSource*>(srcRegion);

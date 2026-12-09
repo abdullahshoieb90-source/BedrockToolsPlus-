@@ -87,9 +87,9 @@ int main() {
     put(screen, fake_render::kColorHolderOffset, holderPtr);
     put(screen, fake_render::kOldColorHolderOffset, oldSlotPtr);
     put(renderer, off::LevelRenderer::mLevelRendererPlayer, cameraPtr);
-    // A populated game-owned selection material at the 1.26.60 offset.
+    // A populated game-owned selection material at the upstream 1.26.70 offset.
     void* fakeMaterial = &tessellator;
-    put(camera, 0x10A0, fakeMaterial);
+    put(camera, 0x1030, fakeMaterial);
 
     WingsModule module;
     module.enabled = true;
@@ -123,8 +123,8 @@ int main() {
               "wing vertex colors are not multiplied by a stale black tint");
         check(holder.rgba == prior && holder.dirty == 1 && legacyUntouched,
               "wings restore the prior tint and leave the old offset untouched");
-        check(drawnMaterial == camera.data() + 0x10A0,
-              "wings use the corrected embedded-material fallback");
+        check(drawnMaterial == camera.data() + 0x1030,
+              "wings use the 1.26.70 embedded-material fallback");
         gpu.upload(holder);
         check(gpu.rgba == prior, "the next game draw receives its original tint");
     }
