@@ -29,7 +29,7 @@ target("BedrockToolsPlus")
     set_languages("c++20")
     set_strip("all")
     add_files("src/main.cpp", "src/core/**.cpp", "src/config/*.cpp", "src/launcher/*.cpp", "src/modules/**.cpp")
-    -- These modules are shipped only in their own standalone libraries.
+    -- Standalone-only modules and unshipped features are omitted from the main pack.
     remove_files(
         "src/modules/misc/autoarmor.cpp",
         "src/modules/visual/trajectory.cpp",
@@ -37,7 +37,10 @@ target("BedrockToolsPlus")
         "src/modules/visual/immersiveportals.cpp",
         "src/modules/hud/betterf3.cpp",
         "src/modules/player/cheststealer.cpp",
-        "src/modules/misc/autobow.cpp"
+        "src/modules/misc/autobow.cpp",
+        "src/modules/player/aimassist.cpp",
+        "src/modules/performance/sodium.cpp",
+        "src/modules/visual/physicscape.cpp"
     )
     add_includedirs("include", {public = true})
     add_includedirs("src", "third_party")
@@ -201,6 +204,7 @@ target("BetterF3")
         "src/main.cpp",
         "src/core/Runtime.cpp",
         "src/core/GameHooks.cpp",
+        "src/core/GameBuild.cpp",
         "src/core/events/Events.cpp",
         "src/core/memory/Signatures.cpp",
         "src/config/ConfigManager.cpp",
@@ -262,6 +266,7 @@ target("ImmersivePortals")
         "src/main.cpp",
         "src/core/Runtime.cpp",
         "src/core/GameHooks.cpp",
+        "src/core/GameBuild.cpp",
         "src/core/events/Events.cpp",
         "src/core/memory/Signatures.cpp",
         "src/config/ConfigManager.cpp",

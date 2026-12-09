@@ -59,6 +59,8 @@ class AimAssistColabTest(unittest.TestCase):
         self.assertIn("verify_aimassist_signatures.py", joined)
         self.assertIn("libminecraftpe.so", joined)
         self.assertIn("AimAssist_Verification", joined)
+        module = load_script()
+        self.assertIn(f'REQUIRED_VERSION = "{module.SCRIPT_VERSION}"', joined)
         # Every code cell must at least parse (google.colab is only
         # importable inside Colab itself, so this is a syntax check).
         for i, cell in enumerate(nb["cells"]):

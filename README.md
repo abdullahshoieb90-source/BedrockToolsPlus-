@@ -2,7 +2,7 @@
 
 ## Upstream synchronization
 
-Compatibility signatures, SDK offsets, and interaction-hook ABI are updated from [QYCottage/BedrockTools](https://github.com/QYCottage/BedrockTools) at `3de9a7d641c8222a9bf536d828449a27b58cd20a` (v1.5.8, Minecraft Bedrock `1.26.60.X`). The shader-color and selection-material offsets also incorporate the upstream 1.26.60 rendering fix from `c5bf5347fc8d`. Upstream modules and their overlay bridge are not included; Plus modules can be extended independently. Plus branding, resources, configuration migration, and build optimizations are retained. The upstream MIT notice is preserved in `LICENSE.upstream`; the Plus license remains in `LICENSE`.
+Signature patterns and the SDK offsets used by modules retained in Plus are synchronized with [QYCottage/BedrockTools](https://github.com/QYCottage/BedrockTools) at `6994a1f161b5b624ef55388ec1f782e0d5a1817b` (v1.5.15, Minecraft Bedrock `1.26.70.X`). These are upstream-published values, not independently verified against a local 26.70 game binary; offsets for upstream-only modules are not imported. Plus-specific layouts and interaction hooks remain independent. Container-manager offsets and vtable slots are verified only for `1.26.60.X`, so the 26.70 ABI gate stays closed. Upstream modules and their overlay bridge are not included; Plus branding, resources, configuration migration, and build optimizations are retained. The upstream MIT notice is preserved in `LICENSE.upstream`; the Plus license remains in `LICENSE`.
 
 Android builds are provided by the build workflow; host tests do not validate offsets or hooks against a running game.
 
@@ -29,9 +29,6 @@ The source is public so people can study how a real LeviLauncher mod is structur
 
 **Misc:** Hit Sound, CommentKey, Command Hotkey
 
-**Combat:** Aim Assist
-
-**Performance:** Sodium
 
 ### Standalone packs
 
@@ -47,10 +44,11 @@ Some modules are not part of `BedrockToolsPlus.levipack` at all: they are built 
 | `ItemHighlighter.levipack` | Item Highlighter |
 | `ImmersivePortals.levipack` | Immersive Portals |
 | `AimAssist.levipack` | Aim Assist |
+| `Sodium.levipack` | Sodium |
 
 A standalone pack carries only the hooks its own module needs, keeps its settings in its own `config.json` (for example `/sdcard/games/ChestStealer/config.json`), and shows up as its own entry in the launcher's mod list — it does not add anything to the BedrockToolsPlus menu.
 
-`Sodium.levipack` and `AimAssist.levipack` are built the same way, with one difference: Sodium and Aim Assist are also modules of `BedrockToolsPlus.levipack`, so those packs are the same modules for players who only want that one.
+`AimAssist.levipack` and `Sodium.levipack` are standalone-only: neither is registered in the `BedrockToolsPlus.levipack` menu or compiled into its library. Each has its own configuration file.
 
 ### On-screen buttons
 
@@ -192,9 +190,9 @@ Shipped as its own `ChestStealer.levipack` (entry `libChestStealer.so`); it is n
 
 Field offsets and vtable slot numbers are read out of one specific `libminecraftpe.so`. On another build the same number points at something else — and while *reading* a wrong offset only gives a wrong value, *calling* a wrong vtable slot jumps into whatever sits there and takes the game down. Chest Stealer therefore checks which build is running (`include/bedrocktools/sdk/GameBuild.hpp`) and only uses the layout-derived paths on a build whose layout was actually read, currently **1.26.60.x**. Every deduced code pointer is additionally required to be an executable address inside the game library before it is called.
 
-On any other build — including **1.26.66** — the module runs in a reduced mode instead of guessing:
+On any other build — including **1.26.66** and **1.26.70** — the module runs in a reduced mode instead of guessing:
 
-| | 1.26.60.x | other builds (e.g. 1.26.66) |
+| | 1.26.60.x | other builds (e.g. 1.26.66 or 1.26.70) |
 |---|---|---|
 | Container size from the game's manager/model | yes | not read (no manager, model or map access) |
 | Slot bound | game's size, intersected with the block you opened | the block you opened only |
@@ -271,13 +269,13 @@ The decision rules, the selection order and the ledger are covered on the host b
 
 ## Aim Assist
 
-Aim Assist gently pulls the crosshair toward the best nearby player or mob inside a cone around where you are already looking — widenable all the way to a full 360-degree circle — a partial correction, not a lock-on. Each frame it applies only **Strength** (default 0.35) of the remaining angle through the same `applyTurnDelta` path Auto Bow uses, frame-rate independently and capped at 20 degrees per tick. The applied turn is velocity- and acceleration-smoothed: a jerk-limited (S-curve) ramp with a braking curve into the target, where the acceleration and jerk limits grow with Strength — so even Strength 1.0 eases up to speed and settles smoothly over a few frames instead of snapping. It is in the main pack and as the standalone `AimAssist.levipack` (config at `/sdcard/games/AimAssist/config.json`, with the usual floating keycap).
+Aim Assist gently pulls the crosshair toward the best nearby player or mob inside a cone around where you are already looking — widenable all the way to a full 360-degree circle — a partial correction, not a lock-on. Each frame it applies only **Strength** (default 0.35) of the remaining angle through the same `applyTurnDelta` path Auto Bow uses, frame-rate independently and capped at 20 degrees per tick. The applied turn is velocity- and acceleration-smoothed: a jerk-limited (S-curve) ramp with a braking curve into the target, where the acceleration and jerk limits grow with Strength — so even Strength 1.0 eases up to speed and settles smoothly over a few frames instead of snapping. It is available only as the standalone `AimAssist.levipack`, not in the `BedrockToolsPlus.levipack` menu (config at `/sdcard/games/AimAssist/config.json`, with the usual floating keycap).
 
 - **Target Mode / Priority / Aim Point** pick who it helps with and where on their box: players, mobs or both; nearest to the crosshair or nearest in distance; head, body or feet. The current target is sticky, so the assist does not flicker between two equally close targets.
 - **Range** (default 6 blocks, 2-32) and **FOV Angle** (default 30 degrees, 5-360) bound where it engages; at 180 degrees or more the cone includes targets beside and behind you, and 360 is a full circle (Crosshair priority still prefers targets ahead). **Require Line Of Sight** and **Ignore Invisible** filter blocked and hidden targets, and a 0.25-degree deadzone stops jitter once converged.
 - **Activation** decides when: **Always**, **While Attacking** (for 0.3 s after a swing), or **While Holding Attack** (primary mouse button held). Turning off **Assist Pitch** leaves the vertical aim entirely to you, and **Predict Movement** adds a one-tick lead on a strafing target.
 - Do not run it together with Auto Bow on the same target: Auto Bow fully locks while a bow is drawn (with gravity compensation), and both would steer the camera. Aim Assist's short default range keeps it out of a distant bow fight.
-- The eleven signatures it needs are the same pattern table the rest of the mod uses (verified on 1.26.60.X, and confirmed as unique hits on the maintainer's 342 MB library, SHA-256 `3c24bf3a…`, on 2026-12-08 — `LocalPlayerApplyTurnDelta` sits at the same `0xAF60400` the 1.26.60.X disassembly documented). `scripts/verify_aimassist_signatures.py` checks them against a real `libminecraftpe.so`, and `tools/aimassist_colab_verify.ipynb` runs that check in Colab against the library on Drive; see `docs/aimassist-ar.md`.
+- The eleven signatures it needs come from the shared pattern table. `scripts/verify_aimassist_signatures.py` and `tools/aimassist_colab_verify.ipynb` check whether they occur in a supplied `libminecraftpe.so`; a match is not proof of ABI correctness or in-game behavior. The saved 2026-12-08 result in `docs/aimassist-ar.md` is historical evidence for the earlier 1.26.60.X pattern set, not validation of this branch's 1.26.70.X-updated table, which has not been checked against a local 1.26.70 binary.
 
 ## Sodium
 
@@ -293,14 +291,14 @@ The **Sodium** module is a native performance module: it removes draw calls the 
 
 Every option fails safe: the local player, anything within 3 blocks of the camera, an actor or camera the module cannot read, and a missing signature are all left to the game. **Occlusion Culling** samples points on the actor's box, so an actor visible only through a very narrow gap can be hidden; keep it off if you notice that.
 
-The module is also built on its own as `Sodium.levipack` for players who only want this one; it is the same module with its own `/sdcard/games/Sodium/config.json`.
+Sodium is shipped only as the standalone `Sodium.levipack`, not in the `BedrockToolsPlus.levipack` menu; it uses `/sdcard/games/Sodium/config.json`.
 
 ## System Requirements
 
 - Android 9 or newer
 - 64-bit ARM device (`arm64-v8a`)
 - [LeviLauncher](https://github.com/LiteLDev/LeviLaunchroid)
-- Minecraft Bedrock **1.26.60.x** — the build the offsets and signatures were derived from. `levimod.json` also declares **1.26.66.x**: the mod loads there, and Chest Stealer degrades to its reduced mode (see above) instead of calling into a layout nobody verified. Other modules still use 1.26.60 offsets on such a build and may misbehave
+- Minecraft Bedrock **1.26.70.x** — compatibility metadata and upstream signature/offset updates target this line. Plus-specific direct-memory accesses and Android runtime behavior still need in-game validation. Container-manager offsets are verified only for **1.26.60.x**: Chest Stealer uses its reduced, layout-independent mode on 1.26.70, and Auto Armor does not use unverified container-manager hooks.
 
 ## Installation
 

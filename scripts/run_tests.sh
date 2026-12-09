@@ -48,9 +48,16 @@ for source in "${root}"/tests/*_test.cpp; do
             extra+=(-I "${root}/tests/fakejson" -pthread)
             extra_srcs+=("${root}/src/modules/misc/autofishing.cpp")
             ;;
-        paperdoll_test|trajectory_test|itemhighlighter_test|betterf3_test|chest_diagnostics_test)
+        paperdoll_test|trajectory_test|itemhighlighter_test|chest_diagnostics_test)
             extra+=(-I "${root}/tests/fakepl" -I "${root}/tests/fakejson")
             extra_srcs+=("${root}/src/core/events/Events.cpp")
+            ;;
+        betterf3_test)
+            # BetterF3 uses ClientInstance/BlockSource accessors whose
+            # layout-derived fallback calls the shared game-build ABI gate.
+            extra+=(-I "${root}/tests/fakepl" -I "${root}/tests/fakejson")
+            extra_srcs+=("${root}/src/core/events/Events.cpp"
+                         "${root}/src/core/GameBuild.cpp")
             ;;
         overlaytoggle_test|autobow_test|aimassist_test)
             # Also links the launcher overlay bridge the on-screen keycap
@@ -78,10 +85,17 @@ for source in "${root}"/tests/*_test.cpp; do
                          "${root}/src/core/ArmorLedger.cpp"
                          "${root}/src/launcher/ExternalButtonRefresh.cpp")
             ;;
-        blockoutline_test|immersiveportals_test)
+        blockoutline_test)
             # Includes the production renderer with host substitutes for the
             # preloader hook API and the small JSON surface used by configs.
             extra+=(-I "${root}/tests/fakepl" -I "${root}/tests/fakejson")
+            ;;
+        immersiveportals_test)
+            # The module's dimensionId fallback is gated by the shared build
+            # check; the test stubs the game version and exercises the verified
+            # 1.26.60 vtable fixture.
+            extra+=(-I "${root}/tests/fakepl" -I "${root}/tests/fakejson")
+            extra_srcs+=("${root}/src/core/GameBuild.cpp")
             ;;
         commandhotkey_test)
             if [ -n "${preloader_inc}" ] && [ -d "${preloader_inc}" ] &&

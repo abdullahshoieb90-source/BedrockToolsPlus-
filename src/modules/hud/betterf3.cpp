@@ -1011,7 +1011,7 @@ void handleLocalPlayerTick(const bedrocktools::events::LocalPlayerTickEvent& ev)
 
     b3::DebugSnapshot snap{};
     snap.minecraftVersion = bedrocktools::core::gamehooks::gameVersion();
-    if (snap.minecraftVersion.empty()) snap.minecraftVersion = "1.26.60";
+    if (snap.minecraftVersion.empty()) snap.minecraftVersion = "1.26.70";
 
     // Position & velocity:
     //   X/Z come directly from StateVectorComponent::mPosition (fallback AABB center).
@@ -1734,7 +1734,7 @@ void BetterF3Module::onFrame() {
             refreshSystemStatsLocked(mSnapshot);
             if (mSnapshot.minecraftVersion.empty()) {
                 mSnapshot.minecraftVersion = bedrocktools::core::gamehooks::gameVersion();
-                if (mSnapshot.minecraftVersion.empty()) mSnapshot.minecraftVersion = "1.26.60";
+                if (mSnapshot.minecraftVersion.empty()) mSnapshot.minecraftVersion = "1.26.70";
             }
             if (mSnapshot.displayWidth <= 0 || mSnapshot.displayHeight <= 0) {
                 mSnapshot.displayWidth = static_cast<int>(std::lround(surfW));

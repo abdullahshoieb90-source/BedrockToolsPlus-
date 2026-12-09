@@ -26,6 +26,7 @@ inline constexpr std::size_t mUsage = 0x10;
 inline constexpr std::size_t mBytesOffset = 0x18;     // mce::Blob::mBlob (pixel pointer)
 inline constexpr std::size_t mBlobDeleterOffset = 0x20; // mce::Blob deleter function (void(*)(unsigned char*))
 inline constexpr std::size_t mBlobSizeOffset = 0x28;  // mce::Blob::mSize (pixel buffer byte count)
+inline constexpr std::size_t mBytesSize = 0x28;        // 26.70 SDK alias for mBlobSizeOffset
 inline constexpr std::size_t Size = 0x30;
 }
 
@@ -68,12 +69,12 @@ inline constexpr std::size_t mObject = 0;
 //   mOverridesPlayerAppearance       445
 namespace SerializedSkinImpl {
 inline constexpr std::size_t mDefaultGeometryName = 96;
-inline constexpr std::size_t mSkinImage = 120;
+inline constexpr std::size_t mSkinImage = 0x60;
 inline constexpr std::size_t mCapeImage = 168;
-inline constexpr std::size_t mSkinAnimatedImages = 216;
+inline constexpr std::size_t mSkinAnimatedImages = 0xC0;
 inline constexpr std::size_t mGeometryData = 240;
 inline constexpr std::size_t mCapeId = 336;
-inline constexpr std::size_t mIsPersona = 442;
+inline constexpr std::size_t mIsPersona = 0x1A2;
 inline constexpr std::size_t mIsPersonaCapeOnClassicSkin = 443;
 }
 

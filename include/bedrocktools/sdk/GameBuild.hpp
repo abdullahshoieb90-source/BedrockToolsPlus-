@@ -52,13 +52,13 @@ inline constexpr VerifiedBuild kContainerAbiVerifiedBuilds[] = {
 };
 
 // Parses the version the game reports. Accepts the shapes it is seen in:
-// "1.26.60", "1.26.60.4", "v1.26.66.2", "1.26.66.2 (Android)" and a string
+// "1.26.60", "1.26.60.4", "v1.26.70.1", "1.26.70.1 (Android)" and a string
 // the mod's own version detour has prefixed with formatting codes.
 inline GameBuild parseGameBuild(std::string_view text) {
     GameBuild build;
 
     // Find the first digit run that is followed by '.' and another digit, so a
-    // prefix such as "BedrockToolsPlus v1.5.9 - 1.26.66.2" cannot be mistaken
+    // prefix such as "BedrockToolsPlus v1.5.10 - 1.26.70.1" cannot be mistaken
     // for the game version... the first such run wins, so callers must not
     // prepend their own version. The runtime passes the game's own string.
     std::size_t index = 0;

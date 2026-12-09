@@ -6,8 +6,8 @@
 namespace bedrocktools::sdk::offsets {
 
 namespace Player {
-inline constexpr std::size_t mName = 0xB28;
-inline constexpr std::size_t mSkin = 0xA18;
+inline constexpr std::size_t mName = 0xB40;
+inline constexpr std::size_t mSkin = 0xA30;
 // Player-owned GameMode pointer on the supported 1.26.60 client (verified from
 // Player::getGameMode @ 0x1020A1F8, Player::setPlayerGameType @ 0x101ED5F4,
 // and Player::~Player @ 0x101EE1C0). Older positions are kept as candidates for
@@ -33,15 +33,15 @@ inline constexpr std::size_t mCurrentValue = 0x8;
 namespace Actor {
 inline constexpr std::size_t mEntityContext = 0x8;
 inline constexpr std::size_t mEntityData = 0x140;
-inline constexpr std::size_t mStateVectorComponent = 0x228;
-inline constexpr std::size_t mActorRotationComponent = 0x238;
+inline constexpr std::size_t mStateVectorComponent = 0x230;
+inline constexpr std::size_t mActorRotationComponent = 0x240;
 inline constexpr std::size_t mLevel = 0x1F0;
 inline constexpr std::size_t mDimension = 0x1E0;
 inline constexpr std::size_t mHurtTime = 0x1B4;
-inline constexpr std::size_t mCategories = 0x220;
+inline constexpr std::size_t mCategories = 0x228;
 inline constexpr std::size_t mRemoved = 0x269;
 inline constexpr std::size_t mNameTagHash = 0x1A0;
-inline constexpr std::size_t mFilteredNameTag = 0x2E0;
+inline constexpr std::size_t mFilteredNameTag = 0x2F0;
 }
 
 // The component pointed to by Actor::mStateVectorComponent. Its first member
@@ -93,8 +93,9 @@ inline constexpr int AlwaysShowName = 15;
 namespace DataItem {
 inline constexpr std::size_t mType = 0x8;
 inline constexpr std::size_t mId = 0xA;
-// +0xC is the dirty/header field; the payload starts at +0x10.
-inline constexpr std::size_t mValue = 0x10;
+// Matches the upstream 26.70 SDK; Plus has no local consumer that verifies
+// this payload offset against a game binary.
+inline constexpr std::size_t mValue = 0xC;
 inline constexpr std::size_t mMinimumSize = 0x18;
 inline constexpr std::uint8_t ByteType = 0;
 inline constexpr std::uint8_t ShortType = 1;
@@ -111,8 +112,8 @@ inline constexpr std::size_t mAABB = 0;
 }
 
 namespace Level {
-inline constexpr std::size_t mActorManager = 0x478;
-inline constexpr std::size_t mHitResultWrapper = 0x1D0;
+inline constexpr std::size_t mActorManager = 0x470;
+inline constexpr std::size_t mHitResultWrapper = 0x1C8;
 inline constexpr std::size_t mPortalForcer = 0x180;
 }
 

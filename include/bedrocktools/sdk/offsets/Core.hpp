@@ -69,8 +69,8 @@ inline constexpr std::size_t ClientInstanceGetGuiScale = 210;
 }
 
 namespace ClientInstance {
-inline constexpr std::size_t mGuiData = 0x648;
-inline constexpr std::size_t mLevelRenderer = 0x1B8;
+inline constexpr std::size_t mGuiData = 0x658;
+inline constexpr std::size_t mLevelRenderer = 0x1D0;
 }
 
 }
