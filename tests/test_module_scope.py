@@ -27,12 +27,11 @@ class ModuleScopeTest(unittest.TestCase):
             return re.findall(r"registry\.emplace<(\w+)>\(\)", result.stdout)
 
         plus = [
-            "HitSoundModule", "EffectDisplayModule", "HitboxModule", "AimAssistModule",
+            "HitSoundModule", "EffectDisplayModule", "HitboxModule",
             "BlockOutlineModule", "CommentKey", "CommandHotkeyModule",
             "CrosshairModule", "WingsModule", "InventoryHudModule",
             "ArmorModule", "PaperDollModule", "JumpCircleModule",
-            "DamageCircleModule", "HitRangeModule", "PhysicsCapeModule",
-            "SodiumModule",
+            "DamageCircleModule", "HitRangeModule",
         ]
         self.assertEqual(registered(), plus)
         diagnostics = registered("BEDROCKTOOLS_CHEST_DIAGNOSTICS")
@@ -58,7 +57,7 @@ class ModuleScopeTest(unittest.TestCase):
         removed = re.search(r'remove_files\((.*?)\)', plus, re.S)
         self.assertIsNotNone(removed)
         removed_files = set(re.findall(r'"(src/modules/[^"]+\.cpp)"', removed.group(1)))
-        # These modules exist only in their own standalone libraries.
+        # These standalone modules and Physics Cape are omitted from the main pack.
         excluded = {
             "TrajectoryPreview": "src/modules/visual/trajectory.cpp",
             "ItemHighlighter": "src/modules/visual/itemhighlighter.cpp",
@@ -67,19 +66,15 @@ class ModuleScopeTest(unittest.TestCase):
             "AutoArmor": "src/modules/misc/autoarmor.cpp",
             "ChestStealer": "src/modules/player/cheststealer.cpp",
             "AutoBow": "src/modules/misc/autobow.cpp",
+            "AimAssist": "src/modules/player/aimassist.cpp",
+            "Sodium": "src/modules/performance/sodium.cpp",
+            "PhysicsCape": "src/modules/visual/physicscape.cpp",
         }
         self.assertEqual(removed_files, set(excluded.values()))
-        # Sodium is both a Plus module and a standalone pack, so it stays in
-        # the Plus target and is compiled again by the Sodium target.
-        standalone = dict(
-            excluded,
-            Sodium="src/modules/performance/sodium.cpp",
-            AimAssist="src/modules/player/aimassist.cpp",
-        )
-        self.assertNotIn(standalone["Sodium"], removed_files)
-        # Aim Assist is both a Plus module and a standalone pack (like
-        # Sodium), so it stays in the Plus target as well.
-        self.assertNotIn(standalone["AimAssist"], removed_files)
+        # Aim Assist and Sodium stay available in their own standalone packs.
+        standalone = {name: path for name, path in excluded.items() if name != "PhysicsCape"}
+        self.assertIn(standalone["Sodium"], removed_files)
+        self.assertIn(standalone["AimAssist"], removed_files)
         self.assertIn('"src/modules/**.cpp"', plus)
         workflow = (ROOT / ".github/workflows/build.yml").read_text()
         for target, path in standalone.items():
@@ -94,7 +89,7 @@ class ModuleScopeTest(unittest.TestCase):
         self.assertIn('"EGL"', sodium)
 
     def test_module_sources_remain_in_repository(self):
-        # Standalone implementations stay in the repository, not the Plus target.
+        # Source implementations remain available even when omitted from the main target.
         actual = {
             str(p.relative_to(ROOT / "src/modules"))
             for p in (ROOT / "src/modules").rglob("*.cpp")

@@ -29,9 +29,6 @@ The source is public so people can study how a real LeviLauncher mod is structur
 
 **Misc:** Hit Sound, CommentKey, Command Hotkey
 
-**Combat:** Aim Assist
-
-**Performance:** Sodium
 
 ### Standalone packs
 
@@ -47,10 +44,11 @@ Some modules are not part of `BedrockToolsPlus.levipack` at all: they are built 
 | `ItemHighlighter.levipack` | Item Highlighter |
 | `ImmersivePortals.levipack` | Immersive Portals |
 | `AimAssist.levipack` | Aim Assist |
+| `Sodium.levipack` | Sodium |
 
 A standalone pack carries only the hooks its own module needs, keeps its settings in its own `config.json` (for example `/sdcard/games/ChestStealer/config.json`), and shows up as its own entry in the launcher's mod list — it does not add anything to the BedrockToolsPlus menu.
 
-`Sodium.levipack` and `AimAssist.levipack` are built the same way, with one difference: Sodium and Aim Assist are also modules of `BedrockToolsPlus.levipack`, so those packs are the same modules for players who only want that one.
+`AimAssist.levipack` and `Sodium.levipack` are standalone-only: neither is registered in the `BedrockToolsPlus.levipack` menu or compiled into its library. Each has its own configuration file.
 
 ### On-screen buttons
 
@@ -271,7 +269,7 @@ The decision rules, the selection order and the ledger are covered on the host b
 
 ## Aim Assist
 
-Aim Assist gently pulls the crosshair toward the best nearby player or mob inside a cone around where you are already looking — widenable all the way to a full 360-degree circle — a partial correction, not a lock-on. Each frame it applies only **Strength** (default 0.35) of the remaining angle through the same `applyTurnDelta` path Auto Bow uses, frame-rate independently and capped at 20 degrees per tick. The applied turn is velocity- and acceleration-smoothed: a jerk-limited (S-curve) ramp with a braking curve into the target, where the acceleration and jerk limits grow with Strength — so even Strength 1.0 eases up to speed and settles smoothly over a few frames instead of snapping. It is in the main pack and as the standalone `AimAssist.levipack` (config at `/sdcard/games/AimAssist/config.json`, with the usual floating keycap).
+Aim Assist gently pulls the crosshair toward the best nearby player or mob inside a cone around where you are already looking — widenable all the way to a full 360-degree circle — a partial correction, not a lock-on. Each frame it applies only **Strength** (default 0.35) of the remaining angle through the same `applyTurnDelta` path Auto Bow uses, frame-rate independently and capped at 20 degrees per tick. The applied turn is velocity- and acceleration-smoothed: a jerk-limited (S-curve) ramp with a braking curve into the target, where the acceleration and jerk limits grow with Strength — so even Strength 1.0 eases up to speed and settles smoothly over a few frames instead of snapping. It is available only as the standalone `AimAssist.levipack`, not in the `BedrockToolsPlus.levipack` menu (config at `/sdcard/games/AimAssist/config.json`, with the usual floating keycap).
 
 - **Target Mode / Priority / Aim Point** pick who it helps with and where on their box: players, mobs or both; nearest to the crosshair or nearest in distance; head, body or feet. The current target is sticky, so the assist does not flicker between two equally close targets.
 - **Range** (default 6 blocks, 2-32) and **FOV Angle** (default 30 degrees, 5-360) bound where it engages; at 180 degrees or more the cone includes targets beside and behind you, and 360 is a full circle (Crosshair priority still prefers targets ahead). **Require Line Of Sight** and **Ignore Invisible** filter blocked and hidden targets, and a 0.25-degree deadzone stops jitter once converged.
@@ -293,7 +291,7 @@ The **Sodium** module is a native performance module: it removes draw calls the 
 
 Every option fails safe: the local player, anything within 3 blocks of the camera, an actor or camera the module cannot read, and a missing signature are all left to the game. **Occlusion Culling** samples points on the actor's box, so an actor visible only through a very narrow gap can be hidden; keep it off if you notice that.
 
-The module is also built on its own as `Sodium.levipack` for players who only want this one; it is the same module with its own `/sdcard/games/Sodium/config.json`.
+Sodium is shipped only as the standalone `Sodium.levipack`, not in the `BedrockToolsPlus.levipack` menu; it uses `/sdcard/games/Sodium/config.json`.
 
 ## System Requirements
 

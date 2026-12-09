@@ -27,12 +27,10 @@
 #include "misc/hitsound.hpp"
 #include "hud/effectdisplay.hpp"
 #include "visual/hitbox.hpp"
-#include "player/aimassist.hpp"
 #include "visual/blockoutline.hpp"
 #include "visual/jumpcircle.hpp"
 #include "visual/damagecircle.hpp"
 #include "visual/hitrange.hpp"
-#include "visual/physicscape.hpp"
 #include "misc/commentkey.hpp"
 #include "misc/commandhotkey.hpp"
 #ifdef BEDROCKTOOLS_CHEST_DIAGNOSTICS
@@ -44,7 +42,7 @@
 #include "hud/armorhud.hpp"
 #include "hud/paperdoll.hpp"
 #endif
-#if !defined(BEDROCKTOOLS_TRAJECTORY_ONLY) && !defined(BEDROCKTOOLS_ITEMHIGHLIGHTER_ONLY) && !defined(BEDROCKTOOLS_AUTOBOW_ONLY) && !defined(BEDROCKTOOLS_BETTERF3_ONLY) && !defined(BEDROCKTOOLS_IMMERSIVEPORTALS_ONLY) && !defined(BEDROCKTOOLS_AUTOARMOR_ONLY) && !defined(BEDROCKTOOLS_CHESTSTEALER_ONLY) && !defined(BEDROCKTOOLS_AIMASSIST_ONLY)
+#if defined(BEDROCKTOOLS_SODIUM_ONLY)
 #include "performance/sodium.hpp"
 #endif
 
@@ -106,7 +104,6 @@ void registerAllModules() {
     registry.emplace<HitSoundModule>();
     registry.emplace<EffectDisplayModule>();
     registry.emplace<HitboxModule>();
-    registry.emplace<AimAssistModule>();
     registry.emplace<BlockOutlineModule>();
     registry.emplace<CommentKey>();
     registry.emplace<CommandHotkeyModule>();
@@ -118,8 +115,6 @@ void registerAllModules() {
     registry.emplace<JumpCircleModule>();
     registry.emplace<DamageCircleModule>();
     registry.emplace<HitRangeModule>();
-    registry.emplace<PhysicsCapeModule>();
-    registry.emplace<SodiumModule>();
 #ifdef BEDROCKTOOLS_CHEST_DIAGNOSTICS
     registry.emplace<ChestDiagnosticsModule>();
 #endif
