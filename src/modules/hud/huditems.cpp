@@ -8,6 +8,13 @@
 #include <pl/ModMenu.hpp>
 #include <pl/memory/Vtable.hpp>
 
+#if defined(__ANDROID__)
+#include <android/log.h>
+#define HUDITEMS_LOG(...) __android_log_print(ANDROID_LOG_INFO, "BedrockToolsPlusHUD", __VA_ARGS__)
+#else
+#define HUDITEMS_LOG(...) ((void)0)
+#endif
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -124,6 +131,10 @@ T read(const void* object, std::size_t offset) {
 }
 
 void hudCameraRendererDetour(void* self, void* context, void* client, void* value, int pass) {
+    static std::atomic_bool reportedFirstPass{false};
+    if (!reportedFirstPass.exchange(true, std::memory_order_relaxed)) {
+        HUDITEMS_LOG("HudCameraRenderer detour reached (context=%p client=%p)", context, client);
+    }
     if (hudCameraRendererOriginal) hudCameraRendererOriginal(self, context, client, value, pass);
     std::array<ListenerEntry, MaxListeners> snapshot{};
     std::size_t count = 0;
@@ -143,17 +154,33 @@ void installHook() {
     // render listener installed.
     std::uintptr_t hudRenderer = bedrocktools::memory::resolve(
         bedrocktools::memory::SignatureId::HudCameraRendererRender);
+    const bool usedSignature = hudRenderer != 0;
     if (!hudRenderer) {
         hudRenderer = pl::memory::resolveVtableFunction(
             "17HudCameraRenderer",
             offsets::VTable::HudCameraRendererRender,
             MinecraftLibrary);
     }
-    if (!hudRenderer) return;
+    if (!hudRenderer) {
+        static std::atomic_bool reportedMissingTarget{false};
+        if (!reportedMissingTarget.exchange(true, std::memory_order_relaxed)) {
+            HUDITEMS_LOG("HudCameraRenderer target unresolved (signature and RTTI lookup both returned null)");
+        }
+        return;
+    }
     hudRendererHook = bedrocktools::hooks::install(
         reinterpret_cast<void*>(hudRenderer),
         reinterpret_cast<void*>(hudCameraRendererDetour),
         reinterpret_cast<void**>(&hudCameraRendererOriginal));
+    if (hudRendererHook) {
+        HUDITEMS_LOG("HudCameraRenderer hook installed via %s at %p",
+                     usedSignature ? "signature" : "RTTI", reinterpret_cast<void*>(hudRenderer));
+    } else {
+        static std::atomic_bool reportedHookFailure{false};
+        if (!reportedHookFailure.exchange(true, std::memory_order_relaxed)) {
+            HUDITEMS_LOG("HudCameraRenderer hook install failed at %p", reinterpret_cast<void*>(hudRenderer));
+        }
+    }
 }
 
 void* getMinecraftGame(void* client) {
