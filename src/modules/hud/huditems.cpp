@@ -3,6 +3,7 @@
 #include "core/memory/Hooks.hpp"
 
 #include <bedrocktools/memory/Signatures.hpp>
+#include <bedrocktools/sdk/SafeMemory.hpp>
 #include <bedrocktools/sdk/input/MoveInput.hpp>
 #include <bedrocktools/sdk/world/EquipmentComponent.hpp>
 #include <pl/ModMenu.hpp>
@@ -343,6 +344,97 @@ ContainerSlots containerSlots(void* container) {
     return slots;
 }
 
+namespace {
+
+constexpr std::size_t ArmorContainerScanBytes = 0x300;
+constexpr std::size_t MaxDiscoveredArmorSlots = 16;
+constexpr std::size_t UnknownArmorItemsOffset = static_cast<std::size_t>(-1);
+
+bool validateArmorItemsAt(
+    void* container, std::size_t itemsOffset, bool requireOccupied,
+    ContainerSlots& result, std::size_t& occupied) {
+    result = {};
+    occupied = 0;
+    std::uintptr_t begin = 0;
+    std::uintptr_t end = 0;
+    if (!bedrocktools::sdk::safemem::read(container, itemsOffset, begin) ||
+        !bedrocktools::sdk::safemem::read(container, itemsOffset + sizeof(void*), end) ||
+        !bedrocktools::sdk::safemem::plausibleAddress(reinterpret_cast<void*>(begin), alignof(void*)) ||
+        end <= begin) {
+        return false;
+    }
+
+    const std::uintptr_t span = end - begin;
+    if (span % offsets::Inventory::ItemStackSize != 0) return false;
+    const std::size_t count = static_cast<std::size_t>(span / offsets::Inventory::ItemStackSize);
+    if (count < 4 || count > MaxDiscoveredArmorSlots) return false;
+
+    // Validate the candidate against the actual ItemStacks rather than trusting
+    // a coincidental begin/end pointer pair elsewhere in the container object.
+    for (std::size_t index = 0; index < count; ++index) {
+        void* stack = reinterpret_cast<void*>(begin + index * offsets::Inventory::ItemStackSize);
+        void* counter = nullptr;
+        std::uint8_t stackSize = 0;
+        if (!bedrocktools::sdk::safemem::read(stack, offsets::Inventory::ItemStackItemCounter, counter) ||
+            !bedrocktools::sdk::safemem::read(stack, offsets::Inventory::ItemStackCount, stackSize) ||
+            stackSize > 64) {
+            return false;
+        }
+        if (stackSize == 0) continue;
+        if (!bedrocktools::sdk::safemem::plausibleAddress(counter, alignof(void*))) return false;
+        void* item = nullptr;
+        if (!bedrocktools::sdk::safemem::read(
+                counter, offsets::ShulkerPreview::SharedCounterPointer, item) ||
+            !bedrocktools::sdk::safemem::plausibleAddress(item, alignof(void*))) {
+            return false;
+        }
+        ++occupied;
+    }
+
+    if (requireOccupied && occupied == 0) return false;
+    result.begin = begin;
+    result.count = count;
+    return true;
+}
+
+ContainerSlots armorContainerSlots(void* container) {
+    if (!container) return {};
+    const ContainerSlots standard = containerSlots(container);
+    if (standard.count >= 4) return standard;
+
+    static std::atomic<std::size_t> discoveredOffset{UnknownArmorItemsOffset};
+    std::size_t offset = discoveredOffset.load(std::memory_order_acquire);
+    if (offset != UnknownArmorItemsOffset) {
+        ContainerSlots discovered;
+        std::size_t occupied = 0;
+        if (validateArmorItemsAt(container, offset, false, discovered, occupied)) return discovered;
+        discoveredOffset.store(UnknownArmorItemsOffset, std::memory_order_release);
+    }
+
+    // The armor and hand equipment containers share the FillingContainer
+    // implementation on known builds, but its vector member can move between
+    // Bedrock releases. If the known offset fails, locate only a bounded,
+    // structurally valid ItemStack array; do not read guessed slots directly.
+    static std::atomic<std::uint32_t> scanAttempts{0};
+    if (scanAttempts.fetch_add(1, std::memory_order_relaxed) % 120 != 0) return {};
+    for (std::size_t candidate = 0;
+         candidate + 2 * sizeof(void*) <= ArmorContainerScanBytes;
+         candidate += alignof(void*)) {
+        if (candidate == offsets::Inventory::FillingContainerItems) continue;
+        ContainerSlots discovered;
+        std::size_t occupied = 0;
+        if (!validateArmorItemsAt(container, candidate, true, discovered, occupied)) continue;
+        discoveredOffset.store(candidate, std::memory_order_release);
+        HUDITEMS_LOG(
+            "Armor container vector discovered at offset 0x%zx (slots=%zu occupied=%zu; expected 0x%zx)",
+            candidate, discovered.count, occupied, offsets::Inventory::FillingContainerItems);
+        return discovered;
+    }
+    return {};
+}
+
+} // namespace
+
 ContainerSlots playerInventory(void* player) {
     if (!player) return {};
     void* proxy = read<void*>(player, offsets::Inventory::PlayerInventory);
@@ -364,7 +456,7 @@ EquipmentStacks getEquipmentStacks(void* player) {
         : missingComponentSamples.fetch_add(1, std::memory_order_relaxed) % 300 == 0;
 
     if (equipment) {
-        const ContainerSlots armor = containerSlots(equipment->armorContainer);
+        const ContainerSlots armor = armorContainerSlots(equipment->armorContainer);
         const ContainerSlots hands = containerSlots(equipment->hand);
         if (reportLayout) {
             std::uintptr_t armorBegin = 0;

@@ -44,15 +44,15 @@ struct alignas(void*) Storage {
     std::byte bytes[Size]{};
 };
 
-template<std::size_t Count>
+template<std::size_t Count, std::size_t ItemsOffset = offsets::Inventory::FillingContainerItems>
 struct Container {
-    Storage<offsets::Inventory::FillingContainerItems + 2 * sizeof(void*)> data;
+    Storage<ItemsOffset + 2 * sizeof(void*)> data;
     Storage<offsets::Inventory::ItemStackSize> slots[Count];
 
     Container() {
         const auto begin = reinterpret_cast<std::uintptr_t>(slots);
-        put(data.bytes, offsets::Inventory::FillingContainerItems, begin);
-        put(data.bytes, offsets::Inventory::FillingContainerItems + sizeof(void*),
+        put(data.bytes, ItemsOffset, begin);
+        put(data.bytes, ItemsOffset + sizeof(void*),
             begin + Count * offsets::Inventory::ItemStackSize);
     }
     void* stack(std::size_t index) { return slots[index].bytes; }
@@ -295,6 +295,23 @@ int main() {
     equipment = hud::getEquipmentStacks(player);
     check(equipment.offhand == offhand && offhandPlayer == player,
           "an unusable hand container falls back to the accessor");
+    registry.remove<ActorEquipmentComponent>(entity);
+    registry.emplace<ActorEquipmentComponent>(entity, nullptr, armor.data.bytes);
+
+    // Bedrock can move FillingContainer's vector member between releases. The
+    // Armor reader should still find a structurally valid four-stack array at
+    // a shifted offset rather than silently treating equipped armor as empty.
+    Container<4, 0x180> shiftedArmor;
+    setStack(shiftedArmor.stack(0), &counters[0], 1);
+    setStack(shiftedArmor.stack(1), &counters[1], 1);
+    setStack(shiftedArmor.stack(2), &counters[2], 1);
+    setStack(shiftedArmor.stack(3), &counters[3], 1);
+    registry.remove<ActorEquipmentComponent>(entity);
+    registry.emplace<ActorEquipmentComponent>(entity, nullptr, shiftedArmor.data.bytes);
+    equipment = hud::getEquipmentStacks(player);
+    check(equipment.armorContainerRead && equipment.armor[0] == shiftedArmor.stack(0) &&
+              equipment.armor[3] == shiftedArmor.stack(3),
+          "armor slots are discovered when the container vector offset shifts");
     registry.remove<ActorEquipmentComponent>(entity);
     registry.emplace<ActorEquipmentComponent>(entity, nullptr, armor.data.bytes);
 
