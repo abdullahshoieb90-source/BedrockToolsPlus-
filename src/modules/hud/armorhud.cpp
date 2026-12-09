@@ -188,7 +188,7 @@ void renderListener(void* context, void* client, void* user) {
 } // namespace
 
 ArmorModule::ArmorModule()
-    : Module("Armor",
+    : Module("Armor HUD",
              "Shows your armor pieces and your hand slots (offhand and right hand) on the HUD, "
              "with durability bars and numbers.") {
 }
