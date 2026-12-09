@@ -59,7 +59,7 @@ for source in "${root}"/tests/*_test.cpp; do
             extra_srcs+=("${root}/src/core/events/Events.cpp"
                          "${root}/src/core/GameBuild.cpp")
             ;;
-        overlaytoggle_test|autobow_test)
+        overlaytoggle_test|autobow_test|aimassist_test)
             # Also links the launcher overlay bridge the on-screen keycap
             # refreshes through; it compiles to a no-op off Android.
             extra+=(-I "${root}/tests/fakepl" -I "${root}/tests/fakejson")
