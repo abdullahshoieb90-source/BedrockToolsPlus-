@@ -354,8 +354,42 @@ ContainerSlots playerInventory(void* player) {
 EquipmentStacks getEquipmentStacks(void* player) {
     EquipmentStacks stacks;
     if (!player) return stacks;
-    if (ActorEquipmentComponent* equipment = getEquipment(player)) {
+
+    auto* entityContext = reinterpret_cast<const std::byte*>(player) + offsets::Actor::mEntityContext;
+    ActorEquipmentComponent* equipment = getEquipment(player);
+    static std::atomic<std::uint32_t> missingComponentSamples{0};
+    static std::atomic_bool reportedComponentFound{false};
+    const bool reportLayout = equipment
+        ? !reportedComponentFound.exchange(true, std::memory_order_relaxed)
+        : missingComponentSamples.fetch_add(1, std::memory_order_relaxed) % 300 == 0;
+
+    if (equipment) {
         const ContainerSlots armor = containerSlots(equipment->armorContainer);
+        const ContainerSlots hands = containerSlots(equipment->hand);
+        if (reportLayout) {
+            std::uintptr_t armorBegin = 0;
+            std::uintptr_t armorEnd = 0;
+            if (equipment->armorContainer) {
+                armorBegin = read<std::uintptr_t>(equipment->armorContainer, offsets::Inventory::FillingContainerItems);
+                armorEnd = read<std::uintptr_t>(
+                    equipment->armorContainer, offsets::Inventory::FillingContainerItems + sizeof(void*));
+            }
+            const std::uintptr_t armorSpan = armorEnd >= armorBegin ? armorEnd - armorBegin : 0;
+            const std::size_t rawArmorCount = armorSpan % offsets::Inventory::ItemStackSize == 0
+                ? armorSpan / offsets::Inventory::ItemStackSize
+                : 0;
+            HUDITEMS_LOG(
+                "Equipment component found: player=%p context=%p registry=%p enttRegistry=%p component=%p hand=%p armor=%p",
+                player, entityContext,
+                reinterpret_cast<void*>(read<std::uintptr_t>(entityContext, 0)),
+                reinterpret_cast<void*>(read<std::uintptr_t>(entityContext, sizeof(void*))),
+                equipment, equipment->hand, equipment->armorContainer);
+            HUDITEMS_LOG(
+                "Equipment containers: armor begin=%p end=%p span=0x%zx stride=0x%zx rawCount=%zu acceptedCount=%zu; hand acceptedCount=%zu",
+                reinterpret_cast<void*>(armorBegin), reinterpret_cast<void*>(armorEnd), armorSpan,
+                offsets::Inventory::ItemStackSize, rawArmorCount, armor.count, hands.count);
+        }
+
         if (armor.count >= 4) {
             for (std::size_t i = 0; i < 4; ++i) stacks.armor[i] = armor.stack(i);
             stacks.armorContainerRead = true;
@@ -365,8 +399,13 @@ EquipmentStacks getEquipmentStacks(void* player) {
         // offhand, and it works without any signature resolution, so it is
         // tried first. The Actor accessor below stays as a fallback for game
         // versions whose hand container does not expose this layout.
-        const ContainerSlots hands = containerSlots(equipment->hand);
         if (hands.count >= 2) stacks.offhand = hands.stack(1);
+    } else if (reportLayout) {
+        HUDITEMS_LOG(
+            "Equipment component not found: player=%p context=%p registry=%p enttRegistry=%p",
+            player, entityContext,
+            reinterpret_cast<void*>(read<std::uintptr_t>(entityContext, 0)),
+            reinterpret_cast<void*>(read<std::uintptr_t>(entityContext, sizeof(void*))));
     }
     if (!stacks.offhand && actorGetOffhandSlot) {
         stacks.offhand = const_cast<void*>(actorGetOffhandSlot(player));
