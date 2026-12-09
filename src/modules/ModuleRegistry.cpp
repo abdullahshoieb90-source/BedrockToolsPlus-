@@ -5,6 +5,9 @@
 #if defined(BEDROCKTOOLS_ITEMHIGHLIGHTER_ONLY)
 #include "visual/itemhighlighter.hpp"
 #endif
+#if defined(BEDROCKTOOLS_AIMASSIST_ONLY)
+#include "player/aimassist.hpp"
+#endif
 #if defined(BEDROCKTOOLS_AUTOBOW_ONLY)
 #include "misc/autobow.hpp"
 #endif
@@ -20,10 +23,11 @@
 #if defined(BEDROCKTOOLS_CHESTSTEALER_ONLY)
 #include "player/cheststealer.hpp"
 #endif
-#if !defined(BEDROCKTOOLS_TRAJECTORY_ONLY) && !defined(BEDROCKTOOLS_ITEMHIGHLIGHTER_ONLY) && !defined(BEDROCKTOOLS_AUTOBOW_ONLY) && !defined(BEDROCKTOOLS_BETTERF3_ONLY) && !defined(BEDROCKTOOLS_IMMERSIVEPORTALS_ONLY) && !defined(BEDROCKTOOLS_AUTOARMOR_ONLY) && !defined(BEDROCKTOOLS_CHESTSTEALER_ONLY) && !defined(BEDROCKTOOLS_SODIUM_ONLY)
+#if !defined(BEDROCKTOOLS_TRAJECTORY_ONLY) && !defined(BEDROCKTOOLS_ITEMHIGHLIGHTER_ONLY) && !defined(BEDROCKTOOLS_AUTOBOW_ONLY) && !defined(BEDROCKTOOLS_BETTERF3_ONLY) && !defined(BEDROCKTOOLS_IMMERSIVEPORTALS_ONLY) && !defined(BEDROCKTOOLS_AUTOARMOR_ONLY) && !defined(BEDROCKTOOLS_CHESTSTEALER_ONLY) && !defined(BEDROCKTOOLS_SODIUM_ONLY) && !defined(BEDROCKTOOLS_AIMASSIST_ONLY)
 #include "misc/hitsound.hpp"
 #include "hud/effectdisplay.hpp"
 #include "visual/hitbox.hpp"
+#include "player/aimassist.hpp"
 #include "visual/blockoutline.hpp"
 #include "visual/jumpcircle.hpp"
 #include "visual/damagecircle.hpp"
@@ -40,7 +44,7 @@
 #include "hud/armorhud.hpp"
 #include "hud/paperdoll.hpp"
 #endif
-#if !defined(BEDROCKTOOLS_TRAJECTORY_ONLY) && !defined(BEDROCKTOOLS_ITEMHIGHLIGHTER_ONLY) && !defined(BEDROCKTOOLS_AUTOBOW_ONLY) && !defined(BEDROCKTOOLS_BETTERF3_ONLY) && !defined(BEDROCKTOOLS_IMMERSIVEPORTALS_ONLY) && !defined(BEDROCKTOOLS_AUTOARMOR_ONLY) && !defined(BEDROCKTOOLS_CHESTSTEALER_ONLY)
+#if !defined(BEDROCKTOOLS_TRAJECTORY_ONLY) && !defined(BEDROCKTOOLS_ITEMHIGHLIGHTER_ONLY) && !defined(BEDROCKTOOLS_AUTOBOW_ONLY) && !defined(BEDROCKTOOLS_BETTERF3_ONLY) && !defined(BEDROCKTOOLS_IMMERSIVEPORTALS_ONLY) && !defined(BEDROCKTOOLS_AUTOARMOR_ONLY) && !defined(BEDROCKTOOLS_CHESTSTEALER_ONLY) && !defined(BEDROCKTOOLS_AIMASSIST_ONLY)
 #include "performance/sodium.hpp"
 #endif
 
@@ -98,10 +102,11 @@ bool ModuleRegistry::keybindBlocked() const {
 void registerAllModules() {
     auto& registry = ModuleRegistry::get();
     if (!registry.modules().empty()) return;
-#if !defined(BEDROCKTOOLS_TRAJECTORY_ONLY) && !defined(BEDROCKTOOLS_ITEMHIGHLIGHTER_ONLY) && !defined(BEDROCKTOOLS_AUTOBOW_ONLY) && !defined(BEDROCKTOOLS_BETTERF3_ONLY) && !defined(BEDROCKTOOLS_IMMERSIVEPORTALS_ONLY) && !defined(BEDROCKTOOLS_AUTOARMOR_ONLY) && !defined(BEDROCKTOOLS_CHESTSTEALER_ONLY) && !defined(BEDROCKTOOLS_SODIUM_ONLY)
+#if !defined(BEDROCKTOOLS_TRAJECTORY_ONLY) && !defined(BEDROCKTOOLS_ITEMHIGHLIGHTER_ONLY) && !defined(BEDROCKTOOLS_AUTOBOW_ONLY) && !defined(BEDROCKTOOLS_BETTERF3_ONLY) && !defined(BEDROCKTOOLS_IMMERSIVEPORTALS_ONLY) && !defined(BEDROCKTOOLS_AUTOARMOR_ONLY) && !defined(BEDROCKTOOLS_CHESTSTEALER_ONLY) && !defined(BEDROCKTOOLS_SODIUM_ONLY) && !defined(BEDROCKTOOLS_AIMASSIST_ONLY)
     registry.emplace<HitSoundModule>();
     registry.emplace<EffectDisplayModule>();
     registry.emplace<HitboxModule>();
+    registry.emplace<AimAssistModule>();
     registry.emplace<BlockOutlineModule>();
     registry.emplace<CommentKey>();
     registry.emplace<CommandHotkeyModule>();
@@ -142,5 +147,8 @@ void registerAllModules() {
 #endif
 #if defined(BEDROCKTOOLS_AUTOBOW_ONLY)
     registry.emplace<AutoBowModule>();
+#endif
+#if defined(BEDROCKTOOLS_AIMASSIST_ONLY)
+    registry.emplace<AimAssistModule>();
 #endif
 }

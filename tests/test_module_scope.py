@@ -27,7 +27,7 @@ class ModuleScopeTest(unittest.TestCase):
             return re.findall(r"registry\.emplace<(\w+)>\(\)", result.stdout)
 
         plus = [
-            "HitSoundModule", "EffectDisplayModule", "HitboxModule",
+            "HitSoundModule", "EffectDisplayModule", "HitboxModule", "AimAssistModule",
             "BlockOutlineModule", "CommentKey", "CommandHotkeyModule",
             "CrosshairModule", "WingsModule", "InventoryHudModule",
             "ArmorModule", "PaperDollModule", "JumpCircleModule",
@@ -46,6 +46,7 @@ class ModuleScopeTest(unittest.TestCase):
             "BEDROCKTOOLS_AUTOARMOR_ONLY": "AutoArmorModule",
             "BEDROCKTOOLS_CHESTSTEALER_ONLY": "ChestStealerModule",
             "BEDROCKTOOLS_AUTOBOW_ONLY": "AutoBowModule",
+            "BEDROCKTOOLS_AIMASSIST_ONLY": "AimAssistModule",
             "BEDROCKTOOLS_SODIUM_ONLY": "SodiumModule",
         }.items():
             with self.subTest(target=macro):
@@ -70,8 +71,15 @@ class ModuleScopeTest(unittest.TestCase):
         self.assertEqual(removed_files, set(excluded.values()))
         # Sodium is both a Plus module and a standalone pack, so it stays in
         # the Plus target and is compiled again by the Sodium target.
-        standalone = dict(excluded, Sodium="src/modules/performance/sodium.cpp")
+        standalone = dict(
+            excluded,
+            Sodium="src/modules/performance/sodium.cpp",
+            AimAssist="src/modules/player/aimassist.cpp",
+        )
         self.assertNotIn(standalone["Sodium"], removed_files)
+        # Aim Assist is both a Plus module and a standalone pack (like
+        # Sodium), so it stays in the Plus target as well.
+        self.assertNotIn(standalone["AimAssist"], removed_files)
         self.assertIn('"src/modules/**.cpp"', plus)
         workflow = (ROOT / ".github/workflows/build.yml").read_text()
         for target, path in standalone.items():
@@ -93,6 +101,7 @@ class ModuleScopeTest(unittest.TestCase):
         }
         self.assertEqual(actual, {
             "ModuleRegistry.cpp", "misc/hitsound.cpp", "misc/commentkey.cpp",
+            "player/aimassist.cpp",
             "misc/commandhotkey.cpp", "misc/autobow.cpp", "misc/autoarmor.cpp",
             "misc/autofishing.cpp", "misc/chest_diagnostics.cpp",
             "player/cheststealer.cpp", "hud/effectdisplay.cpp",
@@ -337,6 +346,75 @@ class ModuleScopeTest(unittest.TestCase):
         module = (ROOT / "src/modules/misc/autobow.cpp").read_text()
         called = set(re.findall(r"SignatureId::(\w+)\)", module))
         self.assertTrue(called <= resolved, called - resolved)
+
+    def test_aimassist_standalone_package_version(self):
+        import subprocess
+        import tempfile
+        import zipfile
+
+        xmake = (ROOT / "xmake.lua").read_text()
+        match = re.search(r'target\("AimAssist"\).*?os\.vrunv\(python\.program, args\)', xmake, re.S)
+        self.assertIsNotNone(match)
+        block = match.group(0)
+        self.assertIn('add_defines("BEDROCKTOOLS_AIMASSIST_ONLY=1")', block)
+        self.assertIn('table.insert(args, "libAimAssist.so")', block)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            fake_lib = tmp_path / "libAimAssist.so"
+            fake_lib.write_bytes(b"ELF")
+            out_pack = tmp_path / "AimAssist.levipack"
+            subprocess.run(
+                [
+                    "python3",
+                    str(ROOT / "scripts/package_levipack.py"),
+                    "--library", str(fake_lib),
+                    "--icon", str(ROOT / "assets/bedrocktoolsplus.png"),
+                    "--font", str(ROOT / "resources/minecraft.ttf"),
+                    "--version-header", str(ROOT / "include/bedrocktools/Version.hpp"),
+                    "--name", "Aim Assist",
+                    "--version", "1.0.0",
+                    "--description", "Gently pulls the crosshair toward a nearby player or mob inside a small cone around where you are already looking.",
+                    "--entry", "libAimAssist.so",
+                    "--output", str(out_pack),
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            with zipfile.ZipFile(out_pack, "r") as zf:
+                pkg_manifest = json.loads(zf.read("manifest.json"))
+            self.assertEqual(pkg_manifest["name"], "Aim Assist")
+            self.assertEqual(pkg_manifest["version"], "1.0.0")
+            self.assertEqual(pkg_manifest["entry"], "libAimAssist.so")
+
+    def test_aimassist_target_signature_scope(self):
+        """The standalone pack must resolve every signature its own code calls."""
+        signatures = (ROOT / "src/core/memory/Signatures.cpp").read_text()
+        arm = signatures.split('#elif defined(BEDROCKTOOLS_AIMASSIST_ONLY)', 1)[1]
+        arm = arm.split('#elif defined(', 1)[0]
+        resolved = set(re.findall(r"case SignatureId::(\w+):", arm))
+        required = {
+            # hooked in core/GameHooks.cpp for this target
+            "NormalTick", "ClientInstanceUpdate",
+            "ContainerScreenControllerOpen", "ContainerScreenControllerDtor",
+            "ChatScreenOpen", "ChatScreenDtor",
+            "GameModeAttackInternal", "GameModeUseItemAsAttack",
+            "SurvivalModeUseItemAsAttack", "SurvivalModeAttack",
+            # resolved by resolveNativeFunctions() in the module itself
+            "LocalPlayerApplyTurnDelta", "ActorFetchNearbyActorsSorted",
+            "ActorIsPlayer", "ActorIsInvisible",
+            "BlockSourceIsSolidBlockingBlock",
+        }
+        self.assertEqual(resolved, required)
+        module = (ROOT / "src/modules/player/aimassist.cpp").read_text()
+        called = set(re.findall(r"SignatureId::(\w+)\)", module))
+        self.assertTrue(called <= resolved, called - resolved)
+        hooks = (ROOT / "src/core/GameHooks.cpp").read_text()
+        aimassist_hooks = hooks.split("#elif defined(BEDROCKTOOLS_AIMASSIST_ONLY)", 1)[1]
+        aimassist_hooks = aimassist_hooks.split("#elif defined(BEDROCKTOOLS_AUTOBOW_ONLY)", 1)[0]
+        hooked = set(re.findall(r"SignatureId::(\w+),", aimassist_hooks))
+        self.assertTrue(hooked <= resolved, hooked - resolved)
 
     def test_sodium_standalone_package_version(self):
         import subprocess

@@ -203,6 +203,17 @@ inline std::string bowGlyph(const char* color) {
            "<path d=\"M42 27 L34 22 V32 Z\" fill=\"" + c + "\"/>";
 }
 
+// Crosshair: ring, four ticks, and a center dot (Aim Assist).
+inline std::string aimGlyph(const char* color) {
+    const std::string c(color);
+    return "<circle cx=\"27\" cy=\"27\" r=\"11\" fill=\"none\" stroke=\"" + c +
+           "\" stroke-width=\"3\"/>"
+           "<path d=\"M27 8 V18 M27 36 V46 M8 27 H18 M36 27 H46\" fill=\"none\" stroke=\"" +
+           c + "\" stroke-width=\"3\" stroke-linecap=\"round\"/>"
+           "<circle cx=\"27\" cy=\"27\" r=\"2.5\" fill=\"" +
+           c + "\"/>";
+}
+
 // Grey while off, green while on -- the same two-tone pair Better F3 uses.
 constexpr const char* kIdleGlyphColor = "#D0D0D0";
 constexpr const char* kActiveGlyphColor = "#7CFF7C";
