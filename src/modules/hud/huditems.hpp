@@ -29,6 +29,11 @@ namespace bedrocktools::huditems {
 // Resolves the ItemRenderer / ItemStackBase / NBT / BaseActorRenderContext
 // functions from the signature table. Idempotent; call it from onInit().
 void initialize();
+// Retry initialization at a throttled cadence from an active HUD module's
+// frame callback. Startup can run before the game renderer is ready, and a
+// failed one-time hook/signature lookup would otherwise leave the editor
+// element movable while the native item HUD never renders.
+void retryInitialization();
 
 // One HudCameraRenderer::render hook shared by every item HUD module. The
 // listener runs on the render thread right after the vanilla HUD was drawn.

@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <mutex>
 #include <string_view>
@@ -244,6 +245,18 @@ void initialize() {
         functionsResolved = baseActorRenderContextCtor && itemRendererRenderGuiItemNew;
     }
     installHook();
+}
+
+void retryInitialization() {
+    // onFrame() runs once per active module per game frame. Keep retries
+    // infrequent: the initial onInit() remains immediate, while delayed
+    // renderer/signature availability is picked up shortly after activation.
+    constexpr std::uint32_t RetryEveryCallbacks = 60;
+    static std::atomic<std::uint32_t> callbackCounter{0};
+    if (callbackCounter.fetch_add(1, std::memory_order_relaxed) % RetryEveryCallbacks ==
+        RetryEveryCallbacks - 1) {
+        initialize();
+    }
 }
 
 bool addRenderListener(RenderListener listener, void* user) {

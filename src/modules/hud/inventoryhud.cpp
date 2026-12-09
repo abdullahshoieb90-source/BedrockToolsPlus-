@@ -190,6 +190,7 @@ void InventoryHudModule::renderNative(void* context, void* client) {
 void InventoryHudModule::onFrame() {
     if (!enabled) return;
 
+    huditems::retryInitialization();
     const ConfigSnapshot config = snapshotConfig();
 
     // The editor box always covers the full grid so the element can be placed

@@ -388,6 +388,7 @@ void ArmorModule::renderNative(void* context, void* client) {
 void ArmorModule::onFrame() {
     if (!enabled) return;
 
+    huditems::retryInitialization();
     const ConfigSnapshot config = snapshotConfig();
 
     // The editor box always covers the full column so the element can be
