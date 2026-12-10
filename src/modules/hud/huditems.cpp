@@ -560,13 +560,27 @@ HudMapping hudMapping(void* context) {
     if (!context) return mapping;
     const pl::modmenu::HudSurfaceSize surface = pl::modmenu::getHudSurfaceSize();
     const RectangleArea full = getFullClippingRectangle(context);
-    if (surface.width <= 0.0f || surface.height <= 0.0f || !validRectangle(full)) return mapping;
+    if (surface.width <= 0.0f || surface.height <= 0.0f || !validRectangle(full)) {
+        static std::atomic_bool reportedInvalidMapping{false};
+        if (!reportedInvalidMapping.exchange(true, std::memory_order_relaxed)) {
+            HUDITEMS_LOG(
+                "HUD coordinate mapping invalid: surface=%.1fx%.1f clip=(%.1f,%.1f)-(%.1f,%.1f)",
+                surface.width, surface.height, full.x0, full.y0, full.x1, full.y1);
+        }
+        return mapping;
+    }
     mapping.originX = full.x0;
     mapping.originY = full.y0;
     mapping.scaleX = (full.x1 - full.x0) / surface.width;
     mapping.scaleY = (full.y1 - full.y0) / surface.height;
     mapping.valid = std::isfinite(mapping.scaleX) && std::isfinite(mapping.scaleY) &&
                     mapping.scaleX > 0.0f && mapping.scaleY > 0.0f;
+    if (!mapping.valid) {
+        static std::atomic_bool reportedInvalidScale{false};
+        if (!reportedInvalidScale.exchange(true, std::memory_order_relaxed)) {
+            HUDITEMS_LOG("HUD coordinate scales invalid: x=%.4f y=%.4f", mapping.scaleX, mapping.scaleY);
+        }
+    }
     return mapping;
 }
 
@@ -574,15 +588,44 @@ IconPainter::IconPainter(void* context, void* client, bool wantRender)
     : mContext(context), mClient(client) {
     if (!context || !client) return;
     mPlayer = getLocalPlayer(client);
-    if (!wantRender || !mPlayer || !baseActorRenderContextCtor || !itemRendererRenderGuiItemNew) return;
+    if (!mPlayer) return;
+
+    // Mapping and rectangle fills only need MinecraftUIRenderContext. Keep them
+    // available even when one of the version-sensitive ItemRenderer signatures
+    // is missing, so slot backgrounds can distinguish a failed icon setup from
+    // a render hook/context that never ran.
     mMapping = hudMapping(context);
-    if (!mMapping.valid) return;
+    if (!mMapping.valid || !wantRender || !baseActorRenderContextCtor ||
+        !itemRendererRenderGuiItemNew) {
+        if (wantRender && mMapping.valid && (!baseActorRenderContextCtor || !itemRendererRenderGuiItemNew)) {
+            static std::atomic_bool reportedMissingRendererFunctions{false};
+            if (!reportedMissingRendererFunctions.exchange(true, std::memory_order_relaxed)) {
+                HUDITEMS_LOG("IconPainter unavailable: BaseActorRenderContextCtor=%d ItemRendererRenderGuiItemNew=%d",
+                             baseActorRenderContextCtor != nullptr, itemRendererRenderGuiItemNew != nullptr);
+            }
+        }
+        return;
+    }
     void* screenContext = read<void*>(context, offsets::ShulkerPreview::MinecraftUIRenderContextScreenContext);
     void* game = getMinecraftGame(client);
-    if (!screenContext || !game) return;
+    if (!screenContext || !game) {
+        static std::atomic_bool reportedMissingRenderContext{false};
+        if (!reportedMissingRenderContext.exchange(true, std::memory_order_relaxed)) {
+            HUDITEMS_LOG("IconPainter context incomplete: screenContext=%p game=%p client=%p",
+                         screenContext, game, client);
+        }
+        return;
+    }
     baseActorRenderContextCtor(mStorage, screenContext, client, game);
     mConstructed = true;
     mItemRenderer = *reinterpret_cast<void**>(mStorage + offsets::ShulkerPreview::BaseActorRenderContextItemRenderer);
+    if (!mItemRenderer) {
+        static std::atomic_bool reportedMissingItemRenderer{false};
+        if (!reportedMissingItemRenderer.exchange(true, std::memory_order_relaxed)) {
+            HUDITEMS_LOG("BaseActorRenderContext constructed, but ItemRenderer at offset 0x%zx is null",
+                         offsets::ShulkerPreview::BaseActorRenderContextItemRenderer);
+        }
+    }
 }
 
 IconPainter::~IconPainter() {

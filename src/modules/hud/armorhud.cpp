@@ -329,6 +329,18 @@ void ArmorModule::renderNative(void* context, void* client) {
         storeRuntime(runtime, allStacks[i], items[i], wantDurability);
     }
 
+    // Backgrounds only need MinecraftUIRenderContext. Paint them before the
+    // ItemRenderer readiness check so a missing version-specific renderer
+    // cannot make both the icons and the diagnostic slot cells disappear.
+    if (!hidden && config.slotBackground) {
+        for (std::size_t i = 0; i < SlotTotal; ++i) {
+            if (!config.showOffhand && i == layout::OffhandIndex) continue;
+            if (!config.showMainhand && i == MainhandIndex) continue;
+            const SlotRect rect = slotOrMainhandRect(config.layout, i);
+            painter.fillRect(rect.x, rect.y, rect.size, rect.size, config.slotBgColor);
+        }
+    }
+
     if (!painter.ready()) {
         static std::atomic_bool reportedPainterNotReady{false};
         if (!reportedPainterNotReady.exchange(true, std::memory_order_relaxed)) {
@@ -336,18 +348,6 @@ void ArmorModule::renderNative(void* context, void* client) {
                          context, client);
         }
         return;
-    }
-
-    // The slot cells are painted before the icons of the same pass, so the
-    // item always stays on top of its background. Cells cover empty slots
-    // too, keeping the element's shape steady while equipment changes.
-    if (config.slotBackground) {
-        for (std::size_t i = 0; i < SlotTotal; ++i) {
-            if (!config.showOffhand && i == layout::OffhandIndex) continue;
-            if (!config.showMainhand && i == MainhandIndex) continue;
-            const SlotRect rect = slotOrMainhandRect(config.layout, i);
-            painter.fillRect(rect.x, rect.y, rect.size, rect.size, config.slotBgColor);
-        }
     }
 
     // The vanilla hotbar cells are painted behind the occupied slots of the

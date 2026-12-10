@@ -154,17 +154,17 @@ void InventoryHudModule::renderNative(void* context, void* client) {
         storeRuntime(m_grid[i], stacks[i], items[i], config.durability);
     }
 
-    if (!painter.ready()) return;
-
-    // The slot cells are painted before the icons of the same pass, so each
-    // item stays on top of its background. Cells cover empty slots too,
-    // keeping the grid's shape steady while the inventory changes.
-    if (config.slotBackground) {
+    // Backgrounds use MinecraftUIRenderContext directly, so draw them before
+    // requiring an ItemRenderer. They remain useful (and visible) even when a
+    // game's ItemRenderer signature/layout is not supported.
+    if (!hidden && config.slotBackground) {
         for (std::size_t i = 0; i < GridSlotCount; ++i) {
             const SlotRect rect = layout::gridSlotRect(config.grid, i);
             painter.fillRect(rect.x, rect.y, rect.size, rect.size, config.slotBgColor);
         }
     }
+
+    if (!painter.ready()) return;
 
     // Dyed leather armor (and a few other tinted items) need the HUD opacity
     // fix pass first, otherwise their tinted pixels come out transparent.

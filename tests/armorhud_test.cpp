@@ -380,6 +380,18 @@ int main() {
     check(near(fills[0].color.r, 0.0f) && near(fills[0].color.g, 0.0f) && near(fills[0].color.b, 0.0f) &&
               static_cast<int>(fills[0].alpha * 255.0f + 0.5f) == 114,
           "default cells are black at the configured 45% opacity");
+
+    // Keep slot backgrounds visible if the ItemRenderer is unavailable on a
+    // newer Bedrock build; this separates UI-context rendering from icon setup.
+    auto* savedItemRenderer = hud::itemRendererRenderGuiItemNew;
+    hud::itemRendererRenderGuiItemNew = nullptr;
+    fills.clear();
+    module.renderNative(context.bytes, &client);
+    check(fills.size() == 5,
+          "armor slot backgrounds still draw when ItemRenderer is unavailable");
+    hud::itemRendererRenderGuiItemNew = savedItemRenderer;
+    frame();
+
     const auto* label = findText("220/363");
     check(label && near(label->h, 32.0f) && near(label->size, 12.0f), "armor label is centered within its row");
 
