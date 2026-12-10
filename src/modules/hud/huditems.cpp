@@ -149,19 +149,18 @@ void hudCameraRendererDetour(void* self, void* context, void* client, void* valu
 
 void installHook() {
     if (hudRendererHook) return;
-    // Prefer the verified function signature. The RTTI-based lookup is kept as
-    // a fallback for builds where the signature is unavailable, since stripped
-    // or changed RTTI can otherwise leave the HUD editor movable but no native
-    // render listener installed.
-    std::uintptr_t hudRenderer = bedrocktools::memory::resolve(
+    // Prefer the exact virtual target used by live HudCameraRenderer objects.
+    // A unique signature match is not enough to prove that the matched body is
+    // the active vtable implementation on this build; keep it as the fallback
+    // when RTTI is stripped or unavailable.
+    const std::uintptr_t vtableTarget = pl::memory::resolveVtableFunction(
+        "17HudCameraRenderer",
+        offsets::VTable::HudCameraRendererRender,
+        MinecraftLibrary);
+    const std::uintptr_t signatureTarget = bedrocktools::memory::resolve(
         bedrocktools::memory::SignatureId::HudCameraRendererRender);
-    const bool usedSignature = hudRenderer != 0;
-    if (!hudRenderer) {
-        hudRenderer = pl::memory::resolveVtableFunction(
-            "17HudCameraRenderer",
-            offsets::VTable::HudCameraRendererRender,
-            MinecraftLibrary);
-    }
+    const bool usedVtable = vtableTarget != 0;
+    const std::uintptr_t hudRenderer = usedVtable ? vtableTarget : signatureTarget;
     if (!hudRenderer) {
         static std::atomic_bool reportedMissingTarget{false};
         if (!reportedMissingTarget.exchange(true, std::memory_order_relaxed)) {
@@ -174,8 +173,9 @@ void installHook() {
         reinterpret_cast<void*>(hudCameraRendererDetour),
         reinterpret_cast<void**>(&hudCameraRendererOriginal));
     if (hudRendererHook) {
-        HUDITEMS_LOG("HudCameraRenderer hook installed via %s at %p",
-                     usedSignature ? "signature" : "RTTI", reinterpret_cast<void*>(hudRenderer));
+        HUDITEMS_LOG("HudCameraRenderer hook installed via %s at %p (vtable=%p signature=%p)",
+                     usedVtable ? "RTTI vtable" : "signature", reinterpret_cast<void*>(hudRenderer),
+                     reinterpret_cast<void*>(vtableTarget), reinterpret_cast<void*>(signatureTarget));
     } else {
         static std::atomic_bool reportedHookFailure{false};
         if (!reportedHookFailure.exchange(true, std::memory_order_relaxed)) {
