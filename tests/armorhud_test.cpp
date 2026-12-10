@@ -44,15 +44,15 @@ struct alignas(void*) Storage {
     std::byte bytes[Size]{};
 };
 
-template<std::size_t Count>
+template<std::size_t Count, std::size_t ItemsOffset = offsets::Inventory::FillingContainerItems>
 struct Container {
-    Storage<offsets::Inventory::FillingContainerItems + 2 * sizeof(void*)> data;
+    Storage<ItemsOffset + 2 * sizeof(void*)> data;
     Storage<offsets::Inventory::ItemStackSize> slots[Count];
 
     Container() {
         const auto begin = reinterpret_cast<std::uintptr_t>(slots);
-        put(data.bytes, offsets::Inventory::FillingContainerItems, begin);
-        put(data.bytes, offsets::Inventory::FillingContainerItems + sizeof(void*),
+        put(data.bytes, ItemsOffset, begin);
+        put(data.bytes, ItemsOffset + sizeof(void*),
             begin + Count * offsets::Inventory::ItemStackSize);
     }
     void* stack(std::size_t index) { return slots[index].bytes; }
@@ -298,6 +298,23 @@ int main() {
     registry.remove<ActorEquipmentComponent>(entity);
     registry.emplace<ActorEquipmentComponent>(entity, nullptr, armor.data.bytes);
 
+    // Bedrock can move FillingContainer's vector member between releases. The
+    // Armor reader should still find a structurally valid four-stack array at
+    // a shifted offset rather than silently treating equipped armor as empty.
+    Container<4, 0x180> shiftedArmor;
+    setStack(shiftedArmor.stack(0), &counters[0], 1);
+    setStack(shiftedArmor.stack(1), &counters[1], 1);
+    setStack(shiftedArmor.stack(2), &counters[2], 1);
+    setStack(shiftedArmor.stack(3), &counters[3], 1);
+    registry.remove<ActorEquipmentComponent>(entity);
+    registry.emplace<ActorEquipmentComponent>(entity, nullptr, shiftedArmor.data.bytes);
+    equipment = hud::getEquipmentStacks(player);
+    check(equipment.armorContainerRead && equipment.armor[0] == shiftedArmor.stack(0) &&
+              equipment.armor[3] == shiftedArmor.stack(3),
+          "armor slots are discovered when the container vector offset shifts");
+    registry.remove<ActorEquipmentComponent>(entity);
+    registry.emplace<ActorEquipmentComponent>(entity, nullptr, armor.data.bytes);
+
     std::array<void*, offsets::VTable::ClientInstanceGetMinecraftGame + 1> clientVtable{};
     clientVtable[offsets::VTable::ClientInstanceGetLocalPlayer] = reinterpret_cast<void*>(fakePlayer);
     clientVtable[offsets::VTable::ClientInstanceGetMinecraftGame] = reinterpret_cast<void*>(fakeGame);
@@ -363,6 +380,18 @@ int main() {
     check(near(fills[0].color.r, 0.0f) && near(fills[0].color.g, 0.0f) && near(fills[0].color.b, 0.0f) &&
               static_cast<int>(fills[0].alpha * 255.0f + 0.5f) == 114,
           "default cells are black at the configured 45% opacity");
+
+    // Keep slot backgrounds visible if the ItemRenderer is unavailable on a
+    // newer Bedrock build; this separates UI-context rendering from icon setup.
+    auto* savedItemRenderer = hud::itemRendererRenderGuiItemNew;
+    hud::itemRendererRenderGuiItemNew = nullptr;
+    fills.clear();
+    module.renderNative(context.bytes, &client);
+    check(fills.size() == 5,
+          "armor slot backgrounds still draw when ItemRenderer is unavailable");
+    hud::itemRendererRenderGuiItemNew = savedItemRenderer;
+    frame();
+
     const auto* label = findText("220/363");
     check(label && near(label->h, 32.0f) && near(label->size, 12.0f), "armor label is centered within its row");
 
