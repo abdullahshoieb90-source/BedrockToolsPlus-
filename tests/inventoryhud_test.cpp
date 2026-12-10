@@ -295,6 +295,16 @@ int main() {
               near(gridElement->x + gridElement->width, firstIcon->x + 320.0f),
           "the grid element covers exactly the inventory grid");
 
+    // Slot backgrounds must remain a visible diagnostic even when a game
+    // update changes the ItemRenderer signature and prevents icon setup.
+    auto* savedItemRenderer = hud::itemRendererRenderGuiItemNew;
+    hud::itemRendererRenderGuiItemNew = nullptr;
+    fills.clear();
+    module.renderNative(context.bytes, &client);
+    check(fills.size() == 27,
+          "inventory slot backgrounds still draw when ItemRenderer is unavailable");
+    hud::itemRendererRenderGuiItemNew = savedItemRenderer;
+
     // Old configs may still carry the retired armor keys; they must be ignored
     // without disturbing the grid.
     nlohmann::json config;
