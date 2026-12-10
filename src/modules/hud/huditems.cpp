@@ -3,13 +3,22 @@
 #include "core/memory/Hooks.hpp"
 
 #include <bedrocktools/memory/Signatures.hpp>
+#include <bedrocktools/sdk/SafeMemory.hpp>
 #include <bedrocktools/sdk/input/MoveInput.hpp>
 #include <bedrocktools/sdk/world/EquipmentComponent.hpp>
 #include <pl/ModMenu.hpp>
 #include <pl/memory/Vtable.hpp>
 
+#if defined(__ANDROID__)
+#include <android/log.h>
+#define HUDITEMS_LOG(...) __android_log_print(ANDROID_LOG_INFO, "BedrockToolsPlusHUD", __VA_ARGS__)
+#else
+#define HUDITEMS_LOG(...) ((void)0)
+#endif
+
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <mutex>
 #include <string_view>
@@ -123,6 +132,10 @@ T read(const void* object, std::size_t offset) {
 }
 
 void hudCameraRendererDetour(void* self, void* context, void* client, void* value, int pass) {
+    static std::atomic_bool reportedFirstPass{false};
+    if (!reportedFirstPass.exchange(true, std::memory_order_relaxed)) {
+        HUDITEMS_LOG("HudCameraRenderer detour reached (context=%p client=%p)", context, client);
+    }
     if (hudCameraRendererOriginal) hudCameraRendererOriginal(self, context, client, value, pass);
     std::array<ListenerEntry, MaxListeners> snapshot{};
     std::size_t count = 0;
@@ -136,15 +149,39 @@ void hudCameraRendererDetour(void* self, void* context, void* client, void* valu
 
 void installHook() {
     if (hudRendererHook) return;
-    const std::uintptr_t hudRenderer = pl::memory::resolveVtableFunction(
+    // Prefer the exact virtual target used by live HudCameraRenderer objects.
+    // A unique signature match is not enough to prove that the matched body is
+    // the active vtable implementation on this build; keep it as the fallback
+    // when RTTI is stripped or unavailable.
+    const std::uintptr_t vtableTarget = pl::memory::resolveVtableFunction(
         "17HudCameraRenderer",
         offsets::VTable::HudCameraRendererRender,
         MinecraftLibrary);
-    if (!hudRenderer) return;
+    const std::uintptr_t signatureTarget = bedrocktools::memory::resolve(
+        bedrocktools::memory::SignatureId::HudCameraRendererRender);
+    const bool usedVtable = vtableTarget != 0;
+    const std::uintptr_t hudRenderer = usedVtable ? vtableTarget : signatureTarget;
+    if (!hudRenderer) {
+        static std::atomic_bool reportedMissingTarget{false};
+        if (!reportedMissingTarget.exchange(true, std::memory_order_relaxed)) {
+            HUDITEMS_LOG("HudCameraRenderer target unresolved (signature and RTTI lookup both returned null)");
+        }
+        return;
+    }
     hudRendererHook = bedrocktools::hooks::install(
         reinterpret_cast<void*>(hudRenderer),
         reinterpret_cast<void*>(hudCameraRendererDetour),
         reinterpret_cast<void**>(&hudCameraRendererOriginal));
+    if (hudRendererHook) {
+        HUDITEMS_LOG("HudCameraRenderer hook installed via %s at %p (vtable=%p signature=%p)",
+                     usedVtable ? "RTTI vtable" : "signature", reinterpret_cast<void*>(hudRenderer),
+                     reinterpret_cast<void*>(vtableTarget), reinterpret_cast<void*>(signatureTarget));
+    } else {
+        static std::atomic_bool reportedHookFailure{false};
+        if (!reportedHookFailure.exchange(true, std::memory_order_relaxed)) {
+            HUDITEMS_LOG("HudCameraRenderer hook install failed at %p", reinterpret_cast<void*>(hudRenderer));
+        }
+    }
 }
 
 void* getMinecraftGame(void* client) {
@@ -246,6 +283,18 @@ void initialize() {
     installHook();
 }
 
+void retryInitialization() {
+    // onFrame() runs once per active module per game frame. Keep retries
+    // infrequent: the initial onInit() remains immediate, while delayed
+    // renderer/signature availability is picked up shortly after activation.
+    constexpr std::uint32_t RetryEveryCallbacks = 60;
+    static std::atomic<std::uint32_t> callbackCounter{0};
+    if (callbackCounter.fetch_add(1, std::memory_order_relaxed) % RetryEveryCallbacks ==
+        RetryEveryCallbacks - 1) {
+        initialize();
+    }
+}
+
 bool addRenderListener(RenderListener listener, void* user) {
     if (!listener) return false;
     installHook();
@@ -295,6 +344,97 @@ ContainerSlots containerSlots(void* container) {
     return slots;
 }
 
+namespace {
+
+constexpr std::size_t ArmorContainerScanBytes = 0x300;
+constexpr std::size_t MaxDiscoveredArmorSlots = 16;
+constexpr std::size_t UnknownArmorItemsOffset = static_cast<std::size_t>(-1);
+
+bool validateArmorItemsAt(
+    void* container, std::size_t itemsOffset, bool requireOccupied,
+    ContainerSlots& result, std::size_t& occupied) {
+    result = {};
+    occupied = 0;
+    std::uintptr_t begin = 0;
+    std::uintptr_t end = 0;
+    if (!bedrocktools::sdk::safemem::read(container, itemsOffset, begin) ||
+        !bedrocktools::sdk::safemem::read(container, itemsOffset + sizeof(void*), end) ||
+        !bedrocktools::sdk::safemem::plausibleAddress(reinterpret_cast<void*>(begin), alignof(void*)) ||
+        end <= begin) {
+        return false;
+    }
+
+    const std::uintptr_t span = end - begin;
+    if (span % offsets::Inventory::ItemStackSize != 0) return false;
+    const std::size_t count = static_cast<std::size_t>(span / offsets::Inventory::ItemStackSize);
+    if (count < 4 || count > MaxDiscoveredArmorSlots) return false;
+
+    // Validate the candidate against the actual ItemStacks rather than trusting
+    // a coincidental begin/end pointer pair elsewhere in the container object.
+    for (std::size_t index = 0; index < count; ++index) {
+        void* stack = reinterpret_cast<void*>(begin + index * offsets::Inventory::ItemStackSize);
+        void* counter = nullptr;
+        std::uint8_t stackSize = 0;
+        if (!bedrocktools::sdk::safemem::read(stack, offsets::Inventory::ItemStackItemCounter, counter) ||
+            !bedrocktools::sdk::safemem::read(stack, offsets::Inventory::ItemStackCount, stackSize) ||
+            stackSize > 64) {
+            return false;
+        }
+        if (stackSize == 0) continue;
+        if (!bedrocktools::sdk::safemem::plausibleAddress(counter, alignof(void*))) return false;
+        void* item = nullptr;
+        if (!bedrocktools::sdk::safemem::read(
+                counter, offsets::ShulkerPreview::SharedCounterPointer, item) ||
+            !bedrocktools::sdk::safemem::plausibleAddress(item, alignof(void*))) {
+            return false;
+        }
+        ++occupied;
+    }
+
+    if (requireOccupied && occupied == 0) return false;
+    result.begin = begin;
+    result.count = count;
+    return true;
+}
+
+ContainerSlots armorContainerSlots(void* container) {
+    if (!container) return {};
+    const ContainerSlots standard = containerSlots(container);
+    if (standard.count >= 4) return standard;
+
+    static std::atomic<std::size_t> discoveredOffset{UnknownArmorItemsOffset};
+    std::size_t offset = discoveredOffset.load(std::memory_order_acquire);
+    if (offset != UnknownArmorItemsOffset) {
+        ContainerSlots discovered;
+        std::size_t occupied = 0;
+        if (validateArmorItemsAt(container, offset, false, discovered, occupied)) return discovered;
+        discoveredOffset.store(UnknownArmorItemsOffset, std::memory_order_release);
+    }
+
+    // The armor and hand equipment containers share the FillingContainer
+    // implementation on known builds, but its vector member can move between
+    // Bedrock releases. If the known offset fails, locate only a bounded,
+    // structurally valid ItemStack array; do not read guessed slots directly.
+    static std::atomic<std::uint32_t> scanAttempts{0};
+    if (scanAttempts.fetch_add(1, std::memory_order_relaxed) % 120 != 0) return {};
+    for (std::size_t candidate = 0;
+         candidate + 2 * sizeof(void*) <= ArmorContainerScanBytes;
+         candidate += alignof(void*)) {
+        if (candidate == offsets::Inventory::FillingContainerItems) continue;
+        ContainerSlots discovered;
+        std::size_t occupied = 0;
+        if (!validateArmorItemsAt(container, candidate, true, discovered, occupied)) continue;
+        discoveredOffset.store(candidate, std::memory_order_release);
+        HUDITEMS_LOG(
+            "Armor container vector discovered at offset 0x%zx (slots=%zu occupied=%zu; expected 0x%zx)",
+            candidate, discovered.count, occupied, offsets::Inventory::FillingContainerItems);
+        return discovered;
+    }
+    return {};
+}
+
+} // namespace
+
 ContainerSlots playerInventory(void* player) {
     if (!player) return {};
     void* proxy = read<void*>(player, offsets::Inventory::PlayerInventory);
@@ -306,8 +446,42 @@ ContainerSlots playerInventory(void* player) {
 EquipmentStacks getEquipmentStacks(void* player) {
     EquipmentStacks stacks;
     if (!player) return stacks;
-    if (ActorEquipmentComponent* equipment = getEquipment(player)) {
-        const ContainerSlots armor = containerSlots(equipment->armorContainer);
+
+    auto* entityContext = reinterpret_cast<const std::byte*>(player) + offsets::Actor::mEntityContext;
+    ActorEquipmentComponent* equipment = getEquipment(player);
+    static std::atomic<std::uint32_t> missingComponentSamples{0};
+    static std::atomic_bool reportedComponentFound{false};
+    const bool reportLayout = equipment
+        ? !reportedComponentFound.exchange(true, std::memory_order_relaxed)
+        : missingComponentSamples.fetch_add(1, std::memory_order_relaxed) % 300 == 0;
+
+    if (equipment) {
+        const ContainerSlots armor = armorContainerSlots(equipment->armorContainer);
+        const ContainerSlots hands = containerSlots(equipment->hand);
+        if (reportLayout) {
+            std::uintptr_t armorBegin = 0;
+            std::uintptr_t armorEnd = 0;
+            if (equipment->armorContainer) {
+                armorBegin = read<std::uintptr_t>(equipment->armorContainer, offsets::Inventory::FillingContainerItems);
+                armorEnd = read<std::uintptr_t>(
+                    equipment->armorContainer, offsets::Inventory::FillingContainerItems + sizeof(void*));
+            }
+            const std::uintptr_t armorSpan = armorEnd >= armorBegin ? armorEnd - armorBegin : 0;
+            const std::size_t rawArmorCount = armorSpan % offsets::Inventory::ItemStackSize == 0
+                ? armorSpan / offsets::Inventory::ItemStackSize
+                : 0;
+            HUDITEMS_LOG(
+                "Equipment component found: player=%p context=%p registry=%p enttRegistry=%p component=%p hand=%p armor=%p",
+                player, entityContext,
+                reinterpret_cast<void*>(read<std::uintptr_t>(entityContext, 0)),
+                reinterpret_cast<void*>(read<std::uintptr_t>(entityContext, sizeof(void*))),
+                equipment, equipment->hand, equipment->armorContainer);
+            HUDITEMS_LOG(
+                "Equipment containers: armor begin=%p end=%p span=0x%zx stride=0x%zx rawCount=%zu acceptedCount=%zu; hand acceptedCount=%zu",
+                reinterpret_cast<void*>(armorBegin), reinterpret_cast<void*>(armorEnd), armorSpan,
+                offsets::Inventory::ItemStackSize, rawArmorCount, armor.count, hands.count);
+        }
+
         if (armor.count >= 4) {
             for (std::size_t i = 0; i < 4; ++i) stacks.armor[i] = armor.stack(i);
             stacks.armorContainerRead = true;
@@ -317,8 +491,13 @@ EquipmentStacks getEquipmentStacks(void* player) {
         // offhand, and it works without any signature resolution, so it is
         // tried first. The Actor accessor below stays as a fallback for game
         // versions whose hand container does not expose this layout.
-        const ContainerSlots hands = containerSlots(equipment->hand);
         if (hands.count >= 2) stacks.offhand = hands.stack(1);
+    } else if (reportLayout) {
+        HUDITEMS_LOG(
+            "Equipment component not found: player=%p context=%p registry=%p enttRegistry=%p",
+            player, entityContext,
+            reinterpret_cast<void*>(read<std::uintptr_t>(entityContext, 0)),
+            reinterpret_cast<void*>(read<std::uintptr_t>(entityContext, sizeof(void*))));
     }
     if (!stacks.offhand && actorGetOffhandSlot) {
         stacks.offhand = const_cast<void*>(actorGetOffhandSlot(player));
@@ -381,13 +560,27 @@ HudMapping hudMapping(void* context) {
     if (!context) return mapping;
     const pl::modmenu::HudSurfaceSize surface = pl::modmenu::getHudSurfaceSize();
     const RectangleArea full = getFullClippingRectangle(context);
-    if (surface.width <= 0.0f || surface.height <= 0.0f || !validRectangle(full)) return mapping;
+    if (surface.width <= 0.0f || surface.height <= 0.0f || !validRectangle(full)) {
+        static std::atomic_bool reportedInvalidMapping{false};
+        if (!reportedInvalidMapping.exchange(true, std::memory_order_relaxed)) {
+            HUDITEMS_LOG(
+                "HUD coordinate mapping invalid: surface=%.1fx%.1f clip=(%.1f,%.1f)-(%.1f,%.1f)",
+                surface.width, surface.height, full.x0, full.y0, full.x1, full.y1);
+        }
+        return mapping;
+    }
     mapping.originX = full.x0;
     mapping.originY = full.y0;
     mapping.scaleX = (full.x1 - full.x0) / surface.width;
     mapping.scaleY = (full.y1 - full.y0) / surface.height;
     mapping.valid = std::isfinite(mapping.scaleX) && std::isfinite(mapping.scaleY) &&
                     mapping.scaleX > 0.0f && mapping.scaleY > 0.0f;
+    if (!mapping.valid) {
+        static std::atomic_bool reportedInvalidScale{false};
+        if (!reportedInvalidScale.exchange(true, std::memory_order_relaxed)) {
+            HUDITEMS_LOG("HUD coordinate scales invalid: x=%.4f y=%.4f", mapping.scaleX, mapping.scaleY);
+        }
+    }
     return mapping;
 }
 
@@ -395,15 +588,44 @@ IconPainter::IconPainter(void* context, void* client, bool wantRender)
     : mContext(context), mClient(client) {
     if (!context || !client) return;
     mPlayer = getLocalPlayer(client);
-    if (!wantRender || !mPlayer || !baseActorRenderContextCtor || !itemRendererRenderGuiItemNew) return;
+    if (!mPlayer) return;
+
+    // Mapping and rectangle fills only need MinecraftUIRenderContext. Keep them
+    // available even when one of the version-sensitive ItemRenderer signatures
+    // is missing, so slot backgrounds can distinguish a failed icon setup from
+    // a render hook/context that never ran.
     mMapping = hudMapping(context);
-    if (!mMapping.valid) return;
+    if (!mMapping.valid || !wantRender || !baseActorRenderContextCtor ||
+        !itemRendererRenderGuiItemNew) {
+        if (wantRender && mMapping.valid && (!baseActorRenderContextCtor || !itemRendererRenderGuiItemNew)) {
+            static std::atomic_bool reportedMissingRendererFunctions{false};
+            if (!reportedMissingRendererFunctions.exchange(true, std::memory_order_relaxed)) {
+                HUDITEMS_LOG("IconPainter unavailable: BaseActorRenderContextCtor=%d ItemRendererRenderGuiItemNew=%d",
+                             baseActorRenderContextCtor != nullptr, itemRendererRenderGuiItemNew != nullptr);
+            }
+        }
+        return;
+    }
     void* screenContext = read<void*>(context, offsets::ShulkerPreview::MinecraftUIRenderContextScreenContext);
     void* game = getMinecraftGame(client);
-    if (!screenContext || !game) return;
+    if (!screenContext || !game) {
+        static std::atomic_bool reportedMissingRenderContext{false};
+        if (!reportedMissingRenderContext.exchange(true, std::memory_order_relaxed)) {
+            HUDITEMS_LOG("IconPainter context incomplete: screenContext=%p game=%p client=%p",
+                         screenContext, game, client);
+        }
+        return;
+    }
     baseActorRenderContextCtor(mStorage, screenContext, client, game);
     mConstructed = true;
     mItemRenderer = *reinterpret_cast<void**>(mStorage + offsets::ShulkerPreview::BaseActorRenderContextItemRenderer);
+    if (!mItemRenderer) {
+        static std::atomic_bool reportedMissingItemRenderer{false};
+        if (!reportedMissingItemRenderer.exchange(true, std::memory_order_relaxed)) {
+            HUDITEMS_LOG("BaseActorRenderContext constructed, but ItemRenderer at offset 0x%zx is null",
+                         offsets::ShulkerPreview::BaseActorRenderContextItemRenderer);
+        }
+    }
 }
 
 IconPainter::~IconPainter() {

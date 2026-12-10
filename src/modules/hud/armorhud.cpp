@@ -7,6 +7,13 @@
 #include <pl/ModMenu.hpp>
 #include <pl/ModMenuConfig.hpp>
 
+#if defined(__ANDROID__)
+#include <android/log.h>
+#define ARMORHUD_LOG(...) __android_log_print(ANDROID_LOG_INFO, "BedrockToolsPlusHUD", __VA_ARGS__)
+#else
+#define ARMORHUD_LOG(...) ((void)0)
+#endif
+
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -34,6 +41,7 @@ constexpr const char* ArmorElementId = "bedrocktools.armorhud.column";
 struct EquipmentStacks {
     std::array<void*, SlotCount> stacks{};
     void* mainhand = nullptr; // the right hand (the carried item)
+    bool armorContainerRead = false;
 };
 
 // Hotbar cell geometry of the vanilla hotbar sprite: 20x22 GUI pixels per
@@ -163,6 +171,7 @@ EquipmentStacks getEquipmentColumn(void* player) {
     for (std::size_t i = 0; i < layout::ArmorSlotCount; ++i) column.stacks[i] = equipment.armor[i];
     column.stacks[layout::OffhandIndex] = equipment.offhand;
     column.mainhand = equipment.mainhand;
+    column.armorContainerRead = equipment.armorContainerRead;
     return column;
 }
 
@@ -188,7 +197,7 @@ void renderListener(void* context, void* client, void* user) {
 } // namespace
 
 ArmorModule::ArmorModule()
-    : Module("Armor",
+    : Module("Armor HUD",
              "Shows your armor pieces and your hand slots (offhand and right hand) on the HUD, "
              "with durability bars and numbers.") {
 }
@@ -294,6 +303,10 @@ void ArmorModule::renderNative(void* context, void* client) {
     huditems::IconPainter painter(context, client, !hidden);
     void* localPlayer = painter.player();
     if (!localPlayer) {
+        static std::atomic_bool reportedMissingPlayer{false};
+        if (!reportedMissingPlayer.exchange(true, std::memory_order_relaxed)) {
+            ARMORHUD_LOG("Armor render callback reached, but ClientInstance returned no local player");
+        }
         clearRuntime();
         return;
     }
@@ -316,18 +329,25 @@ void ArmorModule::renderNative(void* context, void* client) {
         storeRuntime(runtime, allStacks[i], items[i], wantDurability);
     }
 
-    if (!painter.ready()) return;
-
-    // The slot cells are painted before the icons of the same pass, so the
-    // item always stays on top of its background. Cells cover empty slots
-    // too, keeping the element's shape steady while equipment changes.
-    if (config.slotBackground) {
+    // Backgrounds only need MinecraftUIRenderContext. Paint them before the
+    // ItemRenderer readiness check so a missing version-specific renderer
+    // cannot make both the icons and the diagnostic slot cells disappear.
+    if (!hidden && config.slotBackground) {
         for (std::size_t i = 0; i < SlotTotal; ++i) {
             if (!config.showOffhand && i == layout::OffhandIndex) continue;
             if (!config.showMainhand && i == MainhandIndex) continue;
             const SlotRect rect = slotOrMainhandRect(config.layout, i);
             painter.fillRect(rect.x, rect.y, rect.size, rect.size, config.slotBgColor);
         }
+    }
+
+    if (!painter.ready()) {
+        static std::atomic_bool reportedPainterNotReady{false};
+        if (!reportedPainterNotReady.exchange(true, std::memory_order_relaxed)) {
+            ARMORHUD_LOG("Armor render callback has a player, but IconPainter is not ready (context=%p client=%p)",
+                         context, client);
+        }
+        return;
     }
 
     // The vanilla hotbar cells are painted behind the occupied slots of the
@@ -378,16 +398,28 @@ void ArmorModule::renderNative(void* context, void* client) {
 
     // Only occupied slots are submitted to the ItemRenderer; empty ones cost
     // nothing.
+    std::size_t paintedIcons = 0;
     for (std::size_t i = 0; i < SlotTotal; ++i) {
         if (!items[i]) continue;
         const SlotRect rect = slotOrMainhandRect(config.layout, i);
-        painter.draw(allStacks[i], items[i], rect.x, rect.y, rect.size);
+        if (painter.draw(allStacks[i], items[i], rect.x, rect.y, rect.size)) ++paintedIcons;
+    }
+
+    static std::atomic_bool reportedRenderState{false};
+    if (!reportedRenderState.exchange(true, std::memory_order_relaxed)) {
+        const auto occupiedStacks = static_cast<std::size_t>(
+            std::count_if(allStacks.begin(), allStacks.end(), [](void* stack) { return stack != nullptr; }));
+        const auto resolvedItems = static_cast<std::size_t>(
+            std::count_if(items.begin(), items.end(), [](void* item) { return item != nullptr; }));
+        ARMORHUD_LOG("Armor render ready: armorContainerRead=%d occupiedStacks=%zu resolvedItems=%zu paintedIcons=%zu",
+                     equipment.armorContainerRead ? 1 : 0, occupiedStacks, resolvedItems, paintedIcons);
     }
 }
 
 void ArmorModule::onFrame() {
     if (!enabled) return;
 
+    huditems::retryInitialization();
     const ConfigSnapshot config = snapshotConfig();
 
     // The editor box always covers the full column so the element can be
